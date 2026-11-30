@@ -241,7 +241,10 @@ probe() {
   if [ -n "${out}" ]; then emit "| ${out//${NL}/${NL}| }"; else emit "(no output)"; fi
   [ "${CAP_RC}" = "0" ] && return 0
   first="${out}"
-  [ -n "${filter}" ] && first="$(printf '%s\n' "${CAP}" | f_redact)"
+  case "${filter}" in
+    "" | f_presence | f_authkeys | f_envkeys) ;;
+    *) first="$(printf '%s\n' "${CAP}" | f_redact)" ;;
+  esac
   first="${first%%"${NL}"*}"
   verdict "${1##*/}" "${tmo}" "${first:0:160}"
   return 0
@@ -312,6 +315,7 @@ f_authkeys() {
 # --- users --------------------------------------------------------------------
 valid_name() { case "$1" in '' | [!a-z_]* | *[!a-z0-9_-]*) return 1 ;; *) return 0 ;; esac; }
 valid_uid() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+valid_scan_name() { case "$1" in '' | [!A-Za-z_]* | *[!A-Za-z0-9_.-]*) return 1 ;; *) return 0 ;; esac; }
 
 # Scanned users: dscacheutil records with 500 <= uid < 65534 and a plain name.
 USER_NAMES=()
@@ -330,7 +334,7 @@ for line in ${raw_users}; do
   rest="${line#*:}"
   uu="${rest%%:*}"
   uh="${rest#*:}"
-  if valid_name "${un}" && valid_uid "${uu}" && [ "${uh#/}" != "${uh}" ]; then
+  if valid_scan_name "${un}" && valid_uid "${uu}" && [ "${uh#/}" != "${uh}" ]; then
     USER_NAMES[${#USER_NAMES[@]}]="${un}"
     USER_UIDS[${#USER_UIDS[@]}]="${uu}"
     USER_HOMES[${#USER_HOMES[@]}]="${uh}"

@@ -1,46 +1,92 @@
 # Mac settings audit collector
 
-`scripts/mac-audit/collect.sh` writes one plain-text bundle per Mac. Andrew runs it by hand with sudo on each of ASIAGO, MIMOLETTE and TILSIT. Agents later compare the three bundles. The script reads only; it changes nothing on the machine.
+`scripts/mac-audit/collect.sh` prints one plain-text bundle per Mac to stdout. Andrew runs it by hand with sudo on each of ASIAGO, MIMOLETTE and TILSIT. Agents later compare the three bundles. The script reads only; it changes nothing on the machine.
 
 ## Run it
 
 ```bash
-sudo /bin/bash scripts/mac-audit/collect.sh [--out FILE] [--offline] [--timeout SECS]
+( umask 077 && sudo /bin/bash scripts/mac-audit/collect.sh > ~/mac-audit-$(hostname -s).txt )
 ```
 
-- Default output: `~<invoking user>/mac-audit-<hostname>-<YYYYMMDD>.txt`. Mode 600, owned by the invoking user.
-- `--offline` skips `softwareupdate -l`, the only probe that contacts the network (Apple).
-- `--timeout SECS` sets the per-probe timeout (default 20 s; the app signing checks use the same value).
+- The script opens, creates, and changes no file. It writes the bundle to stdout; your own shell creates the file, as you, before sudo starts. `umask 077` makes that file mode 600: the bundle holds sudoers, TCC and ssh detail.
+- Progress and errors go to stderr.
+- Options: `--offline`, `--timeout SECS`.
+- Default timeouts: 20 s per probe and 10 s per app-signing check. `--timeout SECS` sets both.
+- A bundle is complete only when its last line is `## end`. If a write to stdout fails, the script stops with an error on stderr and a non-zero exit. INT or TERM appends `## aborted` and exits non-zero.
 - Without sudo it still completes. Root-only probes print `NOT READABLE (needs root)`.
 - The terminal app needs Full Disk Access for the TCC databases. Without it those probes print `NOT READABLE ... (needs ... Full Disk Access ...)`.
-- Run `bioutil -r`, `bioutil -rs` and `brew services list` once by hand WITHOUT sudo too: under sudo they describe root, not Andrew.
+
+### Network
+
+- These probes may contact Apple: `softwareupdate -l --no-scan` and `spctl --assess` (a Gatekeeper assessment can make an online notarization or revocation check).
+- `--offline` skips both.
+- No other probe is known to use the network.
+
+### As root
+
+When `$EUID` is 0, the script hardens itself:
+
+- `PATH` is set to `/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec`.
+- `IFS`, `CDPATH`, `BASH_ENV` and `ENV` are unset.
+- The `*_BIN` and `MAC_AUDIT_SYSROOT` test overrides are ignored.
+
+A tool planted earlier in the caller's PATH therefore cannot run as root. `SUDO_USER` is trusted only if it matches `^[a-z_][a-z0-9_-]*$` and resolves with `id -u`. Otherwise the bundle says the invoking user is unknown, and probes for that user are skipped.
+
+The test switches:
+
+- `MAC_AUDIT_FORCE_ROOT_MODE=1` applies the same hardening without root.
+- `MAC_AUDIT_PLAN_ONLY=1` prints each probe but runs none.
+
+Both switches only make the script do less.
+
+### Run these by hand, without sudo
+
+Under sudo the following describe root, not you. The script skips the brew probe as root (`SKIPPED AS ROOT`). It runs the others and adds a `NOTE: describes root under sudo` line after each one.
+
+```bash
+brew services list
+bioutil -r; bioutil -rs; bioutil -c
+launchctl list
+crontab -l
+defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
+```
 
 ## Bundle format
 
-Nine sections, each started by a fixed line `## <section-id>` in this order: `host`, `privacy-tcc`, `launch-items`, `extensions-profiles`, `security-posture`, `sharing-remote`, `sudo-ssh`, `biometrics-unlock`, `software`. A final `## end` section has the probe counts.
+A header of lines that start with `#` and a space comes first. It names the invoking user, says whether the script ran as root and whether it hardened itself, and shows the PATH and tool paths it used.
 
-Each probe prints `$ <exact command>`, `# exit: <status>`, the output, and, when it did not succeed, one verdict line:
+Next come nine sections, each started by a fixed line `## <section-id>`, in this order: `host`, `privacy-tcc`, `launch-items`, `extensions-profiles`, `security-posture`, `sharing-remote`, `sudo-ssh`, `biometrics-unlock`, `software`. Then `## summary` gives the probe counts. The last line is `## end`.
 
-- `NOT READABLE: <reason>` (also `NOT READABLE (needs root)`, `command not found`, `timed out after Ns`).
-- `ABSENT: key or value is not set` (a `defaults` key that does not exist).
-- `UNSIGNED: ...`, `NO MATCH: ...`, `SKIPPED: ...`.
-- `CHECK BY HAND: ...` (no proven way to read it).
+Each probe prints `$ <exact command>` (arguments shell-quoted), then `# exit: <status>`, then its output. Every output line starts with `|` and a space, so a file name or crontab line cannot pass for a header or a verdict. Control characters in names print as `?`.
+
+When a probe does not succeed, it adds one verdict line:
+
+- `NOT READABLE: <reason>`. Variants: `NOT READABLE (needs root)`, `command not found`, `timed out after Ns`. The reason comes from redacted text.
+- `ABSENT: ...`: the file, defaults key or launchd service does not exist. The real messages were checked on ASIAGO: `launchctl print` gives `Could not find service "..." in domain for system` (exit 113), and `defaults` gives `Could not find key` or `Domain ... not found`.
+- `FINDING: ...`: an unsigned binary (`codesign -dv` gives `code object is not signed at all`, exit 1, checked on ASIAGO), or a Gatekeeper denial (`spctl` exit 3, per its man page).
+- `NO MATCH: ...`, `SKIPPED: ...`, `SKIPPED AS ROOT: run by hand without sudo`.
+- `CHECK BY HAND: ...`: no proven way to read it.
 
 ## What it never does
 
-- Writes any file except the one `--out` bundle (umask 077).
-- Runs a verb that changes state: no `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, `launchctl` verb beyond `print`, `print-disabled`, `list`, no `security` (the Keychain is never touched), `sqlite3` always `-readonly`. The test suite greps the script for these.
-- Prints key bodies (authorized_keys shows type and comment only), private key contents (`~/.ssh` is listed by name only), tokens or Wi-Fi passwords. Every probe's output passes a redaction filter that replaces lines matching `password|passphrase|psk|token|secret` followed by `=` or `:`, and PEM key lines.
+- Opens, creates, truncates, chmods or chowns a file. It has no output redirection except to stderr and `/dev/null`, and no heredoc (bash 3.2 backs a heredoc with a temp file). The tests take a snapshot of their temp dir before and after a run, and check that nothing changed.
+- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an exact allowlist.
+- Runs the `brew` probe as root. That would run user-owned Ruby as root.
+- Writes the Gatekeeper cache (`spctl --no-cache`) or rescans the update catalog (`softwareupdate --no-scan`). `--` goes before paths for `codesign`, `spctl`, `ls`, `cat`, `grep` and `sqlite3`. `PlistBuddy` rejects `--` (it reads it as a file name), so it gets an absolute path from a glob instead.
+- Prints secrets:
+  - `authorized_keys` shows the key type and comment only. `~/.ssh` is listed by name only.
+  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, and `EnvironmentVariables` keys only.
+  - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept.
 - Reads the Find My token value. It reports only that the NVRAM variable exists.
-- Timeout: a perl `alarm` is armed, then the tool is exec'd, so a hung tool receives SIGALRM from the OS. The script sends no signals. A grandchild process of a hung tool is not reaped.
+- Sends signals. Timeout: a perl `alarm` is armed, then the tool is exec'd, so a hung tool receives SIGALRM from the OS. A grandchild process of a hung tool is not reaped.
 
 ## Apple Watch unlock
 
-No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131): `defaults domains` has no Watch domain (`com.apple.applewatch` does not exist), and `bioutil` has no Watch switch. The bundle prints `CHECK BY HAND: System Settings > Touch ID & Password > Apple Watch`. Look there on each Mac and note the result next to the bundle.
+No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131): `defaults domains` has no Watch domain (`com.apple.applewatch` does not exist), and `bioutil` has no Watch switch. The bundle prints `CHECK BY HAND: System Settings, Touch ID & Password, Apple Watch`. Look there on each Mac and note the result next to the bundle.
 
 ## Probe table
 
-"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 94 probe call sites; the loops over users and plists multiply them.
+"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 92 probe call sites; the loops over users and plists multiply them.
 
 | Section | Probe | Verified |
 | --- | --- | --- |
@@ -49,14 +95,14 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | host | `dscacheutil -q user` (filtered uid >= 500), `dscacheutil -q group -a name admin` | yes |
 | host | `dscl . -read /Groups/admin GroupMembership` | no (denied here) |
 | host | `defaults read ...loginwindow autoLoginUser / GuestEnabled`, `sysadminctl -guestAccount status`, `sysadminctl -autologin status` | yes |
-| privacy-tcc | `sqlite3 -readonly ... TCC.db` (system and each user) | no (needs root and Full Disk Access) |
+| privacy-tcc | `sqlite3 -noinit -safe -readonly ... -- "file:<TCC.db>?mode=ro"` (system and each user) | flags and read-only URI proven on ASIAGO against a scratch database (an INSERT is refused); the TCC files need root and Full Disk Access |
 | launch-items | `sfltool dumpbtm` | no (needs root) |
 | launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list` | no (denied here) |
-| launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments/RunAtLoad/KeepAlive"`, `codesign -dv` of the program | yes |
+| launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments:0/RunAtLoad/KeepAlive/EnvironmentVariables"` (environment keys only), `codesign -dv -- <program>` | yes |
 | launch-items | `crontab -l`, `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
 | extensions-profiles | `systemextensionsctl list`, `kmutil showloaded --no-kernel-components --list-only`, `profiles list` | no (denied here) |
 | extensions-profiles | `scutil --nc list`, `networksetup -listallnetworkservices` | yes (names only) |
-| security-posture | `csrutil status`, `spctl --status`, `socketfilterfw --getglobalstate/--getstealthmode/--getblockall/--getallowsigned/--listapps`, `defaults read ...SoftwareUpdate`, `softwareupdate --schedule`, `sysadminctl -screenLock status`, `pmset -g` | yes |
+| security-posture | `csrutil status`, `spctl --status`, `socketfilterfw --getglobalstate/--getstealthmode/--getblockall/--getallowsigned/--listapps`, `defaults read ...SoftwareUpdate`, `sysadminctl -screenLock status`, `pmset -g` | yes |
 | security-posture | `csrutil authenticated-root status`, `fdesetup status` | no (denied here) |
 | security-posture | per-user `askForPassword`, `askForPasswordDelay`, Lockdown Mode `LDMGlobalEnabled` | key absent here; the key names are not proven to be where macOS 27 stores the setting |
 | security-posture | `bputil -d` | no (needs root) |
@@ -73,10 +119,10 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | biometrics-unlock | `bioutil -c` | yes (count of enrolled templates; 0 on ASIAGO for uid 501) |
 | biometrics-unlock | `bioutil -r`, `bioutil -rs` | no (denied here) |
 | biometrics-unlock | Apple Watch unlock | by hand |
-| software | `softwareupdate -l` | no (skipped by `--offline`, needs network) |
-| software | `brew services list` | yes (as a normal user; brew refuses root) |
-| software | `codesign -dv` and `spctl -a -vv` for each app | codesign yes; `spctl -a -vv` returned "internal error in Code Signing subsystem" in the sandbox, so unproven |
+| software | `softwareupdate -l --no-scan` | no (skipped by `--offline`; `--no-scan` is listed by `softwareupdate -h` on ASIAGO) |
+| software | `brew services list` | not run as root (`SKIPPED AS ROOT`); run it by hand without sudo |
+| software | `codesign -dv -- <app>` and `spctl --assess --no-cache -vv -- <app>` for each app | codesign yes; `spctl` returned "internal error in Code Signing subsystem" in the sandbox, so unproven |
 
 ## Undo
 
-There is nothing to undo. Delete the bundle file when done; it holds sudoers contents, listening ports and key comments, so treat it as private.
+There is nothing to undo. The script creates no file; your shell creates the bundle. Delete it when done; it holds sudoers contents, listening ports and key comments, so treat it as private.
