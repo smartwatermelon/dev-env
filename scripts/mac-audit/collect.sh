@@ -1,17 +1,38 @@
 #!/bin/bash
-# READ-ONLY macOS settings audit; writes only the --out bundle.
-# Usage and rules: docs/runbooks/mac-audit.md. Bash 3.2 safe.
-unset CDPATH
+# READ-ONLY macOS audit: bundle on stdout, progress on stderr; opens no file.
+# Rules: docs/runbooks/mac-audit.md. Bash 3.2 safe.
+unset IFS CDPATH BASH_ENV ENV
 umask 077
+cd / || exit 2
+NL='
+'
 
-PERL_BIN="${PERL_BIN:-perl}"
-FW_BIN="${FW_BIN:-/usr/libexec/ApplicationFirewall/socketfilterfw}"
-SSHD_BIN="${SSHD_BIN:-/usr/sbin/sshd}"
-PLISTBUDDY_BIN="${PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}"
+# Root, or the test switch (which only tightens): pinned PATH, *_BIN and SYSROOT ignored.
+IS_ROOT=0
+[ "${EUID}" = "0" ] && IS_ROOT=1
+HARDEN="${IS_ROOT}"
+[ "${MAC_AUDIT_FORCE_ROOT_MODE:-}" = "1" ] && HARDEN=1
+PLAN_ONLY=0
+[ "${MAC_AUDIT_PLAN_ONLY:-}" = "1" ] && PLAN_ONLY=1
+if [ "${HARDEN}" = "1" ]; then
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec
+  export PATH
+  hash -r
+  PERL_BIN=/usr/bin/perl
+  FW_BIN=/usr/libexec/ApplicationFirewall/socketfilterfw
+  SSHD_BIN=/usr/sbin/sshd
+  PLISTBUDDY_BIN=/usr/libexec/PlistBuddy
+  SR=""
+else
+  PERL_BIN="${PERL_BIN:-perl}"
+  FW_BIN="${FW_BIN:-/usr/libexec/ApplicationFirewall/socketfilterfw}"
+  SSHD_BIN="${SSHD_BIN:-/usr/sbin/sshd}"
+  PLISTBUDDY_BIN="${PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}"
+  SR="${MAC_AUDIT_SYSROOT:-}"
+fi
 # Homebrew would otherwise run "brew update" (network, writes) before "brew services list".
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
 
-OUT=""
 OFFLINE=0
 TIMEOUT=20
 APP_TIMEOUT=10
@@ -19,16 +40,11 @@ N_PROBES=0
 N_NOTREAD=0
 
 usage() {
-  echo "usage: sudo /bin/bash collect.sh [--out FILE] [--offline] [--timeout SECS]" >&2
+  echo "usage: sudo /bin/bash collect.sh [--offline] [--timeout SECS]   (bundle goes to stdout)" >&2
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out)
-      [ $# -ge 2 ] || { usage; exit 2; }
-      OUT="$2"
-      shift 2
-      ;;
     --offline)
       OFFLINE=1
       shift
@@ -57,86 +73,25 @@ case "${TIMEOUT}" in
   *) ;;
 esac
 
-IS_ROOT=0
-[ "$(id -u)" = "0" ] && IS_ROOT=1
-
-# Invoking user and scanned users: dscacheutil records with uid >= 500.
-f_users500() {
-  awk '/^name:/{n=$2} /^uid:/{u=$2} /^dir:/{ if (u+0 >= 500 && u+0 < 65534) print n ":" u ":" $2 }'
+# --- output: stdout only, every write checked ---------------------------------
+die_write() {
+  echo "mac-audit: cannot write the bundle to stdout; stopping (bundle incomplete)" >&2
+  exit 3
 }
-
-USER_NAMES=()
-USER_UIDS=()
-USER_HOMES=()
-raw_users="$("${PERL_BIN}" -e 'alarm shift; exec @ARGV or exit 127' 15 dscacheutil -q user 2>/dev/null </dev/null | f_users500)"
-while IFS=: read -r un uu uh; do
-  [ -n "${un}" ] || continue
-  USER_NAMES[${#USER_NAMES[@]}]="${un}"
-  USER_UIDS[${#USER_UIDS[@]}]="${uu}"
-  USER_HOMES[${#USER_HOMES[@]}]="${uh}"
-done <<EOF
-${raw_users}
-EOF
-
-if [ "${IS_ROOT}" = "1" ] && [ -n "${SUDO_USER:-}" ]; then
-  INV_USER="${SUDO_USER}"
-else
-  INV_USER="$(id -un)"
-fi
-INV_UID="$(id -u "${INV_USER}" 2>/dev/null)"
-INV_HOME=""
-i=0
-while [ "${i}" -lt "${#USER_NAMES[@]}" ]; do
-  if [ "${USER_NAMES[${i}]}" = "${INV_USER}" ]; then INV_HOME="${USER_HOMES[${i}]}"; fi
-  i=$((i + 1))
-done
-if [ -z "${INV_HOME}" ]; then
-  if [ "${IS_ROOT}" = "1" ] && [ -d "/Users/${INV_USER}" ]; then
-    INV_HOME="/Users/${INV_USER}"
-  else
-    INV_HOME="${HOME}"
-  fi
-fi
-[ -n "${INV_UID}" ] || INV_UID="$(id -u)"
-
-# Users whose home we scan: all uid>=500 users as root, only the invoking user otherwise.
-SCAN_NAMES=()
-SCAN_HOMES=()
-if [ "${IS_ROOT}" = "1" ] && [ "${#USER_NAMES[@]}" -gt 0 ]; then
-  i=0
-  while [ "${i}" -lt "${#USER_NAMES[@]}" ]; do
-    SCAN_NAMES[${#SCAN_NAMES[@]}]="${USER_NAMES[${i}]}"
-    SCAN_HOMES[${#SCAN_HOMES[@]}]="${USER_HOMES[${i}]}"
-    i=$((i + 1))
-  done
-else
-  SCAN_NAMES[0]="${INV_USER}"
-  SCAN_HOMES[0]="${INV_HOME}"
-fi
-
-# --- the one output file ------------------------------------------------------
-if [ -z "${OUT}" ]; then
-  host_short="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-  [ -n "${host_short}" ] || host_short="unknown"
-  OUT="${INV_HOME}/mac-audit-${host_short}-$(date +%Y%m%d).txt"
-fi
-if ! : >"${OUT}" 2>/dev/null; then
-  echo "mac-audit: cannot create ${OUT}" >&2
-  exit 2
-fi
-chmod 600 "${OUT}"
-if [ "${IS_ROOT}" = "1" ] && [ -n "${SUDO_USER:-}" ]; then
-  chown "${SUDO_USER}" "${OUT}" 2>/dev/null
-fi
-exec 3>>"${OUT}"
-
-emit() { printf '%s\n' "$*" >&3; }
+trap 'printf "\n## aborted\n" 2>/dev/null; echo "mac-audit: aborted (bundle incomplete)" >&2; exit 130' INT TERM
+trap die_write PIPE
+emit() { printf '%s\n' "$*" 2>/dev/null || die_write; }
+# esc TEXT: sets ESC to TEXT with control characters (newline included) shown as "?".
+esc() { ESC="${1//[[:cntrl:]]/?}"; }
 section() {
   emit ""
   emit "## $1"
   echo "mac-audit: $1" >&2
 }
-sub() { emit "### $1"; }
+sub() {
+  esc "$1"
+  emit "### ${ESC}"
+}
 
 # --- probe machinery ----------------------------------------------------------
 CAP=""
@@ -147,6 +102,11 @@ capture() {
   local tmo="$1"
   shift
   CAP_MISSING=0
+  if [ "${PLAN_ONLY}" = "1" ]; then
+    CAP=""
+    CAP_RC=0
+    return 0
+  fi
   if ! command -v "$1" >/dev/null 2>&1; then
     CAP="command not found: $1"
     CAP_RC=127
@@ -159,16 +119,35 @@ capture() {
     CAP_MISSING=1
     return 0
   fi
-  CAP="$("${PERL_BIN}" -e 'alarm shift; exec @ARGV or exit 127' "${tmo}" "$@" 2>&1 </dev/null)"
+  CAP="$("${PERL_BIN}" -e 'alarm shift; exec @ARGV; print STDERR "cannot execute: $!\n"; exit 127' "${tmo}" "$@" 2>&1 </dev/null)"
   CAP_RC=$?
   return 0
 }
 
-# Safety net on every probe: drop any line that looks like key material or a secret.
+# Every probe's output: PEM blocks dropped, secret-looking values replaced, control characters shown as "?".
 f_redact() {
-  awk '{ l = tolower($0)
-    if (l ~ /private key|begin [a-z ]*key/ || (l ~ /(^|[^a-z])(password|passphrase|psk|token|secret)s?[ \t]*[=:]/ && l !~ /:[ \t]*\*?[ \t]*$/)) print "[REDACTED: line matched a secret pattern]"
-    else print }'
+  awk '
+    BEGIN { w = "(password|passphrase|psk|token|secret|key|auth|bearer|credential|pass)" }
+    pem { if ($0 ~ /-----END [A-Z0-9 ]+-----/) pem = 0; next }
+    /-----BEGIN [A-Z0-9 ]+-----/ { print "[REDACTED: PEM block]"; if ($0 !~ /-----END [A-Z0-9 ]+-----/) pem = 1; next }
+    { s = $0
+      gsub(/\t/, "    ", s)
+      gsub(/[[:cntrl:]]/, "?", s)
+      gsub(/:\/\/[^\/@ :]+:[^\/@ ]*@/, "://[REDACTED]@", s)
+      l = tolower(s)
+      if (match(l, /authorization[ ]*:/)) { s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"; l = tolower(s) }
+      while (match(l, "--[a-z0-9_-]*" w "[a-z0-9_-]*(=|[ ]+)[^ []")) {
+        p = RSTART + RLENGTH - 1
+        n = vlen(substr(s, p))
+        s = substr(s, 1, p - 1) "[REDACTED]" substr(s, p + n)
+        l = tolower(s)
+      }
+      if (match(l, "(^|[^a-z0-9])[a-z0-9_.-]*" w "s?[\"]?[ ]*[=:]")) {
+        v = substr(s, RSTART + RLENGTH)
+        if (tolower(v) !~ /^[ ]*"?(0|1|yes|no|true|false|on|off|\*)?"?;?[ ]*$/) s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"
+      }
+      print s }
+    function vlen(t) { return match(t, /^[^ ]+/) ? RLENGTH : 0 }'
 }
 
 shown_cmd() {
@@ -187,20 +166,69 @@ apply_filter() {
     f_nat) f_nat ;;
     f_presence) f_presence ;;
     f_authkeys) f_authkeys ;;
+    f_envkeys) f_envkeys ;;
     *) cat ;;
   esac
 }
 
-# probe FILTER TIMEOUT CMD...: print "$ CMD", "# exit: N", the output, and a verdict line.
+# verdict: one line when the probe did not succeed. Keyed on exit status first, then on the tool's own message.
+verdict() {
+  local base="$1" tmo="$2" first="$3"
+  if [ "${CAP_RC}" = "142" ]; then
+    emit "NOT READABLE: timed out after ${tmo}s"
+    N_NOTREAD=$((N_NOTREAD + 1))
+    return 0
+  fi
+  case "${CAP}" in
+    *"Permission denied"* | *"Operation not permitted"*) ;;
+    *"is not signed at all"*)
+      emit "FINDING: unsigned: the code object has no signature"
+      return 0
+      ;;
+    *"No such file or directory"* | *"File Doesn't Exist"*)
+      emit "ABSENT: the file does not exist"
+      return 0
+      ;;
+    *"Could not find service"*)
+      emit "ABSENT: launchd has no such service"
+      return 0
+      ;;
+    *"Does Not Exist"* | *"does not exist"* | *"Could not find key"* | *"Domain "*" not found"* | *"data was not found"*)
+      emit "ABSENT: key or value is not set"
+      return 0
+      ;;
+    *"no crontab for"*)
+      emit "ABSENT: no crontab"
+      return 0
+      ;;
+    *) ;;
+  esac
+  if [ "${base}" = "spctl" ] && [ "${CAP_RC}" = "3" ]; then
+    emit "FINDING: Gatekeeper assessment denied (spctl exit 3)"
+  elif [ "${base}" = "grep" ] && [ "${CAP_RC}" = "1" ]; then
+    emit "NO MATCH: grep found nothing"
+  else
+    emit "NOT READABLE: exit status ${CAP_RC}: ${first}${HINT:+ (${HINT})}"
+    N_NOTREAD=$((N_NOTREAD + 1))
+  fi
+}
+
+# probe FILTER TIMEOUT CMD...: print "$ CMD", "# exit: N", the output as "| " lines, and a verdict line.
 probe() {
-  local filter="$1" tmo="$2" out base first
+  local filter="$1" tmo="$2" out first
   shift 2
   N_PROBES=$((N_PROBES + 1))
   emit "\$ $(shown_cmd "$@")"
+  if [ "${PLAN_ONLY}" = "1" ]; then
+    emit "# exit: n/a"
+    emit "PLANNED: not run (plan-only mode)"
+    return 0
+  fi
   capture "${tmo}" "$@"
   if [ "${CAP_MISSING}" = "1" ]; then
     emit "# exit: n/a"
-    emit "NOT READABLE: ${CAP}"
+    esc "${CAP}"
+    emit "NOT READABLE: ${ESC}"
     N_NOTREAD=$((N_NOTREAD + 1))
     return 0
   fi
@@ -210,30 +238,12 @@ probe() {
   fi
   out="$(printf '%s\n' "${out}" | f_redact)"
   emit "# exit: ${CAP_RC}"
-  if [ -n "${out}" ]; then emit "${out}"; else emit "(no output)"; fi
-  base="${1##*/}"
-  first="$(printf '%s\n' "${CAP}" | sed -n '1p' | cut -c1-160)"
-  if [ "${CAP_RC}" = "142" ]; then
-    emit "NOT READABLE: timed out after ${tmo}s"
-    N_NOTREAD=$((N_NOTREAD + 1))
-  elif [ "${CAP_RC}" != "0" ]; then
-    case "${CAP}" in
-      *"is not signed at all"*)
-        emit "UNSIGNED: the code object has no signature"
-        ;;
-      *"Could not find key"* | *"does not exist"* | *"Does Not Exist"* | *"data was not found"*)
-        emit "ABSENT: key or value is not set"
-        ;;
-      *)
-        if [ "${base}" = "grep" ] && [ "${CAP_RC}" = "1" ]; then
-          emit "NO MATCH: grep found nothing"
-        else
-          emit "NOT READABLE: exit status ${CAP_RC}: ${first}${HINT:+ (${HINT})}"
-          N_NOTREAD=$((N_NOTREAD + 1))
-        fi
-        ;;
-    esac
-  fi
+  if [ -n "${out}" ]; then emit "| ${out//${NL}/${NL}| }"; else emit "(no output)"; fi
+  [ "${CAP_RC}" = "0" ] && return 0
+  first="${out}"
+  [ -n "${filter}" ] && first="$(printf '%s\n' "${CAP}" | f_redact)"
+  first="${first%%"${NL}"*}"
+  verdict "${1##*/}" "${tmo}" "${first:0:160}"
   return 0
 }
 HINT=""
@@ -269,13 +279,24 @@ skipped() {
   emit "# exit: n/a"
   emit "SKIPPED: ${SKIP_WHY}"
 }
+skipped_root() {
+  N_PROBES=$((N_PROBES + 1))
+  emit "\$ $(shown_cmd "$@")"
+  emit "# exit: n/a"
+  emit "SKIPPED AS ROOT: run by hand without sudo"
+}
+# rootnote: after a per-user probe that, under sudo, describes root instead.
+rootnote() {
+  if [ "${IS_ROOT}" = "1" ]; then emit "NOTE: describes root under sudo; run it by hand without sudo (see runbook)"; fi
+}
 
 # --- filters ------------------------------------------------------------------
-f_uid500() { awk '/^name:/{n=$2} /^uid:/{u=$2} /^dir:/{ if (u+0 >= 500 && u+0 < 65534) print n " uid=" u " home=" $2 }'; }
+f_uid500() { awk '/^name:/{n=$2} /^uid:/{u=$2} /^dir:/{ if (500 <= u+0 && u+0 < 65534) print n " uid=" u " home=" $2 }'; }
 f_codesign() { grep -E '^(Identifier|TeamIdentifier|Authority|Signature|Format|Timestamp|Info.plist)|not signed|code object|No such file|nvalid'; }
 f_launchd_state() { grep -E '^[[:space:]]*(state|pid|program|path|type|active count|runs|last exit code|disabled) ='; }
 f_nat() { grep -E 'Enabled|PrimaryInterface'; }
 f_presence() { awk 'NF && !/not found|Error/ { found = 1 } END { print (found ? "present (value not printed)" : "absent") }'; }
+f_envkeys() { awk '{ i = index($0, " = "); if (i) print substr($0, 1, i - 1) " (value not printed)"; else print }'; }
 f_authkeys() {
   awk '
     /^[ \t]*#/ || NF == 0 { next }
@@ -284,19 +305,107 @@ f_authkeys() {
       if (t == 0) { print "unparsed line (not printed)"; next }
       c = ""
       for (i = t + 2; i <= NF; i++) c = c (c == "" ? "" : " ") $i
-      printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : c), (t > 1 ? "yes (not printed)" : "no")
+      printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : c), (1 < t ? "yes (not printed)" : "no")
     }'
 }
 
+# --- users --------------------------------------------------------------------
+valid_name() { case "$1" in '' | [!a-z_]* | *[!a-z0-9_-]*) return 1 ;; *) return 0 ;; esac; }
+valid_uid() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# Scanned users: dscacheutil records with 500 <= uid < 65534 and a plain name.
+USER_NAMES=()
+USER_UIDS=()
+USER_HOMES=()
+N_ODD_USERS=0
+capture 15 dscacheutil -q user
+raw_users=""
+if [ "${CAP_RC}" = "0" ]; then
+  raw_users="$(printf '%s\n' "${CAP}" | awk '/^name:/{n=$2} /^uid:/{u=$2} /^dir:/{ if (500 <= u+0 && u+0 < 65534) print n ":" u ":" $2 }')"
+fi
+set -f
+IFS="${NL}"
+for line in ${raw_users}; do
+  un="${line%%:*}"
+  rest="${line#*:}"
+  uu="${rest%%:*}"
+  uh="${rest#*:}"
+  if valid_name "${un}" && valid_uid "${uu}" && [ "${uh#/}" != "${uh}" ]; then
+    USER_NAMES[${#USER_NAMES[@]}]="${un}"
+    USER_UIDS[${#USER_UIDS[@]}]="${uu}"
+    USER_HOMES[${#USER_HOMES[@]}]="${uh}"
+  else
+    N_ODD_USERS=$((N_ODD_USERS + 1))
+  fi
+done
+unset IFS
+set +f
+
+# Invoking user. As root only a SUDO_USER that is a plain name and resolves with id -u is trusted.
+INV_USER=""
+INV_UID=""
+INV_HOME=""
+if [ "${HARDEN}" = "1" ]; then
+  if valid_name "${SUDO_USER:-}"; then
+    capture 5 id -u "${SUDO_USER}"
+    if [ "${CAP_RC}" = "0" ] && valid_uid "${CAP}"; then
+      INV_USER="${SUDO_USER}"
+      INV_UID="${CAP}"
+    fi
+  fi
+else
+  capture 5 id -un
+  [ "${CAP_RC}" = "0" ] && valid_name "${CAP}" && INV_USER="${CAP}"
+  capture 5 id -u
+  [ "${CAP_RC}" = "0" ] && valid_uid "${CAP}" && INV_UID="${CAP}"
+fi
+i=0
+while [ "${i}" -lt "${#USER_NAMES[@]}" ]; do
+  if [ -n "${INV_USER}" ] && [ "${USER_NAMES[${i}]}" = "${INV_USER}" ]; then INV_HOME="${USER_HOMES[${i}]}"; fi
+  i=$((i + 1))
+done
+if [ -z "${INV_HOME}" ] && [ -n "${INV_USER}" ] && [ "${HARDEN}" = "0" ]; then INV_HOME="${HOME}"; fi
+
+# Users whose home we scan: all listed users as root, only the invoking user otherwise.
+SCAN_NAMES=()
+SCAN_HOMES=()
+if [ "${IS_ROOT}" = "1" ]; then
+  i=0
+  while [ "${i}" -lt "${#USER_NAMES[@]}" ]; do
+    SCAN_NAMES[${#SCAN_NAMES[@]}]="${USER_NAMES[${i}]}"
+    SCAN_HOMES[${#SCAN_HOMES[@]}]="${USER_HOMES[${i}]}"
+    i=$((i + 1))
+  done
+elif [ -n "${INV_USER}" ] && [ -n "${INV_HOME}" ]; then
+  SCAN_NAMES[0]="${INV_USER}"
+  SCAN_HOMES[0]="${INV_HOME}"
+fi
+
 # --- header -------------------------------------------------------------------
-emit "# mac-audit bundle v1"
-emit "# generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-emit "# host: $(hostname 2>/dev/null)"
-emit "# invoking-user: ${INV_USER} uid=${INV_UID} home=${INV_HOME}"
+emit "# mac-audit bundle v2"
+capture 5 date -u +%Y-%m-%dT%H:%M:%SZ
+esc "${CAP}"
+emit "# generated: ${ESC}"
+capture 5 hostname
+esc "${CAP}"
+emit "# host: ${ESC}"
+if [ -n "${INV_USER}" ]; then
+  esc "${INV_HOME}"
+  emit "# invoking-user: ${INV_USER} uid=${INV_UID} home=${ESC:-unknown}"
+else
+  emit "# invoking-user: unknown (SUDO_USER missing, not a plain name, or not resolvable); probes for that user are skipped"
+fi
+[ "${N_ODD_USERS}" = "0" ] || emit "# users skipped (name or home not plain): ${N_ODD_USERS}"
 emit "# running-as-root: $([ "${IS_ROOT}" = "1" ] && echo yes || echo no)"
+esc "${PATH}"
+emit "# hardened: $([ "${HARDEN}" = "1" ] && echo yes || echo no) PATH=${ESC}"
+esc "perl=${PERL_BIN} plistbuddy=${PLISTBUDDY_BIN} socketfilterfw=${FW_BIN} sshd=${SSHD_BIN}"
+emit "# tools: ${ESC}"
+emit "# brew-probes: $([ "${HARDEN}" = "1" ] && echo "skipped as root" || echo run)"
 emit "# offline: $([ "${OFFLINE}" = "1" ] && echo yes || echo no)"
 emit "# per-probe timeout: ${TIMEOUT}s; per-app timeout: ${APP_TIMEOUT}s"
-emit "# read-only: every probe below only reads. auth_value legend: 0 denied, 1 unknown, 2 allowed, 3 limited."
+emit "# read-only: every probe below only reads. Probe output lines start with '| '."
+emit "# auth_value legend: 0 denied, 1 unknown, 2 allowed, 3 limited. A bundle without a final '## end' line is incomplete."
 
 # ==============================================================================
 section host
@@ -308,28 +417,36 @@ p sysctl -n hw.model
 p system_profiler SPHardwareDataType
 p uptime
 p sysctl -n kern.boottime
-sub "users with uid >= 500"
+sub "users with uid 500 and up"
 pf f_uid500 dscacheutil -q user
 sub "admin group members"
 p dscacheutil -q group -a name admin
 p dscl . -read /Groups/admin GroupMembership
 sub "auto-login and guest"
-p defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser
-p defaults read /Library/Preferences/com.apple.loginwindow GuestEnabled
+p defaults read "${SR}/Library/Preferences/com.apple.loginwindow" autoLoginUser
+p defaults read "${SR}/Library/Preferences/com.apple.loginwindow" GuestEnabled
 p sysadminctl -guestAccount status
 p sysadminctl -autologin status
 
 # ==============================================================================
 section privacy-tcc
 TCC_SQL="SELECT service, client, client_type, auth_value, datetime(last_modified,'unixepoch') AS last_modified, COALESCE(indirect_object_identifier,'') AS target FROM access ORDER BY service, client;"
+# tcc DB: open read-only by URI; %, ? and # in the path are percent-encoded.
+tcc() {
+  local u="$1"
+  u="${u//%/%25}"
+  u="${u//\?/%3f}"
+  u="${u//\#/%23}"
+  p sqlite3 -noinit -safe -readonly -header -separator '|' -cmd '.timeout 3000' -- "file:${u}?mode=ro" "${TCC_SQL}"
+}
 sub "system TCC database"
 HINT="needs root and Full Disk Access for the terminal"
-p sqlite3 -readonly -header -separator '|' -cmd '.timeout 3000' "/Library/Application Support/com.apple.TCC/TCC.db" "${TCC_SQL}"
+tcc "${SR}/Library/Application Support/com.apple.TCC/TCC.db"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   sub "user TCC database: ${SCAN_NAMES[${i}]}"
   HINT="needs Full Disk Access for the terminal"
-  p sqlite3 -readonly -header -separator '|' -cmd '.timeout 3000' "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db" "${TCC_SQL}"
+  tcc "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
   i=$((i + 1))
 done
 HINT=""
@@ -340,16 +457,23 @@ sub "Background Task Management"
 pr sfltool dumpbtm
 sub "launchd disabled overrides"
 p launchctl print-disabled system
-p launchctl print-disabled "gui/${INV_UID}"
+if [ -n "${INV_UID}" ]; then
+  p launchctl print-disabled "gui/${INV_UID}"
+else
+  SKIP_WHY="invoking user unknown"
+  skipped launchctl print-disabled "gui/(unknown)"
+fi
 p launchctl list
+rootnote
 
-# plist_summary FILE: Label, Program, ProgramArguments, RunAtLoad, KeepAlive, and the signature of what it runs.
+# plist_summary FILE: Label, Program, ProgramArguments index 0, RunAtLoad, KeepAlive, env keys, and its signature.
 plist_summary() {
   local f="$1" k prog
   sub "plist: ${f}"
-  for k in Label Program ProgramArguments RunAtLoad KeepAlive; do
+  for k in Label Program ProgramArguments:0 RunAtLoad KeepAlive; do
     p "${PLISTBUDDY_BIN}" -c "Print :${k}" "${f}"
   done
+  pf f_envkeys "${PLISTBUDDY_BIN}" -c "Print :EnvironmentVariables" "${f}"
   capture "${TIMEOUT}" "${PLISTBUDDY_BIN}" -c "Print :Program" "${f}"
   prog=""
   if [ "${CAP_RC}" = "0" ]; then
@@ -358,11 +482,16 @@ plist_summary() {
     capture "${TIMEOUT}" "${PLISTBUDDY_BIN}" -c "Print :ProgramArguments:0" "${f}"
     [ "${CAP_RC}" = "0" ] && prog="${CAP}"
   fi
+  case "${prog}" in
+    /*"${NL}"*) prog="" ;;
+    /*) ;;
+    *) prog="" ;;
+  esac
   if [ -n "${prog}" ]; then
-    probe f_codesign "${APP_TIMEOUT}" codesign -dv --verbose=2 "${prog}"
+    probe f_codesign "${APP_TIMEOUT}" codesign -dv --verbose=2 -- "${prog}"
   else
     N_PROBES=$((N_PROBES + 1))
-    emit "\$ (codesign skipped: no Program or ProgramArguments in the plist)"
+    emit "\$ (codesign skipped: no absolute Program or ProgramArguments:0 in the plist)"
     emit "# exit: n/a"
     emit "NOT READABLE: no program path to check"
     N_NOTREAD=$((N_NOTREAD + 1))
@@ -371,14 +500,14 @@ plist_summary() {
 scan_plist_dir() {
   local d="$1" f
   sub "directory: ${d}"
-  p ls -la "${d}"
+  p ls -la -- "${d}"
   for f in "${d}"/*.plist; do
-    [ -e "${f}" ] || continue
+    [ -f "${f}" ] || continue
     plist_summary "${f}"
   done
 }
-scan_plist_dir /Library/LaunchDaemons
-scan_plist_dir /Library/LaunchAgents
+scan_plist_dir "${SR}/Library/LaunchDaemons"
+scan_plist_dir "${SR}/Library/LaunchAgents"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   scan_plist_dir "${SCAN_HOMES[${i}]}/Library/LaunchAgents"
@@ -387,11 +516,12 @@ done
 sub "login items (see also the Background Task Management dump above)"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
-  p ls -la "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.backgroundtaskmanagementagent"
+  p ls -la -- "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.backgroundtaskmanagementagent"
   i=$((i + 1))
 done
 sub "crontabs"
 p crontab -l
+rootnote
 if [ "${IS_ROOT}" = "1" ]; then
   i=0
   while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
@@ -399,14 +529,14 @@ if [ "${IS_ROOT}" = "1" ]; then
     i=$((i + 1))
   done
 fi
-pr ls -la /var/at/tabs
-p ls -la /etc/crontab
+pr ls -la -- "${SR}/var/at/tabs"
+p ls -la -- "${SR}/etc/crontab"
 sub "periodic additions"
-p ls -la /etc/periodic/daily /etc/periodic/weekly /etc/periodic/monthly
-p ls -la /usr/local/etc/periodic
+p ls -la -- "${SR}/etc/periodic/daily" "${SR}/etc/periodic/weekly" "${SR}/etc/periodic/monthly"
+p ls -la -- "${SR}/usr/local/etc/periodic"
 sub "login and logout hooks"
-p defaults read /Library/Preferences/com.apple.loginwindow LoginHook
-p defaults read /Library/Preferences/com.apple.loginwindow LogoutHook
+p defaults read "${SR}/Library/Preferences/com.apple.loginwindow" LoginHook
+p defaults read "${SR}/Library/Preferences/com.apple.loginwindow" LogoutHook
 
 # ==============================================================================
 section extensions-profiles
@@ -430,8 +560,7 @@ p "${FW_BIN}" --getblockall
 p "${FW_BIN}" --getallowsigned
 p "${FW_BIN}" --listapps
 sub "automatic updates"
-p defaults read /Library/Preferences/com.apple.SoftwareUpdate
-p softwareupdate --schedule
+p defaults read "${SR}/Library/Preferences/com.apple.SoftwareUpdate"
 sub "screen lock and password after sleep"
 p sysadminctl -screenLock status
 i=0
@@ -446,7 +575,7 @@ pr bputil -d
 sub "Find My Mac (presence of the activation record only; the value is never printed)"
 pf f_presence nvram fmm-mobileme-token-FMM
 sub "Lockdown Mode"
-p defaults read /Library/Preferences/.GlobalPreferences LDMGlobalEnabled
+p defaults read "${SR}/Library/Preferences/.GlobalPreferences" LDMGlobalEnabled
 
 # ==============================================================================
 section sharing-remote
@@ -471,9 +600,10 @@ while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   i=$((i + 1))
 done
 sub "Internet Sharing"
-pf f_nat defaults read /Library/Preferences/SystemConfiguration/com.apple.nat
+pf f_nat defaults read "${SR}/Library/Preferences/SystemConfiguration/com.apple.nat"
 sub "Bluetooth Sharing"
 p defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
+rootnote
 sub "Content Caching"
 p AssetCacheManagerUtil status
 sub "listening sockets with owning process"
@@ -483,65 +613,77 @@ p lsof -nP -iUDP
 # ==============================================================================
 section sudo-ssh
 sub "sudoers"
-pr cat /etc/sudoers
-p ls -la /etc/sudoers.d
-for f in /etc/sudoers.d/*; do
+pr cat -- "${SR}/etc/sudoers"
+p ls -la -- "${SR}/etc/sudoers.d"
+for f in "${SR}"/etc/sudoers.d/*; do
   [ -e "${f}" ] || continue
-  pr cat "${f}"
+  pr cat -- "${f}"
 done
 sub "PAM for sudo (is pam_tid present)"
-p cat /etc/pam.d/sudo
-p cat /etc/pam.d/sudo_local
-p grep -n pam_tid /etc/pam.d/sudo /etc/pam.d/sudo_local
+p cat -- "${SR}/etc/pam.d/sudo"
+p cat -- "${SR}/etc/pam.d/sudo_local"
+p grep -n pam_tid -- "${SR}/etc/pam.d/sudo" "${SR}/etc/pam.d/sudo_local"
 sub "sshd configuration"
-p cat /etc/ssh/sshd_config
-p ls -la /etc/ssh/sshd_config.d
-for f in /etc/ssh/sshd_config.d/*; do
+p cat -- "${SR}/etc/ssh/sshd_config"
+p ls -la -- "${SR}/etc/ssh/sshd_config.d"
+for f in "${SR}"/etc/ssh/sshd_config.d/*; do
   [ -e "${f}" ] || continue
-  p cat "${f}"
+  p cat -- "${f}"
 done
 pr "${SSHD_BIN}" -T
 sub "authorized_keys: key type and comment only; key bodies are never printed"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
-  pf f_authkeys cat "${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
+  pf f_authkeys cat -- "${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
   i=$((i + 1))
 done
 sub "names in ~/.ssh (listing only; private key contents are never read)"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
-  p ls -la "${SCAN_HOMES[${i}]}/.ssh"
+  p ls -la -- "${SCAN_HOMES[${i}]}/.ssh"
   i=$((i + 1))
 done
 
 # ==============================================================================
 section biometrics-unlock
-sub "Touch ID (under sudo, bioutil reports for root; see the runbook)"
+sub "Touch ID"
 p bioutil -r
+rootnote
 p bioutil -rs
+rootnote
 p bioutil -c
+rootnote
 sub "Apple Watch unlock (Auto Unlock)"
-byhand "System Settings > Touch ID & Password > Apple Watch"
+byhand "System Settings, Touch ID & Password, Apple Watch"
 
 # ==============================================================================
 section software
-sub "pending software updates (list only, nothing is installed)"
+sub "pending software updates (cached list only: --no-scan; nothing is installed)"
 if [ "${OFFLINE}" = "1" ]; then
-  SKIP_WHY="--offline given; softwareupdate -l contacts Apple"
-  skipped softwareupdate -l
+  SKIP_WHY="--offline given; softwareupdate may contact Apple"
+  skipped softwareupdate -l --no-scan
 else
-  probe "" 120 softwareupdate -l
+  probe "" 120 softwareupdate -l --no-scan
 fi
-sub "Homebrew services (brew refuses to run as root; run by hand without sudo if this is empty)"
-p brew services list
+sub "Homebrew services"
+if [ "${HARDEN}" = "1" ]; then
+  skipped_root brew services list
+else
+  p brew services list
+fi
 sub "installed apps: signing team and Gatekeeper assessment"
 app_summary() {
   local a="$1"
   sub "app: ${a}"
-  probe f_codesign "${APP_TIMEOUT}" codesign -dv --verbose=2 "${a}"
-  probe "" "${APP_TIMEOUT}" spctl -a -vv "${a}"
+  probe f_codesign "${APP_TIMEOUT}" codesign -dv --verbose=2 -- "${a}"
+  if [ "${OFFLINE}" = "1" ]; then
+    SKIP_WHY="--offline given; a Gatekeeper assessment may contact Apple"
+    skipped spctl --assess --no-cache -vv -- "${a}"
+  else
+    probe "" "${APP_TIMEOUT}" spctl --assess --no-cache -vv -- "${a}"
+  fi
 }
-for a in /Applications/*.app; do
+for a in "${SR}"/Applications/*.app; do
   [ -e "${a}" ] || continue
   app_summary "${a}"
 done
@@ -555,9 +697,10 @@ while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
 done
 
 # ==============================================================================
-section end
+section summary
 emit "probes: ${N_PROBES}"
 emit "not-readable: ${N_NOTREAD}"
-exec 3>&-
-echo "mac-audit: wrote ${OUT} (${N_PROBES} probes, ${N_NOTREAD} not readable)"
+emit ""
+emit "## end"
+echo "mac-audit: done (${N_PROBES} probes, ${N_NOTREAD} not readable)" >&2
 exit 0

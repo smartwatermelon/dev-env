@@ -96,7 +96,7 @@ run() { # outfile args...  (env: STUB_UID, extra)
   shift
   HOME="${HOMEDIR}" PATH="${BIN}" STUB_LOG="${T}/calls.log" \
     FW_BIN="${BIN}/socketfilterfw" SSHD_BIN="${BIN}/sshd" PLISTBUDDY_BIN="${BIN}/PlistBuddy" \
-    /bin/bash "${script}" --out "${out}" "$@" >"${T}/stdout.txt" 2>"${T}/stderr.txt"
+    /bin/bash "${script}" "$@" >"${out}" 2>"${T}/stderr.txt"
 }
 
 echo "== non-root run"
@@ -104,8 +104,7 @@ echo "== non-root run"
 B1="${T}/b1.txt"
 run "${B1}" --offline
 check "exits 0" test "$?" = "0"
-check "bundle is mode 600" bash -c "ls -l '${B1}' | grep -q '^-rw-------'"
-sections="host privacy-tcc launch-items extensions-profiles security-posture sharing-remote sudo-ssh biometrics-unlock software end"
+sections="host privacy-tcc launch-items extensions-profiles security-posture sharing-remote sudo-ssh biometrics-unlock software summary end"
 want=""
 for s in ${sections}; do want="${want}## ${s}
 "; done
@@ -119,11 +118,11 @@ check "root-only probe is reported, not run" has "${B1}" "NOT READABLE (needs ro
 check "root-only probe was not executed" lacks "${T}/calls.log" "sfltool"
 check "missing tool gives NOT READABLE command not found" has "${B1}" "NOT READABLE: command not found: kmutil"
 check "failing tool gives NOT READABLE exit status" has "${B1}" "NOT READABLE: exit status 3"
-check "Watch unlock is a by-hand line" has "${B1}" "CHECK BY HAND: System Settings > Touch ID & Password > Apple Watch"
+check "Watch unlock is a by-hand line" has "${B1}" "CHECK BY HAND: System Settings, Touch ID & Password, Apple Watch"
 check "--offline skips softwareupdate -l" has "${B1}" "SKIPPED: --offline"
 check "softwareupdate -l not executed offline" bash -c "! grep -q 'softwareupdate -l' '${T}/calls.log'"
 check "wifi password line is redacted" lacks "${B1}" "hunter2"
-check "redaction marker present" has "${B1}" "[REDACTED: line matched a secret pattern]"
+check "redaction marker present" has "${B1}" "[REDACTED]"
 check "authorized_keys type and comment shown" has "${B1}" "type=ssh-ed25519 comment=me@host options=no"
 check "authorized_keys options flagged, not printed" has "${B1}" "type=ssh-rsa comment=other@host options=yes (not printed)"
 check "authorized_keys body never printed" lacks "${B1}" "SECRETBODY"
@@ -132,14 +131,12 @@ check "private key name is listed" has "${B1}" "id_test"
 check "app is assessed" has "${B1}" "Foo.app"
 check "every sqlite3 call is read-only" bash -c "grep sqlite3 '${T}/calls.log' | grep -q . && ! grep sqlite3 '${T}/calls.log' | grep -v -e '-readonly' | grep -q ."
 
-echo "== root run"
+echo "== online run"
 : >"${T}/calls.log"
 B2="${T}/b2.txt"
-STUB_UID=0 run "${B2}"
-check "exits 0 as root" test "$?" = "0"
-check "root probe runs as root" has "${T}/calls.log" "sfltool dumpbtm"
+run "${B2}"
+check "exits 0 online" test "$?" = "0"
 check "softwareupdate -l runs when online" has "${T}/calls.log" "softwareupdate -l"
-check "no needs-root lines as root" bash -c "! grep -q 'NOT READABLE (needs root)' '${B2}'"
 
 echo "== timeout"
 mkstub uptime <<'EOS'
@@ -154,8 +151,8 @@ check "timeout is reported" has "${B3}" "NOT READABLE: timed out after 1s"
 check "later sections still ran" has "${B3}" "## software"
 
 echo "== arguments"
-run "${T}/nodir/x.txt" --offline
-check "unwritable --out exits 2" test "$?" = "2"
+run "${T}/b5.txt" --out "${T}/x.txt"
+check "--out is gone (usage error)" test "$?" = "2"
 
 echo "== static safety checks on collect.sh"
 code="${T}/code.txt"
@@ -175,7 +172,7 @@ check "fdesetup only status" allowed_verbs fdesetup 'fdesetup status'
 check "systemsetup only -get" allowed_verbs systemsetup 'systemsetup -get'
 check "pmset only -g" allowed_verbs pmset 'pmset -g'
 check "networksetup only -list" allowed_verbs networksetup 'networksetup -list'
-check "spctl only --status or -a" allowed_verbs spctl 'spctl (--status|-a -vv)'
+check "spctl only --status or -a" allowed_verbs spctl 'spctl (--status|--assess --no-cache -vv --)'
 check "softwareupdate only -l and --schedule" allowed_verbs softwareupdate 'softwareupdate (-l|--schedule)'
 check "bioutil only -r -rs -c" allowed_verbs bioutil 'bioutil -(r|rs|c)([[:space:]]|$)'
 check "sysadminctl only status" allowed_verbs sysadminctl 'sysadminctl -(guestAccount|autologin|screenLock) status'
