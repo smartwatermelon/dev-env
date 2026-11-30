@@ -365,9 +365,17 @@ npx wrangler@4 kv key get swm-macos:drill-result --binding STATE --remote   # RE
 
 Expected: the ntfy alert "macOS runner: drill of the watchdog alert path". The NOS runner shows no new alerts. If unset, also expect `macOS runner: online …`.
 
-**F. Restart drill** (proves the lost-run re-run):
+**E2. Create the drill mode labels** (once, before the first use in F):
 
 ```bash
+gh label create drill-f --repo smartwatermelon/dotfiles --description "Drill mode: restart-drill only" --color D93F0B
+gh label create drill-g --repo smartwatermelon/dotfiles --description "Drill mode: route-probe only" --color 0E8A16
+```
+
+**F. Restart drill** (proves the lost-run re-run). The drill workflow reads a mode from the PR labels on reopen: `drill-f` starts only `restart-drill`, `drill-g` starts only `route-probe`, and no label or both labels start nothing. Set exactly one label before each reopen.
+
+```bash
+gh pr edit <N> --repo smartwatermelon/dotfiles --remove-label drill-g --add-label drill-f
 gh pr close <N> --repo smartwatermelon/dotfiles && gh pr reopen <N> --repo smartwatermelon/dotfiles
 gh run list --repo smartwatermelon/dotfiles --workflow watchdog-drill.yml --limit 1   # wait until in_progress
 ```
@@ -384,19 +392,33 @@ Expected:
 - Within about 2 macOS ticks after it is marked failed, attempt 2 appears and runs on a new `mimolette-macos-*` runner.
 - No alert.
 
+Do not start G until attempt 2 has finished (success or failure) and the F run is `completed`. Check with:
+
+```bash
+gh run list --repo smartwatermelon/dotfiles --workflow watchdog-drill.yml --limit 3
+```
+
 Report nothing; the agent reads the run.
 
-**G. Failover drill** (proves #252's fallback). On MIMOLETTE:
+**G. Failover drill** (proves #252's fallback). Both G reopens start only `route-probe`. First swap the label, then confirm no `restart-drill` work is left:
+
+```bash
+gh pr edit <N> --repo smartwatermelon/dotfiles --remove-label drill-f --add-label drill-g
+gh run list --repo smartwatermelon/dotfiles --workflow watchdog-drill.yml --status queued --status in_progress   # must list nothing
+```
+
+If it lists a queued or running `restart-drill` run, cancel only that run (`gh run cancel <run-id> --repo smartwatermelon/dotfiles`); touch no other CI. Then, on MIMOLETTE:
 
 ```bash
 launchctl bootout gui/$(id -u)/com.smartwatermelon.swm-macos-runner
 ```
 
 1. Wait for `macOS runner: down. SWM_MACOS_RUNNER set to macos-latest …` (20 to 30 min). **REPORT the time.**
-2. Run `gh pr close <N> --repo smartwatermelon/dotfiles && gh pr reopen <N> --repo smartwatermelon/dotfiles`. The `route-probe` job now runs hosted.
+2. Run `gh pr close <N> --repo smartwatermelon/dotfiles && gh pr reopen <N> --repo smartwatermelon/dotfiles`. Only `route-probe` starts, and it runs hosted. **REPORT** the job-level runner name from the `route-probe` job log or step summary (the workflow-wide conclusion is not proof).
 3. Run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.smartwatermelon.swm-macos-runner.plist`.
-4. Wait for `macOS runner: recovered …` (about 20 min). **REPORT the time.**
-5. Close and reopen the PR once more. `route-probe` runs on `mimolette-macos-*`.
+4. Before waiting for recovery, repeat the `--status queued --status in_progress` run list above. It must list nothing, so no stale `restart-drill` job can take the only local slot.
+5. Wait for `macOS runner: recovered …` (about 20 min). **REPORT the time.**
+6. Close and reopen the PR once more (label still `drill-g`). Only `route-probe` starts, and it runs on `mimolette-macos-*`. **REPORT** its job-level runner name.
 
 **H.** Tell the agent "batch done", with the REPORT values. Nothing else on MIMOLETTE changes. Task 4 arrives through the updater.
 
