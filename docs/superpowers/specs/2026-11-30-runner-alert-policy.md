@@ -1,7 +1,7 @@
-# Runner alert policy (draft)
+# Runner alert policy (decision F1 recorded)
 
-**Status: draft, 2026-11-30. One DECISION NEEDED (Andrew): F1. Open
-questions Q1 to Q9 are unanswered. D1 to D8 of the rollout spec are not
+**Status: decision F1 recorded, 2026-11-30. F1 (C, limit 4 hours) decided.
+Open questions Q1 to Q9 are still open. D1 to D8 of the rollout spec are not
 reopened.**
 
 ## Goal
@@ -25,10 +25,10 @@ NOS `update.sh:27`, macOS `lib.sh:17`, macOS `update.sh:33`, NOS
 `install.sh:142`) post a plain body. So every push today goes out at ntfy's
 default priority (3) and is audible. Current class for every row: **audible**.
 
-| # | Send site | Trigger | Proposed class |
+| # | Send site | Trigger | Class |
 |---|---|---|---|
-| W1 | `index.js:226` `down` (`decide.js:110`) | var is self-hosted, 2 unhealthy ticks in a row; sets fallback, cancels stuck runs | F1 table |
-| W2 | `index.js:226` `recovered` (`decide.js:115`) | var is fallback, 2 good ticks (doubles per flap, cap 16 ticks, about 160 min) | F1 table |
+| W1 | `index.js:226` `down` (`decide.js:110`) | var is self-hosted, 2 unhealthy ticks in a row; sets fallback, cancels stuck runs | quiet (F1) |
+| W2 | `index.js:226` `recovered` (`decide.js:115`) | var is fallback, 2 good ticks (doubles per flap, cap 16 ticks, about 160 min) | quiet; page class (Q2) if the 4-hour page was sent (F1, R5) |
 | W3 | `index.js:226` `online` (`decide.js:115`) | as W2, but the var was unset | quiet |
 | W4 | `index.js:226` `held` (`decide.js:76`) | var has a value other than self-hosted or fallback; once per new value | Q5 |
 | W5 | `index.js:131` `skip` | 3 ticks in a row could not run (token, API, budget) | Q4 |
@@ -36,7 +36,7 @@ default priority (3) and is audible. Current class for every row: **audible**.
 | W7 | `index.js:233` `drill` | `drill` key in KV | Q6 |
 | N1 | NOS `supervisor.sh:110` | first failed App token mint of a streak | page |
 | N2 | NOS `supervisor.sh:117` | mint works after N1 | follows N1 (R5) |
-| N3 | NOS `supervisor.sh:437` | supervisor wrote `NOS_RUNNER=ubuntu-latest`; callers `:444` (pf), `:452` (other self-check, 3 failed starts), `:632` (SIGTERM) | F1 table |
+| N3 | NOS `supervisor.sh:437` | supervisor wrote `NOS_RUNNER=ubuntu-latest`; callers `:444` (pf), `:452` (other self-check, 3 failed starts), `:632` (SIGTERM) | quiet (F1) |
 | N4 | NOS `supervisor.sh:556` | new subnet marker; blocks all starts until removed by hand | page |
 | N5 | NOS `supervisor.sh:654` | `test-alert` drill | Q6 |
 | U1 | NOS `update.sh:59` | 6 failed passes in a row (1 h) | page |
@@ -52,6 +52,9 @@ default priority (3) and is audible. Current class for every row: **audible**.
 | U4 | macOS `update.sh:65` | 6 failed passes in a row (1 h) | page |
 | U5 | macOS `update.sh:74` | a pass works after U4 | follows U4 (R5) |
 | U6 | macOS `update.sh:105` | update pending 6 h (21600 s) | page |
+| X1 | new, NOS supervisor near `supervisor.sh:432` | `NOS_RUNNER` write failed with a valid token | page (F1) |
+| X2 | new, Worker | pool still on the fallback label 4 hours after the failover | page, once per incident (F1) |
+| X3 | new, Worker near `index.js:203` | the Worker's own failover write failed | page at once (F1) |
 
 Silent today (no push): the macOS lost-runner re-run (`index.js:340` on,
 `lost.js` has no send); NOS self-check failures before 3 failed starts; a
@@ -107,10 +110,20 @@ Corrections to the 2026-11-30 discovery pass:
 - **R7 log the class**: every send, including R3 non-sends at a bound, logs
   `ALERT class=<page|quiet|none> pool=<nos|macos> kind=<kind>`. Test: log
   assertion. This feeds the measurement section.
+- **R8 failover (F1)**: a failover write that succeeds is quiet (W1, N3).
+  A failover write that fails pages (X1, X3). A pool still on the fallback
+  label 4 hours after the failover pages once (X2). Its failback (W2) closes
+  at the class of the last push of that incident (R5). Tests: a successful
+  write sends `Priority: 2`; a failed write sends `Priority: 4`; the X2
+  page fires at 4 h and not at 3 h 59 min, and only once.
 
-## F1. Is a failover "recovery worked" or "recovery failed"? DECISION NEEDED (Andrew)
+## F1. Is a failover "recovery worked" or "recovery failed"? DECIDED 2026-11-30 (Andrew): option C, limit 4 hours
 
 A failover moves the pool's jobs to GitHub-hosted runners. Jobs still run.
+Andrew chose C: quiet at failover; page only when the failover write
+itself fails, or when a pool is still on hosted runners after 4 hours. The
+limit is longer than the watchdog's longest healthy failback (16 ticks,
+about 160 min). The options below are the record of what was considered.
 
 - **A. Quiet.** Failover and failback are quiet (R2). Cost: a pool can sit
   on hosted runners for days with no sound. NOS repos are private, so that
@@ -120,33 +133,31 @@ A failover moves the pool's jobs to GitHub-hosted runners. Jobs still run.
 - **B. Page.** Every failover pages. Cost: one page per flap, including
   self-healing ones (a SIGTERM, a reboot before login, a 20-minute queue).
   Most noise; matches today's audible behavior. No missed signal.
-- **C. Middle.** Failover is quiet. It pages when the failover itself fails
-  (a write error, or the pool stays self-hosted while unhealthy for T1), or
-  when the pool stays on the fallback longer than T2. T2 must exceed the
-  watchdog's longest healthy failback (16 ticks, about 160 min); 4 h is a
-  starting value, not a decision. Cost: one new Worker state field and
-  alert; signal delayed by up to T2; hosted minutes for up to T2 per
-  incident.
+- **C. Middle (chosen).** Failover is quiet. It pages when the failover
+  write fails, or when the pool stays on the fallback longer than a limit
+  (4 hours). Cost: one new Worker state field and message; signal delayed
+  by up to 4 hours; hosted minutes for up to 4 hours per incident.
 
-Per-option differences (everything else in this spec is the same):
+Options as considered:
 
-| Message | A | B | C |
+| Message | A | B | C (chosen) |
 |---|---|---|---|
 | W1 `down` | quiet | page | quiet |
 | N3 NOS supervisor failover | quiet | page | quiet |
-| W2 `recovered` | quiet | page class (Q2) | quiet, or page class if the T2 page was sent |
-| New: failover write failed (NOS `supervisor.sh:432`; the Worker's failed write already counts as a skip, `index.js:203`, so it reaches W5) | page | page | page |
-| New: on fallback longer than T2 (Worker) | none | none | page, once per incident |
-| New code | priority only | priority only | priority, T2 state, new message |
+| W2 `recovered` | quiet | page class (Q2) | quiet, or page class if X2 was sent |
+| X1, X3 failover write failed | page | page | page |
+| X2 on fallback past the limit | none | none | page, once per incident |
+| New code | priority only | priority only | priority, fallback-since state, new message |
 
-The new "failover write failed" row applies under every option, since a
-failed write is recovery failed by rule 1.
+A pool that stays self-hosted while unhealthy needs no separate page under
+C: that only happens when the write fails (X1, X3) or the Worker cannot
+run (W5).
 
 ## Deduplication and ownership
 
 | Owner | Owns | Does not send |
 |---|---|---|
-| Worker | pool-level state: failover, failback, held, on-fallback timer (C), its own blindness (W5/W6) | anything with a local cause |
+| Worker | pool-level state: failover, failback, held, the 4-hour fallback timer (X2), its own failed write (X3), its own blindness (W5/W6) | anything with a local cause |
 | Supervisor | local causes that need hands: token, pf, subnet, disk, build, TCC, start loop; NOS failover only when it writes the variable | failback (it never writes it) |
 | Updater and `install.sh` | update pipeline: failed passes, pending update, plist change | runner health |
 
@@ -154,10 +165,10 @@ Rules: the writer of a variable change sends its push (already true, see
 corrections). The Worker cannot see supervisor pushes, so it does not try
 to merge them; R4 holds per owner. A `recovered` relates to a push Andrew
 got only through R5: the Worker sends W2 for any failback today; under this
-policy W2 is sent at the class of the push that opened the incident (W1 or,
-for NOS, N3). The Worker does not know whether N3 was sent, so W2 after an
-external write is quiet under all options. A supervisor's close (N2, M6)
-follows only its own open.
+policy W2 is quiet, unless the Worker sent X2 for that incident, then it is
+page class (Q2). The Worker starts its 4-hour timer when it first sees the
+fallback label, whether it or the NOS supervisor wrote it, so X2 covers
+both. A supervisor's close (N2, M6) follows only its own open.
 
 ## Open questions (not decided here)
 
@@ -179,18 +190,19 @@ follows only its own open.
   Add an outside dead-man check, or accept the gap?
 - **Q9. Updater bounds.** Keep 6 passes and 6 h, or change them?
 
-## Change list (one PR per component, after F1)
+## Change list (one PR per component)
 
 1. **Worker.** Priority header per message kind; class table in `pools.js`;
-   alert on a failed variable write; option C adds a fallback-since field
-   and one message. A failed variable write pages at once instead of
-   waiting for W5. Tests: `ntfy.test.js`, `decide.test.js`,
-   `index.test.js`, `pools.test.js` (texts are pinned, so the change must
-   say so), `drill.test.js`. Live proof: a drill at each class, received on
-   Andrew's phone with the expected sound or no sound.
-2. **NOS supervisor.** `notify` takes a class; N3 and the new write-failed
-   page; R7 log line. Tests: `scripts/nos-runner/tests/test-supervisor.sh`.
-   Live proof: `test-alert` at each class.
+   W1 quiet; a `fallbackSince` state field set when the pool first reads
+   the fallback label and cleared on failback; X2 at 4 hours, once per
+   incident; X3 pages at once instead of waiting for W5; W2 class from
+   whether X2 was sent. Tests: `ntfy.test.js`, `decide.test.js` (timer and
+   once-only), `index.test.js` (X3), `pools.test.js` (texts are pinned, so
+   the change must say so), `drill.test.js`. Live proof: a drill at each
+   class, received on Andrew's phone with the expected sound or no sound.
+2. **NOS supervisor.** `notify` takes a class; N3 quiet; X1 page; R7 log
+   line. Tests: `scripts/nos-runner/tests/test-supervisor.sh` (successful
+   write quiet, failed write page). Live proof: `test-alert` at each class.
 3. **macOS supervisor.** `lib.sh` `notify` takes a class; Q3 and Q7 rules
    in `fail_pass`; R7. Tests: `scripts/swm-macos-runner/tests/test-supervisor.sh`.
    Live proof: `test-alert` at each class.
@@ -202,7 +214,9 @@ follows only its own open.
 
 Not proven by tests: phone sound behavior per priority, and the end-to-end
 pair (failover then failback) in a real outage. A planned SIGTERM drill on
-NOS proves N3 plus W2 classes live.
+NOS proves N3 and W2 quiet live. The X2 page is proven live by holding a
+pool on the fallback past 4 hours once, or with a short test limit in a
+non-production Worker; which one is for the Worker PR to propose.
 
 ## Measurement
 
