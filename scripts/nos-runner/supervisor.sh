@@ -55,9 +55,11 @@ now() { date +%s; }
 api_code() { API_CODE="$(cat "${NOS_API_STATUS_FILE}" 2>/dev/null)" || API_CODE=000; }
 
 # notify PRIORITY KIND MSG: PRIORITY 4 pages, 2 is quiet. Always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG.
+# NOTIFY_REFUSED=1 only when a send was tried and failed (not when NTFY_TOPIC is unset or bad).
 notify() {
   local prio="$1" kind="$2" msg="$3" class=quiet
   NOTIFY_OK=0
+  NOTIFY_REFUSED=0
   if [[ "${prio}" -ge 4 ]]; then class=page; fi
   log "ALERT class=${class} pool=nos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
@@ -72,6 +74,7 @@ notify() {
   if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
   else
+    NOTIFY_REFUSED=1
     log "ntfy delivery failed"
   fi
   return 0
@@ -109,8 +112,9 @@ ensure_token() {
     NOS_TOKEN=""
     log "cannot mint an installation token"
     if [[ ! -f "${mark}" ]]; then
-      : >"${mark}"
       notify 4 token "NOS runner: supervisor cannot mint a GitHub App token; it cannot start runners or set NOS_RUNNER"
+      # A refused send leaves no mark, so the next pass pages again.
+      if [[ "${NOTIFY_REFUSED}" -ne 1 ]]; then : >"${mark}"; fi
     fi
     return 1
   fi
@@ -183,6 +187,7 @@ bad_vm_ip() {
 }
 SUBNET_MARK="${NOS_STATE_DIR}/subnet-bad"
 SUBNET_NEW=0
+SUBNET_PAGED="${NOS_STATE_DIR}/subnet-alerted"
 
 # local_check: no token needed. On failure set KIND (pf | apiserver | other) and REASON. pf wins: it is the LAN guard.
 local_check() {
@@ -203,9 +208,12 @@ local_check() {
     # Sticky: VMs started on the next pass would reach the LAN again. Remove the marker by hand once the network is fixed.
     if [[ -n "${bad}" ]]; then
       SUBNET_NEW=1
+      "${RM_BIN}" -f "${SUBNET_PAGED}"
       printf '%s\n' "${bad}" >"${SUBNET_MARK}" || log "cannot write ${SUBNET_MARK}; the next pass may start VMs again"
     else
       bad="$(cat "${SUBNET_MARK}")" || bad="?"
+      # A page that ntfy refused left no paged mark: send it again.
+      if [[ ! -f "${SUBNET_PAGED}" ]]; then SUBNET_NEW=1; fi
     fi
     KIND=pf
     REASON="VM ${bad} is outside 192.168.64.0/24, which the pf rules cover; remove ${SUBNET_MARK} once fixed"
@@ -565,7 +573,10 @@ cmd_once() {
   # The LAN guard may be off: stop every VM now, before anything that needs the network or a token.
   if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then stop_all_slots; fi
   # The marker blocks every start until removed by hand; say so once, even when NOS_RUNNER needs no write.
-  if [[ "${SUBNET_NEW}" -eq 1 ]]; then notify 4 subnet "NOS runner: ${REASON}"; fi
+  if [[ "${SUBNET_NEW}" -eq 1 ]]; then
+    notify 4 subnet "NOS runner: ${REASON}"
+    if [[ "${NOTIFY_REFUSED}" -ne 1 ]]; then : >"${SUBNET_PAGED}"; fi
+  fi
   running || return 1
   HAVE_TOKEN=0
   if ensure_token; then HAVE_TOKEN=1; fi

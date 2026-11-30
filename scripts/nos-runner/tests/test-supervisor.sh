@@ -1005,5 +1005,24 @@ reset
 NTFY_TOPIC='' STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
 check_not "variable_write_failure_without_ntfy_not_marked: no mark" test -e "${S}/state/variable-write-alerted"
 
+echo "-- token_page_refused_is_retried"
+reset
+STUB_NTFY_FAIL=1 STUB_TOKEN_FAIL=1 sup once || true
+check_not "token_page_refused_is_retried: refused send leaves no mark" test -e "${S}/state/token-alerted"
+STUB_TOKEN_FAIL=1 sup once || true
+check "token_page_refused_is_retried: accepted send leaves the mark" test -e "${S}/state/token-alerted"
+check_eq "token_page_refused_is_retried: refused then accepted page" 2 count 'mint a GitHub App token' "${S}/ntfy.log"
+STUB_TOKEN_FAIL=1 sup once || true
+check_eq "token_page_refused_is_retried: silent after an accepted page" 2 count 'mint a GitHub App token' "${S}/ntfy.log"
+
+echo "-- subnet_page_refused_is_retried"
+reset ubuntu-latest
+sup once
+STUB_NTFY_FAIL=1 STUB_VM_IP=10.0.5.2/24 sup once || true
+check_eq "subnet_page_refused_is_retried: refused page was tried" 1 count 'subnet-bad' "${S}/ntfy.log"
+STUB_VM_IP=10.0.5.2/24 sup once || true
+check_eq "subnet_page_refused_is_retried: accepted page follows" 2 count 'subnet-bad' "${S}/ntfy.log"
+STUB_VM_IP=10.0.5.2/24 sup once || true
+check_eq "subnet_page_refused_is_retried: silent after an accepted page" 2 count 'subnet-bad' "${S}/ntfy.log"
 
 exit "${fail}"
