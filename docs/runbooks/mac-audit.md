@@ -70,7 +70,7 @@ When a probe does not succeed, it adds one verdict line:
 ## What it never does
 
 - Opens, creates, truncates, chmods or chowns a file. It has no output redirection except to stderr and `/dev/null`, and no heredoc (bash 3.2 backs a heredoc with a temp file). The tests take a snapshot of their temp dir before and after a run, and check that nothing changed.
-- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an exact allowlist.
+- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an allowlist of whole-line patterns. Tool flags are pinned exactly. Paths may be any path under the test temp dir, and `awk` and `grep -E` filter programs are not pinned; static checks cover those (no `system(`, `getline` or redirection).
 - Runs the `brew` probe as root. That would run user-owned Ruby as root.
 - Writes the Gatekeeper cache (`spctl --no-cache`) or rescans the update catalog (`softwareupdate --no-scan`). `--` goes before paths for `codesign`, `spctl`, `ls`, `cat`, `grep` and `sqlite3`. `PlistBuddy` rejects `--` (it reads it as a file name), so it gets an absolute path from a glob instead.
 - Prints secrets:
@@ -98,7 +98,7 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | privacy-tcc | `sqlite3 -noinit -safe -readonly ... -- "file:<TCC.db>?mode=ro"` (system and each user) | flags and read-only URI proven on ASIAGO against a scratch database (an INSERT is refused); the TCC files need root and Full Disk Access |
 | launch-items | `sfltool dumpbtm` | no (needs root) |
 | launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list` | no (denied here) |
-| launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments:0/RunAtLoad/KeepAlive/EnvironmentVariables"` (environment keys only), `codesign -dv -- <program>` | yes |
+| launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments:0/RunAtLoad/KeepAlive/EnvironmentVariables"` (environment keys only), `codesign -dv --verbose=2 -- <program>` | yes |
 | launch-items | `crontab -l`, `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
 | extensions-profiles | `systemextensionsctl list`, `kmutil showloaded --no-kernel-components --list-only`, `profiles list` | no (denied here) |
 | extensions-profiles | `scutil --nc list`, `networksetup -listallnetworkservices` | yes (names only) |
@@ -121,7 +121,7 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | biometrics-unlock | Apple Watch unlock | by hand |
 | software | `softwareupdate -l --no-scan` | no (skipped by `--offline`; `--no-scan` is listed by `softwareupdate -h` on ASIAGO) |
 | software | `brew services list` | not run as root (`SKIPPED AS ROOT`); run it by hand without sudo |
-| software | `codesign -dv -- <app>` and `spctl --assess --no-cache -vv -- <app>` for each app | codesign yes; `spctl` returned "internal error in Code Signing subsystem" in the sandbox, so unproven |
+| software | `codesign -dv --verbose=2 -- <app>` and `spctl --assess --no-cache -vv -- <app>` for each app | codesign yes; `spctl` returned "internal error in Code Signing subsystem" in the sandbox, so unproven |
 
 ## Undo
 

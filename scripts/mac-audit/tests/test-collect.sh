@@ -212,11 +212,16 @@ softwareupdate~-l~--no-scan
 brew~services~list
 EOA
 allowlisted() { # log: every line must match an allowlist entry exactly
-  local extra
+  local extra rc
+  [ -s "$1" ] || return 1
   extra="$(grep -vxEf "${ALLOW}" "$1")"
+  rc=$?
+  [ "${rc}" -le 1 ] || return 1
   [ -z "${extra}" ] || printf '    not allowlisted: %s\n' "${extra}"
   [ -z "${extra}" ]
 }
+printf 'launchctl~list\nlaunchctl~kickstart~-k~system/x\n' >"${T}/bad.log"
+check "allowlist rejects a call that is not on it (negative control)" test "$(allowlisted "${T}/bad.log" >/dev/null && echo pass || echo fail)" = "fail"
 snapshot() { find "${T}" -print | LC_ALL=C sort; }
 
 echo "== non-root run, offline"
