@@ -103,7 +103,7 @@ EOS
 mkstub codesign <<'EOS'
 case "$4" in
   *Foo.app) echo "$4: code object is not signed at all"; exit 1 ;;
-  *) printf 'Identifier=x\nAuthority=Developer ID Application: Stub (ABC123)\nTeamIdentifier=ABC123\n' ;;
+  *) printf 'Identifier=x\nAuthority=Developer ID Application: Stub Person (ABC123)\nAuthority=Apple Development: Jane Q Tester (DEV9ZZ)\nAuthority=Apple Root CA\nTeamIdentifier=ABC123\n' ;;
 esac
 EOS
 mkstub spctl <<'EOS'
@@ -123,7 +123,14 @@ esac
 EOS
 mkstub crontab <<'EOS'
 echo '0 * * * * curl -H "Authorization: Bearer CRONBEARER" https://u:URLPASS@h/x --token CRONTOK'
+echo "j gh""p_ZZghpBODY1 gh""o_ZZghoBODY2 gh""s_ZZghsBODY3 gh""u_ZZghuBODY4 github""_pat_ZZpatBODY5"
+echo "k xox""b-ZZxoxbBODY6 xox""p-ZZxoxpBODY7 xap""p-ZZxappBODY8 AKI""AZZAKIABODY123456 sk""-ZZskBODY0123456789ABCD"
+echo "m ey""Jhbc.ZZjwtBODY9.sigpart"
+echo "MAILTO=jane.doe@example.com"
 echo '## end'
+EOS
+mkstub system_profiler <<'EOS'
+printf 'Hardware:\n  Model Name: Stub\n  Serial Number (system): ZZSERIAL123\n  Hardware UUID: 11111111-ZZUU-ID00-0000-000000000000\n  Provisioning UDID: 22222222-ZZUD-ID00-0000-000000000000\n  Chip: Stub\n'
 EOS
 mkstub scutil <<'EOS'
 echo "Wi-Fi password: hunter2"; echo "VPN-name-ok"
@@ -136,7 +143,7 @@ echo boom; exit 3
 EOS
 # kmutil is left out on purpose: a missing tool.
 
-printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-rsa AAAAB3SECRETBODY2 other@host\n' >"${HOMEDIR}/.ssh/authorized_keys"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-rsa AAAAB3SECRETBODY2 other@host\nssh-ed25519 AAAAC3SECRETBODY3\n' >"${HOMEDIR}/.ssh/authorized_keys"
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE-KEY-BYTES\n' >"${HOMEDIR}/.ssh/id_test"
 printf 'auth sufficient pam_tid.so\n' >"${SYS}/etc/pam.d/sudo"
 printf -- 'Port 22\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODY1\nPEMBODY2\n-----END OPENSSH PRIVATE KEY-----\nAfterPem yes\n' >"${SYS}/etc/ssh/sshd_config"
@@ -275,9 +282,24 @@ check "line after a PEM block is kept" has "${B1}" "| AfterPem yes"
 check "plist arguments after index 0 never read or printed" lacks "${B1}" "ARGSECRET"
 check "plist environment values never printed" bash -c "! grep -qE 'ENVSECRET|ENVPLAIN' '${B1}'"
 check "plist environment keys shown" hasre "${B1}" "^\|  *API_TOKEN \(value not printed\)$"
-check "codesign Authority line survives redaction" has "${B1}" "| Authority=Developer ID Application: Stub (ABC123)"
-check "authorized_keys type and comment shown" has "${B1}" "type=ssh-ed25519 comment=me@host options=no"
-check "authorized_keys options flagged, not printed" has "${B1}" "type=ssh-rsa comment=other@host options=yes (not printed)"
+check "codesign Authority keeps the kind and team id, drops the name" has "${B1}" "| Authority=Developer ID Application: [REDACTED] (ABC123)"
+check "codesign Apple Development Authority keeps team id" has "${B1}" "| Authority=Apple Development: [REDACTED] (DEV9ZZ)"
+check "codesign Authority without a name is unchanged" has "${B1}" "| Authority=Apple Root CA"
+check "signer name never printed" bash -c "! grep -qE 'Stub Person|Jane Q' '${B1}'"
+check "authorized_keys type shown, comment masked" has "${B1}" "type=ssh-ed25519 comment=[REDACTED] options=no"
+check "authorized_keys options flagged, comment masked" has "${B1}" "type=ssh-rsa comment=[REDACTED] options=yes (not printed)"
+check "authorized_keys key without comment still listed" has "${B1}" "type=ssh-ed25519 comment=- options=no"
+check "authorized_keys email never printed" bash -c "! grep -qE 'me@host|other@host' '${B1}'"
+check "email in a crontab line masked" lacks "${B1}" "jane.doe@example.com"
+check "email line keeps its label" has "${B1}" "| MAILTO=[REDACTED]"
+check "serial number masked, label kept" has "${B1}" "Serial Number (system): [REDACTED]"
+check "serial value never printed" lacks "${B1}" "ZZSERIAL123"
+check "hardware UUID masked, label kept" has "${B1}" "Hardware UUID: [REDACTED]"
+check "provisioning UDID masked, label kept" has "${B1}" "Provisioning UDID: [REDACTED]"
+check "UUID and UDID values never printed" bash -c "! grep -qE 'ZZUU|ZZUD' '${B1}'"
+for tok in ZZghpBODY1 ZZghoBODY2 ZZghsBODY3 ZZghuBODY4 ZZpatBODY5 ZZxoxbBODY6 ZZxoxpBODY7 ZZxappBODY8 ZZAKIABODY123456 ZZskBODY0123456789ABCD ZZjwtBODY9; do
+  check "bare token ${tok} in a crontab line is masked" lacks "${B1}" "${tok}"
+done
 check "authorized_keys body never printed" lacks "${B1}" "SECRETBODY"
 check "private key contents never printed" lacks "${B1}" "PRIVATE-KEY-BYTES"
 check "private key name is listed" has "${B1}" "id_test"
@@ -308,7 +330,24 @@ check "SYSROOT override is ignored" lacks "${B3}" "${SYS}"
 check "brew probe is skipped as root" has "${B3}" "SKIPPED AS ROOT: run by hand without sudo"
 check "brew line is followed by the skip, not a plan" test "$(grep -A2 -F '$ brew services list' "${B3}" | tail -n 1)" = "SKIPPED AS ROOT: run by hand without sudo"
 check "invalid SUDO_USER gives an unknown invoking user" has "${B3}" "# invoking-user: unknown"
+check "plan-only header says no probe output" has "${B3}" "# PLAN-ONLY RUN: no probe was run, so this bundle has no probe output"
+check "a normal run has no plan-only header" lacks "${B1}" "PLAN-ONLY RUN"
 check "last line is ## end in plan mode" test "$(tail -n 1 "${B3}")" = "## end"
+
+echo "== root mode scrubs interpreter hooks"
+hb="${T}/harden-block.sh"
+{ awk '/^if \[ .*HARDEN.* = "1" \]; then/ && !d { f = 1 } f && /^else/ { f = 0; d = 1 } f { print }' "${script}"; printf 'fi\n'; } >"${hb}"
+cat >>"${hb}" <<'EOH'
+for v in PERL5OPT PERL5LIB PERLLIB PYTHONPATH PYTHONSTARTUP RUBYOPT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; do
+  [ -z "${!v+x}" ] || echo "still set: ${v}"
+done
+echo done
+EOH
+hres="$(HARDEN=1 PERL5OPT=-x PERL5LIB=/x PERLLIB=/x PYTHONPATH=/x PYTHONSTARTUP=/x RUBYOPT=-x DYLD_INSERT_LIBRARIES=/x DYLD_LIBRARY_PATH=/x /bin/bash "${hb}" 2>&1)"
+check "forced root mode unsets all eight interpreter variables" test "${hres}" = "done"
+hres2="$(HARDEN=0 PERL5OPT=-x /bin/bash -c 'HARDEN=0; . "$0"' "${hb}" 2>&1 | head -1)"
+check "negative control: the block does nothing when HARDEN is 0" test "${hres2}" = "still set: PERL5OPT"
+check "scrub is in the root-mode block of collect.sh" bash -c "sed -n '/^if \[ \"\\\${HARDEN}\" = \"1\" \]/,/^else/p' '${script}' | grep -q 'unset PERL5OPT PERL5LIB PERLLIB PYTHONPATH PYTHONSTARTUP RUBYOPT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH'"
 
 echo "== write failure"
 run_closed() {
@@ -360,6 +399,18 @@ rcase 'git clone https://me:PW3@example.com/r' 'PW3' 'https://[REDACTED]@example
 rcase 'askForPassword = 1;' 'REDACTED' 'askForPassword = 1;'
 rcase 'password: *' 'REDACTED' 'password: *'
 rcase 'Authority=Apple Root CA' 'REDACTED' 'Authority=Apple Root CA'
+rcase 'Authority=Apple Development: Jo Bloggs (T3AM1D)' 'Bloggs' 'Apple Development: [REDACTED] (T3AM1D)'
+rcase 'Authority=Developer ID Application: Jo Bloggs (T3AM1D)' 'Bloggs' 'Developer ID Application: [REDACTED] (T3AM1D)'
+rcase 'Serial Number (system): ZQ12' 'ZQ12' 'Serial Number (system): [REDACTED]'
+rcase 'Hardware UUID: AB-CD' 'AB-CD' 'Hardware UUID: [REDACTED]'
+rcase 'Provisioning UDID: EF-01' 'EF-01' 'Provisioning UDID: [REDACTED]'
+rcase 'mail jo.b@sub.example.org now' 'jo.b@' 'mail [REDACTED] now'
+rcase 'run ZZ1 tail' 'NOPE' 'run ZZ1 tail'
+rcase 'task-12345678901234567890123 ok' 'REDACTED' 'task-12345678901234567890123 ok'
+rcase 'type=sk-ecdsa-sha2-nistp256@openssh.com comment=-' 'REDACTED' 'type=sk-ecdsa-sha2-nistp256@openssh.com'
+rcase 'x sk-short ok' 'REDACTED' 'x sk-short ok'
+rcase 'x AKIAABCDEFGHIJKLMNOP y' 'ABCDEFGHIJ' 'x [REDACTED] y'
+rcase 'x AKIAABCDEFGH y' 'REDACTED' 'x AKIAABCDEFGH y'
 pem="$(printf -- 'a\n-----BEGIN CERTIFICATE-----\nCERTBODY\n-----END CERTIFICATE-----\nb')"
 check "redact: PEM block dropped, neighbours kept" test "$(redact "${pem}")" = "a
 [REDACTED: PEM block]

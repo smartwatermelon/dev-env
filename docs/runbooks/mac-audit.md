@@ -77,6 +77,14 @@ When a probe does not succeed, it adds one verdict line:
   - `authorized_keys` shows the key type and comment only. `~/.ssh` is listed by name only.
   - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, and `EnvironmentVariables` keys only.
   - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept.
+  - Also masked as `[REDACTED]`, with the label, the key type and the line kept (the audit needs to know a key or signature exists, not whose):
+    - The Mac's serial number, Hardware UUID and Provisioning UDID.
+    - Email addresses, including `authorized_keys` comments (the line shows `type=... comment=[REDACTED]`).
+    - The person's name on codesign `Authority=` lines. The certificate kind and the team id in parentheses stay.
+    - Bare tokens by prefix, anywhere in a line: `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xapp-`, `AKIA` plus 16 characters, `sk-` plus 20 or more, and JWT-shaped `eyJ...` strings with two dots.
+  - A plan-only run (`MAC_AUDIT_PLAN_ONLY=1`) says so in the header: no probe ran, so there is no probe output.
+  - Root mode also unsets `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `RUBYOPT`, `DYLD_INSERT_LIBRARIES` and `DYLD_LIBRARY_PATH`.
+  - Masking is best effort. The bundle is still private: do not post it publicly.
 - Reads the Find My token value. It reports only that the NVRAM variable exists.
 - Sends signals. Timeout: a perl `alarm` is armed, then the tool is exec'd, so a hung tool receives SIGALRM from the OS. A grandchild process of a hung tool is not reaped.
 

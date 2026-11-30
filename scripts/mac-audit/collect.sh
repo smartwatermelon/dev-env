@@ -17,6 +17,8 @@ PLAN_ONLY=0
 if [ "${HARDEN}" = "1" ]; then
   PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec
   export PATH
+  # Interpreter hooks an environment could use to inject code into perl or the tools.
+  unset PERL5OPT PERL5LIB PERLLIB PYTHONPATH PYTHONSTARTUP RUBYOPT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH
   hash -r
   PERL_BIN=/usr/bin/perl
   FW_BIN=/usr/libexec/ApplicationFirewall/socketfilterfw
@@ -127,13 +129,44 @@ capture() {
 # Every probe's output: PEM blocks dropped, secret-looking values replaced, control characters shown as "?".
 f_redact() {
   awk '
-    BEGIN { w = "(password|passphrase|psk|token|secret|key|auth|bearer|credential|pass)" }
+    BEGIN {
+      w = "(password|passphrase|psk|token|secret|key|auth|bearer|credential|pass)"
+      ak = "AKIA"
+      for (i = 0; i < 16; i++) ak = ak "[A-Z0-9]"
+      sk = "(^|[^A-Za-z0-9_])sk-"
+      for (i = 0; i < 20; i++) sk = sk "[A-Za-z0-9_-]"
+      sk = sk "[A-Za-z0-9_-]*"
+    }
     pem { if ($0 ~ /-----END [A-Z0-9 ]+-----/) pem = 0; next }
     /-----BEGIN [A-Z0-9 ]+-----/ { print "[REDACTED: PEM block]"; if ($0 !~ /-----END [A-Z0-9 ]+-----/) pem = 1; next }
     { s = $0
       gsub(/\t/, "    ", s)
       gsub(/[[:cntrl:]]/, "?", s)
       gsub(/:\/\/[^\/@ :]+:[^\/@ ]*@/, "://[REDACTED]@", s)
+      # Bare tokens by prefix, anywhere in the line.
+      gsub(/gh[posu]_[A-Za-z0-9_]+/, "[REDACTED]", s)
+      gsub(/github_pat_[A-Za-z0-9_]+/, "[REDACTED]", s)
+      gsub(/xox[bp]-[A-Za-z0-9-]+/, "[REDACTED]", s)
+      gsub(/xapp-[A-Za-z0-9-]+/, "[REDACTED]", s)
+      gsub(/eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*/, "[REDACTED]", s)
+      gsub(ak, "[REDACTED]", s)
+      while (match(s, sk)) {
+        lead = (substr(s, RSTART, 3) == "sk-") ? 0 : 1
+        s = substr(s, 1, RSTART - 1 + lead) "[REDACTED]" substr(s, RSTART + RLENGTH)
+      }
+      # Identifiers: serial, hardware UUID, provisioning UDID keep their label.
+      if (match(tolower(s), /(serial number|hardware uuid|provisioning udid|platform uuid|ioplatformserialnumber|ioplatformuuid)[^:=]*[:=]/)) {
+        s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"
+      }
+      # Signer: keep the certificate kind and the team id, drop the person.
+      if (match(s, /^[ ]*Authority=/) && (i = index(s, ": "))) {
+        rest = substr(s, i + 2)
+        tid = match(rest, /\([A-Za-z0-9]+\)[ ]*$/) ? " " substr(rest, RSTART) : ""
+        s = substr(s, 1, i + 1) "[REDACTED]" tid
+      }
+      gsub(/@openssh\.com/, "\001", s)
+      gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/, "[REDACTED]", s)
+      gsub(/\001/, "@openssh.com", s)
       l = tolower(s)
       if (match(l, /authorization[ ]*:/)) { s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"; l = tolower(s) }
       while (match(l, "--[a-z0-9_-]*" w "[a-z0-9_-]*(=|[ ]+)[^ []")) {
@@ -308,7 +341,7 @@ f_authkeys() {
       if (t == 0) { print "unparsed line (not printed)"; next }
       c = ""
       for (i = t + 2; i <= NF; i++) c = c (c == "" ? "" : " ") $i
-      printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : c), (1 < t ? "yes (not printed)" : "no")
+      printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : "[REDACTED]"), (1 < t ? "yes (not printed)" : "no")
     }'
 }
 
@@ -387,6 +420,7 @@ fi
 
 # --- header -------------------------------------------------------------------
 emit "# mac-audit bundle v2"
+[ "${PLAN_ONLY}" = "1" ] && emit "# PLAN-ONLY RUN: no probe was run, so this bundle has no probe output; the commands listed are the plan."
 capture 5 date -u +%Y-%m-%dT%H:%M:%SZ
 esc "${CAP}"
 emit "# generated: ${ESC}"
