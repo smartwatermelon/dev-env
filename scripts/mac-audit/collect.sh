@@ -277,7 +277,10 @@ probe() {
   fi
   out="$(printf '%s\n' "${out}" | f_redact)"
   emit "# exit: ${CAP_RC}"
-  if [ -n "${out}" ]; then emit "| ${out//${NL}/${NL}| }"; else emit "(no output)"; fi
+  # awk adds the prefix: bash 3.2 substitution on a large string takes minutes.
+  if [ -n "${out}" ]; then
+    printf '%s\n' "${out}" | awk '{ print "| " $0 }' 2>/dev/null || die_write
+  else emit "(no output)"; fi
   [ "${CAP_RC}" = "0" ] && return 0
   first="${out}"
   case "${filter}" in

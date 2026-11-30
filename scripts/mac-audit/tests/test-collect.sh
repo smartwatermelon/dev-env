@@ -425,6 +425,40 @@ b"
 pem2="$(printf -- '-----BEGIN EC PRIVATE KEY-----\nNOEND1\nNOEND2')"
 check "redact: unterminated PEM drops the rest" test "$(redact "${pem2}")" = "[REDACTED: PEM block]"
 
+echo "== probe output prefix"
+# The block a probe prints for uptime: its output lines (or "(no output)"), minus the exit and verdict lines.
+uptime_block() {
+  awk '/^\$ uptime$/{f=1;next} f&&/^# exit/{next} f&&(/^\| /||/^\(no output\)$/){print;next} f{exit}' "$1"
+}
+mkstub uptime <<'EOS'
+cat "${T_DATA}"
+EOS
+prefix_case() { # desc, printf format for the stub output, expected block (printf format)
+  local d="$1" fmt="$2" want="$3" got
+  printf '%b' "${fmt}" >"${T}/uptime.data"
+  T_DATA="${T}/uptime.data" run "${T}/pf.txt" --offline
+  got="$(uptime_block "${T}/pf.txt"; echo x)"
+  check "${d}" test "${got}" = "$(printf '%b' "${want}"; echo x)"
+}
+prefix_case "prefix: empty output" '' '(no output)\n'
+prefix_case "prefix: one line" 'one\n' '| one\n'
+prefix_case "prefix: many lines and a blank line" 'a\n\nb\nc\n' '| a\n| \n| b\n| c\n'
+prefix_case "prefix: backslashes kept" 'a\\\\b \\\\n\\\\t\n' '| a\\\\b \\\\n\\\\t\n'
+prefix_case "prefix: percent signs kept" '100%s %d\n' '| 100%s %d\n'
+prefix_case "prefix: leading dashes kept" '-n\n--help\n-e x\n' '| -n\n| --help\n| -e x\n'
+prefix_case "prefix: no trailing newline on the last line" 'a\nb' '| a\n| b\n'
+# The whole run takes a few seconds on its own; time it once with a tiny probe and subtract that.
+printf 'one\n' >"${T}/uptime.data"
+SECONDS=0
+T_DATA="${T}/uptime.data" run "${T}/pf.txt" --offline
+base=${SECONDS}
+awk 'BEGIN { for (i = 0; i < 3000; i++) printf "line %04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i }' >"${T}/uptime.data"
+SECONDS=0
+T_DATA="${T}/uptime.data" run "${T}/pf.txt" --offline
+dur=$((SECONDS - base))
+check "prefix: 3000-line probe output stays fast under /bin/bash 3.2 (${dur}s over ${base}s)" test "${dur}" -lt 5
+check "prefix: all 3000 lines carry the prefix" test "$(uptime_block "${T}/pf.txt" | grep -c '^| line ')" = "3000"
+
 echo "== static safety checks on collect.sh"
 code="${T}/code.txt"
 grep -vE '^[[:space:]]*#' "${script}" >"${code}"
