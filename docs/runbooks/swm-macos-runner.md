@@ -77,7 +77,7 @@ Drill the alert path (touches no VM):
 /bin/bash ~/.local/libexec/swm-macos-runner/supervisor.sh test-alert
 ```
 
-That sends a quiet drill (ntfy priority 2). Add `page` to send it at page priority (4), which should make a sound on the phone.
+That sends a quiet drill (ntfy priority 2). Add `page` to send it at ntfy priority 4 (page) instead of 2 (quiet). Whether the phone makes a sound depends on the ntfy app settings.
 
 ## 3a. The updater
 

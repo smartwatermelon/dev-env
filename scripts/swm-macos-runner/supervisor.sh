@@ -384,7 +384,8 @@ run_job() {
   SL_FAILS=0
   if [[ -n "${SL_ALERT}" ]]; then
     notify 2 recovered "macOS runner: recovered; runner ${VM} ran a job again (last alert: ${SL_ALERT})"
-    SL_ALERT=""
+    # Clear only when ntfy took it, so the next finished job retries the quiet message.
+    if notify_ok; then SL_ALERT=""; fi
   fi
   slot_save
   log "runner ${VM} finished its job"

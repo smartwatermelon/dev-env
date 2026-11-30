@@ -867,6 +867,19 @@ check_is "refused page: alert= stays empty" "" "$(slot alert)"
 sup once
 check_is "refused page: next pass sends it" 2 "$(count . "${S}/ntfy.log")"
 check_is "refused page: alert=pf once delivered" pf "$(slot alert)"
+echo "-- alert policy: a recovered message that ntfy refused is retried by the next job"
+reset
+touch -t 200001010000 "${S}/pf.ok"
+sup once
+touch "${S}/pf.ok"
+check_is "refused recovered: page sets alert=pf" pf "$(slot alert)"
+STUB_NTFY_FAIL=1 sup once
+check_is "refused recovered: alert= stays open" pf "$(slot alert)"
+sup once
+check_is "refused recovered: next job sends it" 2 "$(alerts 'recovered')"
+check_is "refused recovered: alert= cleared" "" "$(slot alert)"
+sup once
+check_is "refused recovered: no third send" 2 "$(alerts 'recovered')"
 echo "-- alert policy: test-alert forms"
 reset
 printf 'NTFY_TOPIC=stubtopic\n' >"${S}/env"
