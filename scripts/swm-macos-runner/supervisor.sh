@@ -383,7 +383,7 @@ run_job() {
   # The job ran to the end: only now is the runner known good.
   SL_FAILS=0
   if [[ -n "${SL_ALERT}" ]]; then
-    notify "macOS runner: recovered; runner ${VM} ran a job again (last alert: ${SL_ALERT})"
+    notify 2 recovered "macOS runner: recovered; runner ${VM} ran a job again (last alert: ${SL_ALERT})"
     SL_ALERT=""
   fi
   slot_save
@@ -406,22 +406,33 @@ teardown() {
 # alert_text KIND REASON: the ntfy message; each one starts "macOS runner:".
 alert_text() {
   case "$1" in
-    pf) echo "macOS runner: pf LAN block not confirmed: $2. No VM runs until it is." ;;
-    disk) echo "macOS runner: disk check failed: $2" ;;
-    build) echo "macOS runner: image build failed: $2" ;;
-    tart-hung) echo "macOS runner: tart is hung ($2). The removable-volume TCC prompt may need Allow." ;;
-    *) echo "macOS runner: ${SL_FAILS} starts failed in a row; last: $2" ;;
+    pf) echo "macOS runner: pf LAN block not confirmed: $2. No VM runs until it is. Do: check /var/log/nos-runner-pf.log (runbook section 7)." ;;
+    disk) echo "macOS runner: disk check failed: $2. Do: free space on the Tart volume (no runbook step; see runbook section 7)." ;;
+    build) echo "macOS runner: image build failed: $2. Do: fix the cause in ~/Library/Logs/swm-macos-runner.log (runbook section 4)." ;;
+    tart-hung) echo "macOS runner: tart is hung ($2). The removable-volume TCC prompt may need Allow. Do: click Allow on the prompt (runbook section 5)." ;;
+    *) echo "macOS runner: ${SL_FAILS} starts failed in a row; last: $2. Do: read ~/Library/Logs/swm-macos-runner.log (runbook section 7)." ;;
   esac
 }
-# fail_pass: count the fail; alert once per change of KIND. start alerts only after 3 fails.
+# page_now KIND FAILS: true when a failed pass of KIND pages. pf and tart-hung page at once; the rest after 3 in a row (G2).
+page_now() {
+  case "$1" in
+    pf | tart-hung) return 0 ;;
+    *) [[ "$2" -ge 3 ]] ;;
+  esac
+}
+# fail_pass: count the fail. One page per incident: SL_ALERT stays set until a job runs to the end (M6).
 fail_pass() {
   # A time-out anywhere in the pass beats the generic start KIND, so a hang does not flap between the two.
   if [[ "${KIND}" == start && "${HUNG}" -eq 1 ]]; then KIND=tart-hung; fi
   SL_FAILS=$((SL_FAILS + 1))
   log "pass failed (${KIND}, try ${SL_FAILS}): ${REASON}"
-  if [[ "${KIND}" != "${SL_ALERT}" ]] && [[ "${KIND}" != start || "${SL_FAILS}" -ge 3 ]]; then
-    notify "$(alert_text "${KIND}" "${REASON}")"
-    SL_ALERT="${KIND}"
+  if page_now "${KIND}" "${SL_FAILS}"; then
+    if [[ -n "${SL_ALERT}" ]]; then
+      log "ALERT class=none pool=macos kind=${KIND} (incident open since ${SL_ALERT})"
+    else
+      notify 4 "${KIND}" "$(alert_text "${KIND}" "${REASON}")"
+      if notify_ok; then SL_ALERT="${KIND}"; fi
+    fi
   fi
   slot_save
 }
@@ -475,9 +486,20 @@ cmd_run() {
   exit 0
 }
 
-# test-alert: one drill alert; touches no VM or slot. Exit 0 only when ntfy accepted it.
+# test-alert [page]: one drill alert, quiet unless "page"; touches no VM or slot. Exit 0 only when ntfy accepted it.
 cmd_test_alert() {
-  local f="${SWM_ENV_FILE:-${HOME}/.config/nos-runner/env}" at
+  local f="${SWM_ENV_FILE:-${HOME}/.config/nos-runner/env}" at prio=2 note="No action needed."
+  case "${1:-}" in
+    "") ;;
+    page)
+      prio=4
+      note="Page-priority test: this one should make a sound."
+      ;;
+    *)
+      log "test-alert: unknown form '$1'; use no argument or page"
+      return 2
+      ;;
+  esac
   if [[ -z "${NTFY_TOPIC:-}" && -f "${f}" ]]; then
     NTFY_TOPIC="$(sed -n 's/^NTFY_TOPIC=//p' "${f}" | sed -n 1p)"
   fi
@@ -486,7 +508,7 @@ cmd_test_alert() {
     return 1
   fi
   at="$(date '+%H:%M')" || at="?"
-  notify "macOS runner: drill of the supervisor alert path (${at}). No action needed."
+  notify "${prio}" drill "macOS runner: drill of the supervisor alert path (${at}). ${note}"
   notify_ok || return 1
   log "test-alert: sent"
 }
@@ -498,11 +520,11 @@ case "${1:-}" in
     exit $?
     ;;
   test-alert)
-    cmd_test_alert
+    cmd_test_alert "${2:-}"
     exit $?
     ;;
   *)
-    echo "usage: supervisor.sh run|once|test-alert" >&2
+    echo "usage: supervisor.sh run|once|test-alert [page]" >&2
     exit 2
     ;;
 esac

@@ -77,6 +77,8 @@ Drill the alert path (touches no VM):
 /bin/bash ~/.local/libexec/swm-macos-runner/supervisor.sh test-alert
 ```
 
+That sends a quiet drill (ntfy priority 2). Add `page` to send it at page priority (4), which should make a sound on the phone.
+
 ## 3a. The updater
 
 The updater job runs `update.sh` at load and every 600 s. It always exits 0.
@@ -203,13 +205,20 @@ for this pool, see "To stop one pool" in `docs/runbooks/nos-runner.md`, section 
 
 ## 7. Alerts and logs
 
-All alerts go to the NOS ntfy topic and start with `macOS runner:`:
+All alerts go to the NOS ntfy topic and start with `macOS runner:`. A page is ntfy priority 4; a quiet message is priority 2.
+The supervisor pages once per incident: after a page it sends no more pages until a job runs to the end, and then it sends
+one quiet `recovered` message. A new kind of failure inside an open incident does not page again. Each send also logs a line
+that starts `ALERT class=`. `pf` and `tart-hung` page on the first failed pass. `disk`, `build` and failed starts page after 3
+failed passes in a row, of any kind. These are pages:
 
 - `pf LAN block not confirmed: ...`. No VM runs until the guard's ok files confirm the block. Check `/var/log/nos-runner-pf.log`.
 - `disk check failed: ...`. Free space on the Tart volume is under 60 GB, or `df` did not answer.
 - `image build failed: ...`. See section 4.
 - `tart is hung (...)`. See section 5.
 - `N starts failed in a row; last: ...`. Three failed starts in a row. Read the log.
+- `the updater has failed 6 passes in a row` and `an update has been pending for ...`. Also pages.
+
+These are quiet: `recovered; runner ... ran a job again`, `the updater works again`, and the drill.
 
 The watchdog Worker sends these, from the same ntfy topic. Each one starts with `macOS runner:`:
 

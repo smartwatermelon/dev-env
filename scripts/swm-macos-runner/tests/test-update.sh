@@ -234,6 +234,9 @@ check "6th failure: one alert" test "$(alerts)" -eq 1
 check "alert names the runner" grep -q 'macOS runner: the updater has failed 6 passes' "${L}/curl"
 check "alert gives the last reason" grep -q 'Last failure: git update failed' "${L}/curl"
 check "alert marker written" test -e "${S}/update-alerted"
+check "alert names the manual step" grep -q 'Do: read ~/Library/Logs/swm-macos-runner-update.log (runbook section 3a)' "${L}/curl"
+check "6 failed passes: sent at Priority 4" test "$(tail -n 1 "${L}/curl" | grep -c -- '-H Priority: 4 ')" -eq 1
+check "6 failed passes: ALERT page line logged" grep -q 'ALERT class=page pool=macos kind=updater-failed' <<<"${OUT}"
 check "topic via stdin" grep -q 'topic-abc' "${L}/curl.stdin"
 check_not "topic not in argv" grep -q 'topic-abc' "${L}/curl"
 check "exit 0" test "${RC}" -eq 0
@@ -243,6 +246,8 @@ check "count keeps rising" test "$(cat "${S}/update-fails")" = 7
 again NTFY_TOPIC=topic-abc
 check "success after alert: recovery alert (two in all)" test "$(alerts)" -eq 2
 check "recovery text" grep -q 'macOS runner: the updater works again' "${L}/curl"
+check "recovery: sent at Priority 2" test "$(tail -n 1 "${L}/curl" | grep -c -- '-H Priority: 2 ')" -eq 1
+check "recovery: ALERT quiet line logged" grep -q 'ALERT class=quiet pool=macos kind=updater-recovered' <<<"${OUT}"
 check_not "count cleared" test -e "${S}/update-fails"
 check_not "marker cleared" test -e "${S}/update-alerted"
 again NTFY_TOPIC=topic-abc
@@ -327,6 +332,8 @@ printf '%s\n' $(($(date +%s) - 21700)) >"${S}/update-pending"
 again NTFY_TOPIC=topic-abc
 check_is "over 6 h: one alert" 1 "$(pend_alerts)"
 check "alert text" grep -q 'macOS runner: an update has been pending for 6 h' "${L}/curl"
+check "pending text names the manual step" grep -q 'Do: read ~/Library/Logs/swm-macos-runner-update.log (runbook section 3a)' "${L}/curl"
+check "pending 6 h: sent at Priority 4" test "$(tail -n 1 "${L}/curl" | grep -c -- '-H Priority: 4 ')" -eq 1
 check "alert marker written" test -e "${S}/update-pending-alerted"
 again NTFY_TOPIC=topic-abc
 again NTFY_TOPIC=topic-abc

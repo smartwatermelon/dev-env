@@ -29,19 +29,22 @@ log() {
   printf '%s update: %s\n' "${ts}" "$*" >&2
 }
 
-# notify MSG: always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG. Same contract as notify in lib.sh, which this job does not source.
+# notify PRIO KIND MSG: PRIO is the ntfy Priority (page 4, quiet 2); NOTIFY_OK=1 only when ntfy took it. Logs an ALERT line.
 notify() {
+  local prio="$1" kind="$2" msg="$3" class=quiet
   NOTIFY_OK=0
+  if [[ "${prio}" -eq 4 ]]; then class=page; fi
+  log "ALERT class=${class} pool=macos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
-    log "warning: NTFY_TOPIC is unset; alert not sent: $1"
+    log "warning: NTFY_TOPIC is unset; alert not sent: ${msg}"
     return 0
   fi
   if [[ ! "${NTFY_TOPIC}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: $1"
+    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: ${msg}"
     return 0
   fi
   # The URL goes to curl on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "$1" >/dev/null 2>&1; then
+  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
   else
     log "ntfy delivery failed"
@@ -62,7 +65,7 @@ pass_failed() {
     alert_after=6
   fi
   if [[ "${n}" -ge "${alert_after}" && ! -e "${ALERTED}" ]]; then
-    notify "macOS runner: the updater has failed ${n} passes in a row. Last failure: $1"
+    notify 4 updater-failed "macOS runner: the updater has failed ${n} passes in a row. Last failure: $1. Do: read ~/Library/Logs/swm-macos-runner-update.log (runbook section 3a)."
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${ALERTED}") || log "cannot write ${ALERTED}"; fi
   fi
 }
@@ -71,7 +74,7 @@ pass_failed() {
 pass_ok() {
   "${RM_BIN}" -f "${FAILS}"
   if [[ -e "${ALERTED}" ]]; then
-    notify "macOS runner: the updater works again."
+    notify 2 updater-recovered "macOS runner: the updater works again."
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then "${RM_BIN}" -f "${ALERTED}"; fi
   fi
 }
@@ -102,7 +105,7 @@ pending_backstop() {
   t="$(date +%s)"
   age=$((t - since))
   if [[ "${age}" -ge "${limit}" && ! -e "${PENDING_ALERTED}" ]]; then
-    notify "macOS runner: an update has been pending for $((age / 3600)) h $((age % 3600 / 60)) min and has not installed. See the supervisor and updater logs."
+    notify 4 update-pending "macOS runner: an update has been pending for $((age / 3600)) h $((age % 3600 / 60)) min and has not installed. Do: read ~/Library/Logs/swm-macos-runner-update.log (runbook section 3a)."
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${PENDING_ALERTED}") || log "cannot write ${PENDING_ALERTED}"; fi
   fi
 }

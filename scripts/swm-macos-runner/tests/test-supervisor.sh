@@ -114,11 +114,12 @@ method=GET
 data=""
 url=""
 hdr=0
+prio=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -X) method="$2"; shift 2 ;;
     -d | --data) data="$2"; shift 2 ;;
-    -H) [[ "$2" == @- ]] && hdr=1; shift 2 ;;
+    -H) [[ "$2" == @- ]] && hdr=1; [[ "$2" != "Priority: "* ]] || prio="${2#Priority: }"; shift 2 ;;
     -K) url="$(sed -n 's/^url = "\(.*\)"$/\1/p')"; shift 2 ;;
     -w | --max-time) shift 2 ;;
     -*) shift ;;
@@ -130,6 +131,8 @@ case "${url}" in
   http://ntfy.stub/*)
     printf '%s\n' "${data}" >>"${S}/ntfy.log"
     printf '%s\n' "${data}" >>"${STUB_NTFY_ALL}"
+    printf '%s\n' "${prio}" >>"${S}/ntfy.prio"
+    printf '%s\n' "${prio}" >>"${STUB_NTFY_ALL}.prio"
     [[ -z "${STUB_NTFY_FAIL:-}" ]] || exit 22
     exit 0 ;;
 esac
@@ -229,6 +232,8 @@ clones() { count '^clone ' "${S}/tart.argv"; }
 jits() { count 'generate-jitconfig' "${S}/requests.log"; }
 mints() { count 'access_tokens' "${S}/requests.log"; }
 alerts() { count "$1" "${S}/ntfy.log"; }
+# prios: the Priority header of each ntfy push so far, space separated.
+prios() { tr '\n' ' ' <"${S}/ntfy.prio" 2>/dev/null | sed 's/ $//'; }
 vm_name() { sed -n 's/^clone [^ ]* \(mimolette-macos-[0-9]*\)$/\1/p' "${S}/tart.argv" | tail -n 1; }
 
 # bg_run [ENV=VAL...]: start `supervisor.sh run` in the background; sets pid.
@@ -354,12 +359,13 @@ SECONDS=0
 STUB_DF_HANG=1 sup once
 took="${SECONDS}"
 check "df: pass ended within the bound" test "${took}" -lt 8
-check_is "df: one disk alert" 1 "$(alerts 'disk check failed')"
+check_is "df: one failed pass sends no alert (disk waits for 3)" 0 "$(count . "${S}/ntfy.log")"
 check_is "df: no mint" 0 "$(mints)"
 check_is "df: no clone" 0 "$(clones)"
 reset
 STUB_DF_AVAIL_KB=$((59 * GB)) sup once
-check_is "df: 59 GB free is a disk alert" 1 "$(alerts 'disk check failed')"
+check_is "df: 59 GB free is one failed pass, no alert yet" 0 "$(count . "${S}/ntfy.log")"
+check_is "df: 59 GB free, fails=1" 1 "$(slot fails)"
 check_is "df: 59 GB free, no clone" 0 "$(clones)"
 
 echo "-- image missing -> build runs; build fails -> build alert"
@@ -374,7 +380,7 @@ check_is "build: slot ran" 1 "$(jits)"
 reset
 printf 'other-vm\n' >"${S}/vms"
 STUB_BUILD_FAIL=1 sup once
-check_is "build: failed build alerts" 1 "$(alerts 'image build failed')"
+check_is "build: one failed build sends no alert (build waits for 3)" 0 "$(count . "${S}/ntfy.log")"
 check_is "build: failed build, no clone" 0 "$(clones)"
 check_is "build: failed build, no mint" 0 "$(mints)"
 
@@ -774,6 +780,105 @@ for keep in "${IMG}" other-vm swm-macos-runner-2.0.0-bbbbbbbbbbbb mimolette-1-17
   check "outside: ${keep} kept" grep -qxF -- "${keep}" "${S}/vms"
 done
 check_not "outside: the orphan mimolette-macos-2222222222 deleted" grep -qx mimolette-macos-2222222222 "${S}/vms"
+
+echo "-- alert policy: priority, bounds, one page per incident"
+LOWDF=$((59 * GB))
+reset
+touch -t 200001010000 "${S}/pf.ok"
+sup once
+check_is "policy pf: pages on pass 1" 1 "$(count . "${S}/ntfy.log")"
+check_is "policy pf: Priority 4" "4" "$(prios)"
+check "policy pf: text names the step" grep -q 'Do: check /var/log/nos-runner-pf.log (runbook section 7)' "${S}/ntfy.log"
+check "policy pf: ALERT page line logged" grep -q 'ALERT class=page pool=macos kind=pf' "${S}/sup.err"
+reset
+STUB_CLONE_HANG=1 sup once
+check_is "policy tart-hung: pages on pass 1" 1 "$(alerts 'tart is hung')"
+check_is "policy tart-hung: Priority 4" "4" "$(prios)"
+check "policy tart-hung: text names the step" grep -q 'Do: click Allow on the prompt (runbook section 5)' "${S}/ntfy.log"
+reset
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "policy disk: passes 1 and 2 are silent" 0 "$(count . "${S}/ntfy.log")"
+check_is "policy disk: fails=2 kept across runs" 2 "$(slot fails)"
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "policy disk: pass 3 pages once" 1 "$(alerts 'disk check failed')"
+check_is "policy disk: Priority 4" "4" "$(prios)"
+check "policy disk: text points to the runbook" grep -q 'free space on the Tart volume (no runbook step; see runbook section 7)' "${S}/ntfy.log"
+check_is "policy disk: alert=disk" disk "$(slot alert)"
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "policy disk: pass 4 sends nothing more" 1 "$(count . "${S}/ntfy.log")"
+reset
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+printf 'other-vm\n' >"${S}/vms"
+STUB_BUILD_FAIL=1 sup once
+check_is "policy mixed: disk then build is silent" 0 "$(count . "${S}/ntfy.log")"
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "policy mixed: disk, build, disk pages on the third" 1 "$(alerts 'disk check failed')"
+check_is "policy mixed: Priority 4" "4" "$(prios)"
+reset
+printf 'other-vm\n' >"${S}/vms"
+STUB_BUILD_FAIL=1 sup once
+STUB_BUILD_FAIL=1 sup once
+STUB_BUILD_FAIL=1 sup once
+check_is "policy build: pass 3 pages once" 1 "$(alerts 'image build failed')"
+check_is "policy build: Priority 4" "4" "$(prios)"
+check "policy build: text names the step" grep -q 'Do: fix the cause in ~/Library/Logs/swm-macos-runner.log (runbook section 4)' "${S}/ntfy.log"
+reset
+STUB_NO_IP=1 sup once
+STUB_NO_IP=1 sup once
+check_is "policy start: passes 1 and 2 are silent" 0 "$(count . "${S}/ntfy.log")"
+STUB_NO_IP=1 sup once
+check_is "policy start: pass 3 pages at Priority 4" "1:4" "$(count . "${S}/ntfy.log"):$(prios)"
+check "policy start: text names the step" grep -q 'Do: read ~/Library/Logs/swm-macos-runner.log (runbook section 7)' "${S}/ntfy.log"
+reset
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+sup once
+check_is "policy reset: a job that ran to the end resets the count" 0 "$(slot fails)"
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "policy reset: two more failures stay silent" 0 "$(count . "${S}/ntfy.log")"
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "policy reset: the third after the reset pages" 1 "$(alerts 'disk check failed')"
+echo "-- alert policy: a second kind inside an open incident, then one quiet close"
+reset
+touch -t 200001010000 "${S}/pf.ok"
+sup once
+touch "${S}/pf.ok"
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+STUB_CLONE_HANG=1 sup once
+check_is "incident: pf, then disk and tart-hung: one push in all" 1 "$(count . "${S}/ntfy.log")"
+check_is "incident: alert= stays pf" pf "$(slot alert)"
+check_is "incident: fails counts every kind" 5 "$(slot fails)"
+sup once
+check_is "incident: recovered sent once, after the page" "4 2" "$(prios)"
+check_is "incident: one recovered text" 1 "$(alerts 'recovered')"
+check_is "incident: alert= cleared" "" "$(slot alert)"
+sup once
+check_is "incident: no second recovered" 2 "$(count . "${S}/ntfy.log")"
+check "incident: ALERT quiet line logged" grep -q 'ALERT class=quiet pool=macos kind=recovered' "${S}/sup.err"
+echo "-- alert policy: a page that ntfy refused is retried, and closes nothing"
+reset
+touch -t 200001010000 "${S}/pf.ok"
+STUB_NTFY_FAIL=1 sup once
+check_is "refused page: alert= stays empty" "" "$(slot alert)"
+sup once
+check_is "refused page: next pass sends it" 2 "$(count . "${S}/ntfy.log")"
+check_is "refused page: alert=pf once delivered" pf "$(slot alert)"
+echo "-- alert policy: test-alert forms"
+reset
+printf 'NTFY_TOPIC=stubtopic\n' >"${S}/env"
+NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" sup test-alert
+check_is "test-alert: quiet form is Priority 2" 2 "$(prios)"
+NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" sup test-alert page
+check_is "test-alert page: Priority 4 after the quiet one" "2 4" "$(prios)"
+check "test-alert page: says it should make a sound" grep -q 'should make a sound' "${S}/ntfy.log"
+NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" sup test-alert bogus
+rc=$?
+check "test-alert bogus: exit non-zero" test "${rc}" -ne 0
+check_is "test-alert bogus: nothing sent" 2 "$(count . "${S}/ntfy.log")"
 
 echo "-- test-alert"
 reset
