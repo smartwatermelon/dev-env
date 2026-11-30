@@ -150,10 +150,16 @@ f_redact() {
       gsub(/xapp-[A-Za-z0-9-]+/, "[REDACTED]", s)
       gsub(/eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*/, "[REDACTED]", s)
       gsub(ak, "[REDACTED]", s)
-      while (match(s, sk)) {
-        lead = (substr(s, RSTART, 3) == "sk-") ? 0 : 1
-        s = substr(s, 1, RSTART - 1 + lead) "[REDACTED]" substr(s, RSTART + RLENGTH)
+      rem = s
+      s = ""
+      while (match(rem, sk)) {
+        lead = (substr(rem, RSTART, 3) == "sk-") ? 0 : 1
+        tok = substr(rem, RSTART + lead, RLENGTH - lead)
+        keep = (tok ~ /^sk-(ecdsa|ssh)-/) ? tok : "[REDACTED]"
+        s = s substr(rem, 1, RSTART - 1 + lead) keep
+        rem = substr(rem, RSTART + RLENGTH)
       }
+      s = s rem
       # Identifiers: serial, hardware UUID, provisioning UDID keep their label.
       if (match(tolower(s), /(serial number|hardware uuid|provisioning udid|platform uuid|ioplatformserialnumber|ioplatformuuid)[^:=]*[:=]/)) {
         s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"
@@ -165,7 +171,7 @@ f_redact() {
         s = substr(s, 1, i + 1) "[REDACTED]" tid
       }
       gsub(/@openssh\.com/, "\001", s)
-      gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/, "[REDACTED]", s)
+      gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z][A-Za-z]+/, "[REDACTED]", s)
       gsub(/\001/, "@openssh.com", s)
       l = tolower(s)
       if (match(l, /authorization[ ]*:/)) { s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"; l = tolower(s) }
