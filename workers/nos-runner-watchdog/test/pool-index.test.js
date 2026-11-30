@@ -183,7 +183,12 @@ test("pool_nos_missing_secret_keeps_old_path", async () => {
   });
   assert.deepEqual(
     noToken.f.calls.map((c) => [c.key, c.init.body]),
-    [[NTFY, "watchdog skipping: network"]],
+    [
+      [
+        NTFY,
+        "watchdog skipping: network. The variable is left alone. Check the watchdog App secrets and GitHub status.",
+      ],
+    ],
   );
 
   // With a cached token the tick still runs in full.
@@ -446,4 +451,73 @@ test("pool_world_repos_route_present", () => {
   assert.deepEqual(w[REPOS].json.repositories, [
     { full_name: "smartwatermelon/a" },
   ]);
+});
+
+// Alert policy: the macOS pool pages and stays quiet exactly as NOS does, with its own texts.
+test("pool_macos_failover_write_failure_pages", async () => {
+  const s = setupFor(
+    MAC,
+    worldFor(MAC, {
+      runners: [],
+      extra: { [`PATCH ${varUrl(MAC)}`]: { status: 500 } },
+    }),
+    {
+      [keyOf(MAC, "token")]: "ghs_swm",
+      [keyOf(MAC, "state")]: st(MAC, { misses: 1 }),
+    },
+  );
+  await s.tick();
+  await s.tick();
+  assert.deepEqual(s.f.unexpected, []);
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(
+    alerts[0].init.body,
+    MAC.messages.writeFailed("github 5xx (var update)"),
+  );
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.equal(s.store.map.has("skips"), false);
+  assert.equal(JSON.parse(s.store.map.get("swm-macos:skips")).notified, true);
+});
+
+test("pool_macos_fallback_4h_pages_once", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (m) => lines.push(String(m)));
+  const s = setupFor(
+    MAC,
+    worldFor(MAC, { varValue: "macos-latest", runners: [] }),
+    {
+      [keyOf(MAC, "token")]: "ghs_swm",
+      [keyOf(MAC, "state")]: st(MAC, {
+        lastVar: "macos-latest",
+        fallbackSince: NOW - 4 * 3600000,
+      }),
+    },
+  );
+  await s.tick();
+  await s.tick(NOW + 600000);
+  assert.deepEqual(s.f.unexpected, []);
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.body, MAC.messages.stuck());
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.ok(lines.includes("ALERT class=page pool=macos kind=stuck"));
+  assert.equal(stateFor(MAC, s.store).fallbackPaged, true);
+});
+
+test("pool_macos_drill_page_mode", async () => {
+  const s = setupFor(MAC, worldFor(MAC), {
+    [keyOf(MAC, "token")]: "ghs_swm",
+    [keyOf(MAC, "state")]: st(MAC),
+    [keyOf(MAC, "drill")]: "page",
+  });
+  await s.tick();
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.body, MAC.messages.drillPage);
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.equal(
+    JSON.parse(s.store.map.get("swm-macos:drill-result")).mode,
+    "page",
+  );
 });

@@ -356,6 +356,7 @@ test("held_notify_includes_value", async () => {
   const alerts = s.f.calls.filter((c) => c.key === NTFY);
   assert.equal(alerts.length, 1);
   assert.match(alerts[0].init.body, /hold-for-maintenance/);
+  assert.equal(alerts[0].init.headers.Priority, "2");
   assert.equal(
     s.f.calls.filter(
       (c) => c.key.endsWith("/cancel") || c.key === `PATCH ${VAR}`,
@@ -378,9 +379,14 @@ test("var_404_tick_sets_online", async () => {
   const post = s.f.calls.find((c) => c.key === `POST ${ORG}/actions/variables`);
   assert.equal(JSON.parse(post.init.body).value, "mimolette");
   assert.match(s.f.calls.find((c) => c.key === NTFY).init.body, /online/i);
+  assert.equal(
+    s.f.calls.find((c) => c.key === NTFY).init.headers.Priority,
+    "2",
+  );
 });
 
-test("var_write_failure_sends_no_alert_and_keeps_state", async () => {
+// X3 (alert policy F1): a failed failover write pages at once; state is still not saved, so the next tick retries.
+test("var_write_failure_pages_once_and_keeps_state", async () => {
   const routes = world({
     runners: [],
     extra: { [`PATCH ${VAR}`]: { status: 500 } },
@@ -388,8 +394,203 @@ test("var_write_failure_sends_no_alert_and_keeps_state", async () => {
   const state = st({ misses: 1 });
   const s = setup(routes, { state });
   await s.tick();
-  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.equal(
+    alerts[0].init.body,
+    "NOS runner down, and the watchdog could not set NOS_RUNNER to ubuntu-latest: github 5xx (var update). Set NOS_RUNNER to ubuntu-latest by hand and check the watchdog App.",
+  );
   assert.equal(s.store.map.get("state"), state);
+  assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
+    count: 1,
+    notified: true,
+  });
+  // R4 and G1: more failed writes, past the skip bound, send no second page.
+  for (let i = 0; i < 4; i += 1) await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(JSON.parse(s.store.map.get("skips")).count, 5);
+  // The write works again: down and the ok close, both quiet.
+  routes[`PATCH ${VAR}`] = { status: 204 };
+  s.f.calls.length = 0;
+  await s.tick();
+  const after = s.f.calls.filter((c) => c.key === NTFY);
+  assert.deepEqual(
+    after.map((c) => [c.init.headers.Priority, c.init.body.split(":")[0]]),
+    [
+      ["2", "NOS runner down"],
+      ["2", "watchdog ok"],
+    ],
+  );
+  assert.equal(s.store.map.has("skips"), false);
+});
+
+test("var_write_failure_unsent_page_is_retried", async () => {
+  const routes = world({
+    runners: [],
+    extra: { [`PATCH ${VAR}`]: { status: 500 }, [NTFY]: { status: 522 } },
+  });
+  const s = setup(routes, { state: st({ misses: 1 }) });
+  await s.tick();
+  assert.equal(JSON.parse(s.store.map.get("skips")).notified, false);
+  routes[NTFY] = { status: 200 };
+  s.f.calls.length = 0;
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(JSON.parse(s.store.map.get("skips")).notified, true);
+});
+
+// G1 the other way: a sent W5 page already opened the incident, so a failed write does not page again.
+test("var_write_failure_after_skip_page_is_silent", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (m) => lines.push(String(m)));
+  const routes = world({
+    runners: [],
+    extra: { [`PATCH ${VAR}`]: { status: 500 } },
+  });
+  const s = setup(routes, {
+    state: st({ misses: 1 }),
+    skips: JSON.stringify({ count: 4, notified: true }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
+    count: 5,
+    notified: true,
+  });
+  assert.ok(lines.includes("ALERT class=none pool=nos kind=writeFailed"));
+});
+
+// Only a failover write is X3. A failed failback write keeps the skip path: no page until 3 skipped ticks.
+test("failback_write_failure_keeps_skip_bound", async () => {
+  const routes = world({
+    varValue: "ubuntu-latest",
+    extra: { [`PATCH ${VAR}`]: { status: 500 } },
+  });
+  const s = setup(routes, {
+    state: st({ lastVar: "ubuntu-latest", goods: 1, fallbackSince: NOW }),
+  });
+  await s.tick();
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  await s.tick();
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].init.body, /^watchdog skipping: github 5xx/);
+  assert.equal(alerts[0].init.headers.Priority, "4");
+});
+
+test("var_write_failure_within_cap", async () => {
+  const repos = Object.fromEntries(
+    Array.from({ length: 10 }, (_, r) => [
+      `r${r}`,
+      Array.from({ length: 5 }, (_, k) => ({ id: r * 10 + k + 1, age: 30 })),
+    ]),
+  );
+  const s = setup(
+    world({
+      runners: [],
+      repos,
+      inProgress: Object.fromEntries(Object.keys(repos).map((r) => [r, []])),
+      extra: { [`PATCH ${VAR}`]: { status: 500 }, [NTFY]: { status: 522 } },
+    }),
+    { state: st({ misses: 1 }) },
+  );
+  await s.tick();
+  assert.deepEqual(s.f.unexpected, []);
+  assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 3);
+  assert.ok(s.store.map.has("skips"));
+});
+
+// X2 through a tick: 4 hours on the fallback pages once at priority 4.
+const H4 = 4 * 3600000;
+test("fallback_4h_pages_once", async () => {
+  const routes = world({ varValue: "ubuntu-latest", runners: [] });
+  const s = setup(routes, {
+    state: st({ lastVar: "ubuntu-latest", fallbackSince: NOW - H4 + 60000 }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  await s.tick(NOW + 60000);
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.match(
+    alerts[0].init.body,
+    /^NOS runner still on ubuntu-latest after 4 hours/,
+  );
+  assert.equal(stateOf(s.store).fallbackPaged, true);
+  await s.tick(NOW + 600000);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+});
+
+test("fallback_unsent_page_is_retried", async () => {
+  const routes = world({
+    varValue: "ubuntu-latest",
+    runners: [],
+    extra: { [NTFY]: { status: 522 } },
+  });
+  const s = setup(routes, {
+    state: st({ lastVar: "ubuntu-latest", fallbackSince: NOW - H4 }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 3);
+  assert.equal(stateOf(s.store).fallbackPaged, false);
+  assert.equal(stateOf(s.store).fallbackSince, NOW - H4);
+  routes[NTFY] = { status: 200 };
+  s.f.calls.length = 0;
+  await s.tick(NOW + 600000);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(stateOf(s.store).fallbackPaged, true);
+});
+
+test("recovered_tick_is_quiet", async () => {
+  const s = setup(world({ varValue: "ubuntu-latest" }), {
+    state: st({ lastVar: "ubuntu-latest", goods: 1, fallbackSince: NOW }),
+  });
+  await s.tick();
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].init.body, /^NOS runner recovered/);
+  assert.equal(alerts[0].init.headers.Priority, "2");
+  assert.equal(stateOf(s.store).fallbackSince, null);
+});
+
+test("fallback_unsent_page_within_cap", async () => {
+  const repos = Object.fromEntries(
+    Array.from({ length: 10 }, (_, r) => [
+      `r${r}`,
+      Array.from({ length: 5 }, (_, k) => ({ id: r * 10 + k + 1, age: 30 })),
+    ]),
+  );
+  const s = setup(
+    world({
+      varValue: "ubuntu-latest",
+      runners: [],
+      repos,
+      inProgress: Object.fromEntries(Object.keys(repos).map((r) => [r, []])),
+      extra: { [NTFY]: { status: 522 } },
+    }),
+    { state: st({ lastVar: "ubuntu-latest", fallbackSince: NOW - H4 }) },
+  );
+  await s.tick();
+  assert.deepEqual(s.f.unexpected, []);
+  assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
+  assert.equal(stateOf(s.store).fallbackPaged, false);
+});
+
+// The timer rides in the state put that every tick already makes: no new KV write.
+test("fallback_timer_adds_no_kv_write", async () => {
+  const s = setup(world({ varValue: "ubuntu-latest", runners: [] }), {
+    state: st({ lastVar: "ubuntu-latest" }),
+  });
+  await s.tick();
+  assert.deepEqual(
+    s.store.puts.map((p) => p.key),
+    ["state"],
+  );
+  assert.equal(stateOf(s.store).fallbackSince, NOW);
 });
 
 test("cached_token_skips_signing", async () => {

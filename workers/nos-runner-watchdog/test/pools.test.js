@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { POOLS, poolForCron, appEnv } from "../src/pools.js";
+import {
+  POOLS,
+  ALERT_CLASS,
+  PRIORITY,
+  poolForCron,
+  appEnv,
+} from "../src/pools.js";
 
 test("pool_missing_cron_is_nos", () => {
   assert.equal(poolForCron(undefined), POOLS.nos);
@@ -42,7 +48,11 @@ test("pool_nos_messages_unchanged", () => {
     m.held("x"),
     "NOS runner held: NOS_RUNNER=x; the watchdog leaves it alone.",
   );
-  assert.equal(m.skip("network"), "watchdog skipping: network");
+  // Changed on purpose by the 2026-11-30 alert policy (R6): a page names the manual step.
+  assert.equal(
+    m.skip("network"),
+    "watchdog skipping: network. The variable is left alone. Check the watchdog App secrets and GitHub status.",
+  );
   assert.equal(m.ok, "watchdog ok: ticks are running again.");
   assert.equal(
     m.drill,
@@ -60,6 +70,9 @@ test("pool_macos_messages_prefixed", () => {
     m.skip("network"),
     m.ok,
     m.drill,
+    m.drillPage,
+    m.stuck(),
+    m.writeFailed("network"),
   ];
   for (const t of texts) assert.ok(t.startsWith("macOS runner:"), t);
   assert.equal(
@@ -106,4 +119,62 @@ test("pool_wrangler_crons_match", () => {
   const crons = [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
   const want = Object.values(POOLS).map((p) => p.cron);
   assert.deepEqual([...crons].sort(), [...want].sort());
+});
+
+// Alert policy 2026-11-30: page = 4, quiet = 2 (Q1); W5, X2, X3 page, the rest are quiet.
+test("alert_class_table_matches_policy", () => {
+  assert.deepEqual(PRIORITY, { page: 4, quiet: 2 });
+  assert.deepEqual(ALERT_CLASS, {
+    down: "quiet",
+    recovered: "quiet",
+    online: "quiet",
+    held: "quiet",
+    ok: "quiet",
+    drill: "quiet",
+    skip: "page",
+    stuck: "page",
+    writeFailed: "page",
+    drillPage: "page",
+  });
+});
+
+test("alert_every_pool_message_has_a_class", () => {
+  for (const pool of Object.values(POOLS)) {
+    assert.deepEqual(
+      Object.keys(pool.messages).sort(),
+      Object.keys(ALERT_CLASS).sort(),
+      pool.id,
+    );
+  }
+});
+
+test("alert_pool_log_names", () => {
+  assert.equal(POOLS.nos.alertName, "nos");
+  assert.equal(POOLS.swmMacos.alertName, "macos");
+});
+
+test("pool_nos_new_page_texts_pinned", () => {
+  const m = POOLS.nos.messages;
+  assert.equal(
+    m.stuck(),
+    "NOS runner still on ubuntu-latest after 4 hours: NOS_RUNNER has not gone back to mimolette. Check the runner on MIMOLETTE.",
+  );
+  assert.equal(
+    m.writeFailed("github 5xx (variable)"),
+    "NOS runner down, and the watchdog could not set NOS_RUNNER to ubuntu-latest: github 5xx (variable). Set NOS_RUNNER to ubuntu-latest by hand and check the watchdog App.",
+  );
+  assert.equal(
+    m.drillPage,
+    "NOS runner drill: watchdog page path. No action needed.",
+  );
+});
+
+// R6: every page names the manual step, or says no automatic fix is known.
+test("alert_pages_name_the_action", () => {
+  for (const pool of Object.values(POOLS)) {
+    const m = pool.messages;
+    for (const t of [m.skip("network"), m.stuck(), m.writeFailed("x")]) {
+      assert.match(t, /Check |by hand|no automatic fix known/, t);
+    }
+  }
 });

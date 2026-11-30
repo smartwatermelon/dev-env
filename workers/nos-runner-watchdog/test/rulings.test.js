@@ -309,7 +309,10 @@ test("three_skips_alert_once", async () => {
   assert.deepEqual(s.f.unexpected, []);
   const sent = alerts(s);
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /^watchdog skipping: github 5xx \(runners\)$/);
+  assert.match(
+    sent[0],
+    /^watchdog skipping: github 5xx \(runners\)\. The variable is left alone\./,
+  );
   assert.ok(!sent[0].includes("ghs_") && !sent[0].includes("https://"));
   assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
     count: 5,

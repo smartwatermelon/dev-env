@@ -13,7 +13,22 @@ export const APPS = {
   },
 };
 
-// NOS texts are the live alert texts, byte for byte; pool_nos_messages_unchanged and the index tests pin them.
+// Alert policy 2026-11-30: ntfy priority per class (Q1), and the class of each message kind.
+export const PRIORITY = { page: 4, quiet: 2 };
+export const ALERT_CLASS = {
+  down: "quiet",
+  recovered: "quiet",
+  online: "quiet",
+  held: "quiet",
+  ok: "quiet",
+  drill: "quiet",
+  skip: "page",
+  stuck: "page",
+  writeFailed: "page",
+  drillPage: "page",
+};
+
+// NOS texts are the live alert texts, byte for byte; the pools and index tests pin them.
 const NOS_MESSAGES = {
   down: () =>
     "NOS runner down: NOS_RUNNER set to ubuntu-latest; stuck runs cancelled for re-run.",
@@ -21,9 +36,15 @@ const NOS_MESSAGES = {
   online: () => "NOS runner online: NOS_RUNNER was unset, now mimolette.",
   held: (v) =>
     `NOS runner held: NOS_RUNNER=${v}; the watchdog leaves it alone.`,
-  skip: (cls) => `watchdog skipping: ${cls}`,
+  skip: (cls) =>
+    `watchdog skipping: ${cls}. The variable is left alone. Check the watchdog App secrets and GitHub status.`,
   ok: "watchdog ok: ticks are running again.",
   drill: "NOS runner drill: watchdog alert path. No action needed.",
+  stuck: () =>
+    "NOS runner still on ubuntu-latest after 4 hours: NOS_RUNNER has not gone back to mimolette. Check the runner on MIMOLETTE.",
+  writeFailed: (cls) =>
+    `NOS runner down, and the watchdog could not set NOS_RUNNER to ubuntu-latest: ${cls}. Set NOS_RUNNER to ubuntu-latest by hand and check the watchdog App.`,
+  drillPage: "NOS runner drill: watchdog page path. No action needed.",
 };
 
 const MACOS_MESSAGES = {
@@ -35,14 +56,21 @@ const MACOS_MESSAGES = {
     "macOS runner: online. SWM_MACOS_RUNNER was unset, now mimolette-macos.",
   held: (v) =>
     `macOS runner: held. SWM_MACOS_RUNNER=${v}; the watchdog leaves it alone.`,
-  skip: (cls) => `macOS runner: watchdog skipping: ${cls}`,
+  skip: (cls) =>
+    `macOS runner: watchdog skipping: ${cls}. The variable is left alone. Check the watchdog App secrets and GitHub status.`,
   ok: "macOS runner: watchdog ok: ticks are running again.",
   drill: "macOS runner: drill of the watchdog alert path. No action needed.",
+  stuck: () =>
+    "macOS runner: still on macos-latest after 4 hours: SWM_MACOS_RUNNER has not gone back to mimolette-macos. Check the runner on MIMOLETTE.",
+  writeFailed: (cls) =>
+    `macOS runner: down, and the watchdog could not set SWM_MACOS_RUNNER to macos-latest: ${cls}. Set SWM_MACOS_RUNNER to macos-latest by hand and check the watchdog App.`,
+  drillPage: "macOS runner: drill of the watchdog page path. No action needed.",
 };
 
 export const POOLS = {
   nos: {
     id: "nos",
+    alertName: "nos",
     app: "nos",
     org: "nightowlstudiollc",
     variable: "NOS_RUNNER",
@@ -56,6 +84,7 @@ export const POOLS = {
   },
   swmMacos: {
     id: "swm-macos",
+    alertName: "macos",
     app: "swm",
     org: "smartwatermelon",
     variable: "SWM_MACOS_RUNNER",

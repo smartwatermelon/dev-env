@@ -1,6 +1,13 @@
 import { decide } from "./decide.js";
 import * as gh from "./github.js";
-import { APPS, POOLS, poolForCron, appEnv } from "./pools.js";
+import {
+  APPS,
+  POOLS,
+  ALERT_CLASS,
+  PRIORITY,
+  poolForCron,
+  appEnv,
+} from "./pools.js";
 import {
   LOST_WINDOW_MS,
   lostCandidate,
@@ -19,7 +26,7 @@ const OPTIONAL_SHARE = 10;
 // A pending run is dropped after this many failed status or rerun calls.
 const MAX_ATTEMPTS = 6;
 const TOKEN_TTL = 3000;
-// Skipped ticks in a row (about 30 minutes) before the one "watchdog skipping" alert.
+// Skipped ticks in a row (about 30 minutes) before the one "watchdog skipping" page.
 const SKIP_ALERT = 3;
 // Sends per alert. A tick sends at most two alerts, so retries fit in the CAP headroom.
 const NTFY_TRIES = 3;
@@ -96,23 +103,29 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
   // Skip tracking lives outside state, which a skipped tick must not touch. A good tick only reads it.
   const skipsRaw = await kv.get("skips");
   const skips = parseOr(skipsRaw, null, "skips");
-  // A drill request (any value) sends one test alert after the state put. Set it by hand to test delivery.
+  // A drill request sends one test alert after the state put. Value "page" tests the page priority (G3).
   const drill = await kv.get("drill");
   // ntfy.sh drops many Worker connections (522), so retry network errors and 5xx.
   // Without the token, Worker posts share one exhausted IP quota (429).
   const headers = { "Content-Type": "text/plain" };
   if (env.NTFY_TOKEN) headers.Authorization = `Bearer ${env.NTFY_TOKEN}`;
   let notifyTries = 0;
-  const notify = async (text) => {
+  // R7: log each alert's class; the line never holds the topic or token.
+  const logClass = (cls, kind) =>
+    log(`ALERT class=${cls} pool=${pool.alertName} kind=${kind}`);
+  const notify = async (kind, text) => {
+    const cls = ALERT_CLASS[kind];
+    logClass(cls, kind);
+    const init = {
+      method: "POST",
+      headers: { ...headers, Priority: String(PRIORITY[cls]) },
+      body: text,
+    };
     notifyTries = 0;
     for (let i = 1; i <= NTFY_TRIES && budget.canAfford(1); i += 1) {
       notifyTries = i;
       try {
-        const res = await fetchFn(`https://ntfy.sh/${env.NTFY_TOPIC}`, {
-          method: "POST",
-          headers,
-          body: text,
-        });
+        const res = await fetchFn(`https://ntfy.sh/${env.NTFY_TOPIC}`, init);
         if (res.ok) return true;
         log(`ntfy failed: HTTP ${res.status} (try ${i})`);
         if (res.status < 500) return false;
@@ -122,13 +135,18 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
     }
     return false;
   };
-  // On a skipped tick: count it, and alert once at SKIP_ALERT in a row.
-  const skipTick = async (msg, e) => {
+  // Skipped tick: count it; page once at SKIP_ALERT, or at once for a failed failover write (X3). An accepted page opens the incident (G1).
+  const skipTick = async (msg, e, writeFailed = false) => {
     log(msg, e);
     const count = (skips?.count ?? 0) + 1;
     let notified = skips?.notified === true;
-    if (count >= SKIP_ALERT && !notified) {
-      notified = await notify(pool.messages.skip(reasonClass(e)));
+    const kind = writeFailed ? "writeFailed" : "skip";
+    if (writeFailed || count >= SKIP_ALERT) {
+      if (!notified) {
+        notified = await notify(kind, pool.messages[kind](reasonClass(e)));
+      } else if (writeFailed || count === SKIP_ALERT) {
+        logClass("none", kind);
+      }
     }
     await kv.put("skips", JSON.stringify({ count, notified }));
   };
@@ -185,6 +203,7 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
       runners,
       oldestQueuedMinutes:
         times.length > 0 ? (now - Math.min(...times)) / 60000 : null,
+      now,
     };
   } catch (e) {
     await skipTick("tick skipped: input failed", e);
@@ -200,7 +219,11 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
       await withToken((t) => gh.setVar(t, decision.setVar, fetchFn, pool));
     } catch (e) {
       // State is not saved, so the next tick sees the same variable and decides again.
-      await skipTick("tick skipped: var write failed", e);
+      await skipTick(
+        "tick skipped: var write failed",
+        e,
+        decision.setVar === pool.fallback,
+      );
       return;
     }
   }
@@ -213,30 +236,38 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
     (decision.rerunStuck ? scan.all.length : prevLeft) - scan.repos.length,
   );
   // State goes before ntfy: a failed state put loses at most one alert and never sends two.
-  await kv.put(
-    "state",
-    JSON.stringify({
-      ...decision.next,
-      cursor: scan.nextCursor,
-      repoOldest,
-      downSweepLeft,
-    }),
-  );
+  const saved = {
+    ...decision.next,
+    cursor: scan.nextCursor,
+    repoOldest,
+    downSweepLeft,
+  };
+  await kv.put("state", JSON.stringify(saved));
   if (decision.notify) {
-    await notify(pool.messages[decision.notify](decision.next.lastVar));
+    const sent = await notify(
+      decision.notify,
+      pool.messages[decision.notify](decision.next.lastVar),
+    );
+    // X2 is marked sent only when ntfy took it: one more state put, on that failure only.
+    if (!sent && decision.notify === "stuck" && budget.canAfford(1)) {
+      await kv.put("state", JSON.stringify({ ...saved, fallbackPaged: false }));
+    }
   }
   if (skips) {
-    if (skips.notified) await notify(pool.messages.ok);
+    if (skips.notified) await notify("ok", pool.messages.ok);
     await kv.delete("skips");
   }
   if (drill !== null) {
-    const ok = await notify(pool.messages.drill);
+    const mode = drill === "page" ? "page" : "quiet";
+    const kind = mode === "page" ? "drillPage" : "drill";
+    const ok = await notify(kind, pool.messages[kind]);
     await kv.put(
       "drill-result",
       JSON.stringify({
         at: new Date(now).toISOString(),
         ok,
         tries: notifyTries,
+        mode,
       }),
     );
     await kv.delete("drill");

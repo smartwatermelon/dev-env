@@ -104,3 +104,61 @@ test("ntfy_retries_stay_within_cap", async () => {
   assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
   assert.equal(stateOf(s.store).lastVar, "ubuntu-latest");
 });
+
+// Alert policy: every send carries an explicit ntfy priority (Q1) and logs its class (R7).
+const prio = (s) => sends(s).map((c) => c.init.headers.Priority);
+
+test("ntfy_down_is_quiet_priority_2", async () => {
+  const s = setup(downWorld({ status: 200 }), { state: st({ misses: 1 }) });
+  await s.tick();
+  assert.deepEqual(prio(s), ["2"]);
+  assert.equal(sends(s)[0].init.headers["Content-Type"], "text/plain");
+});
+
+test("ntfy_retries_keep_priority", async () => {
+  const s = setup(downWorld(sequence(522, 200)), { state: st({ misses: 1 }) });
+  await s.tick();
+  assert.deepEqual(prio(s), ["2", "2"]);
+});
+
+test("ntfy_skip_page_is_priority_4", async () => {
+  const s = setup(
+    world({
+      extra: {
+        [`GET https://api.github.com/orgs/nightowlstudiollc/actions/runners?per_page=100`]:
+          { status: 502 },
+      },
+    }),
+    { state: st({}), skips: JSON.stringify({ count: 2, notified: false }) },
+  );
+  await s.tick();
+  assert.deepEqual(prio(s), ["4"]);
+});
+
+test("ntfy_ok_close_is_quiet", async () => {
+  const s = setup(world(), {
+    state: st({}),
+    skips: JSON.stringify({ count: 3, notified: true }),
+  });
+  await s.tick();
+  assert.deepEqual(prio(s), ["2"]);
+  assert.match(sends(s)[0].init.body, /watchdog ok/);
+});
+
+test("ntfy_logs_alert_class_without_secrets", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (m) => lines.push(String(m)));
+  const s = setup(
+    downWorld({ status: 200 }),
+    { state: st({ misses: 1 }) },
+    { NTFY_TOKEN: "tk_secret" },
+  );
+  await s.tick();
+  assert.ok(
+    lines.includes("ALERT class=quiet pool=nos kind=down"),
+    lines.join("\n"),
+  );
+  for (const l of lines) {
+    assert.ok(!l.includes("tk_secret") && !l.includes("topic-secret"), l);
+  }
+});

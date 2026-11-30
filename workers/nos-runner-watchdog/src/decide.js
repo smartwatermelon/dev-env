@@ -2,6 +2,8 @@ export const HUNG_TICKS = 3;
 export const QUEUE_LIMIT_MINUTES = 20;
 export const RECOVERY_BACKOFF_CAP = 3;
 export const STABLE_TICKS = 6;
+// X2: a pool still on the fallback this long after it first read it pages once.
+export const FALLBACK_PAGE_MS = 4 * 3600000;
 
 const FALLBACK = "ubuntu-latest";
 const SELF_HOSTED = "mimolette";
@@ -9,20 +11,22 @@ const SELF_HOSTED = "mimolette";
 /**
  * @typedef {{lastVar: string|null, misses: number, goods: number,
  *   busyNames?: string[], sameBusyTicks?: number, flaps?: number,
- *   healthyStreak?: number}} State
+ *   healthyStreak?: number, fallbackSince?: number|null,
+ *   fallbackPaged?: boolean}} State
  */
 
 /**
- * Observed: runners lists online runners only.
+ * Observed: online runners only; now (ms) drives the X2 timer.
  * @typedef {{varValue: string|null, runners: {name: string, busy: boolean}[],
- *   oldestQueuedMinutes: number|null}} Observed
+ *   oldestQueuedMinutes: number|null, now?: number}} Observed
  */
 
 /** @typedef {{lastVar: string, misses: number, goods: number,
  *   busyNames: string[], sameBusyTicks: number, flaps: number,
- *   healthyStreak: number}} Next */
+ *   healthyStreak: number, fallbackSince: number|null,
+ *   fallbackPaged: boolean}} Next */
 
-/** @typedef {{next: Next, setVar: string|null, notify: 'down'|'recovered'|'online'|'held'|null,
+/** @typedef {{next: Next, setVar: string|null, notify: 'down'|'recovered'|'online'|'held'|'stuck'|null,
  *   rerunStuck: boolean}} Decision */
 
 /**
@@ -71,6 +75,8 @@ export function decide(
         sameBusyTicks: 0,
         flaps,
         healthyStreak: 0,
+        fallbackSince: null,
+        fallbackPaged: false,
       },
       setVar: null,
       notify: prev.lastVar !== current ? "held" : null,
@@ -118,19 +124,50 @@ export function decide(
     misses = 0;
     goods = 0;
   }
+  const lastVar = setVar ?? current;
+  const timer = fallbackTimer(
+    prev,
+    lastVar,
+    fallback,
+    observed.now,
+    setVar !== null,
+  );
+  if (timer.page) notify = "stuck";
 
   return {
     next: {
-      lastVar: setVar ?? current,
+      lastVar,
       misses,
       goods,
       busyNames,
       sameBusyTicks,
       flaps,
       healthyStreak,
+      fallbackSince: timer.fallbackSince,
+      fallbackPaged: timer.fallbackPaged,
     },
     setVar,
     notify,
     rerunStuck,
   };
+}
+
+// Starts when the pool first reads the fallback, by any writer; a state without fallbackSince starts it now.
+function fallbackTimer(prev, lastVar, fallback, now, wrote) {
+  if (lastVar !== fallback) {
+    return { fallbackSince: null, fallbackPaged: false, page: false };
+  }
+  // A failover written this tick is always a new incident.
+  const carried = !wrote && prev.lastVar === fallback;
+  const since =
+    carried && Number.isFinite(prev.fallbackSince)
+      ? prev.fallbackSince
+      : (now ?? null);
+  const paged = carried && prev.fallbackPaged === true;
+  const page =
+    !paged &&
+    Number.isFinite(now) &&
+    since !== null &&
+    now - since >= FALLBACK_PAGE_MS;
+  return { fallbackSince: since, fallbackPaged: paged || page, page };
 }

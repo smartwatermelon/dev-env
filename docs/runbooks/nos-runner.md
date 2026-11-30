@@ -242,13 +242,22 @@ First deployed 2026-11-12. The macOS pool was added after that.
 All alerts go to the ntfy topic. The topic also carries the smartwatermelon macOS runner's alerts, which start with `macOS runner:`
 (`docs/runbooks/swm-macos-runner.md`, section 7, lists them).
 The list below is the NOS pool. The macOS pool sends the same kinds, with its own texts.
+The watchdog sends a **page** (ntfy priority 4) only when automatic recovery failed. All other alerts are **quiet** (priority 2).
+Each send logs `ALERT class=<page|quiet|none> pool=<nos|macos> kind=<kind>` in the Worker log.
 
-- **down.** The runner failed its checks. `NOS_RUNNER` is now `ubuntu-latest`. Runs stuck on `mimolette` are cancelled and re-run on GitHub.
-- **recovered.** `NOS_RUNNER` is back on `mimolette` after healthy checks.
-- **online.** `NOS_RUNNER` was unset and is now `mimolette`.
-- **held.** `NOS_RUNNER` has a manual hold value. Sent once. The watchdog does nothing until you release the hold.
-- **watchdog skipping: …** Three ticks in a row were skipped; the alert names the cause. The variable is left alone.
-- **watchdog ok.** Ticks run again after a "watchdog skipping" alert.
+- **down.** Quiet. The runner failed its checks. `NOS_RUNNER` is now `ubuntu-latest`. Runs stuck on `mimolette` are cancelled and re-run on GitHub.
+- **recovered.** Quiet. `NOS_RUNNER` is back on `mimolette` after healthy checks.
+- **online.** Quiet. `NOS_RUNNER` was unset and is now `mimolette`.
+- **held.** Quiet. `NOS_RUNNER` has a manual hold value. Sent once. The watchdog does nothing until you release the hold.
+- **watchdog skipping: …** Page. Three ticks in a row were skipped; the alert names the cause. The variable is left alone.
+  Check the watchdog App secrets and GitHub status.
+- **NOS runner down, and the watchdog could not set NOS_RUNNER …** Page, sent at once. The failover write failed, so jobs still wait
+  for `mimolette`. Set `NOS_RUNNER` to `ubuntu-latest` by hand (section 6) and check the watchdog App.
+  The watchdog retries the write every tick. This page counts as the outage's one page: no "watchdog skipping" page follows it.
+- **NOS runner still on ubuntu-latest after 4 hours.** Page, once per outage. The variable has read `ubuntu-latest`
+  (set by the watchdog or the supervisor) for 4 hours. Check the runner on MIMOLETTE (section 9 has the logs).
+  The timer stops when the watchdog sets `mimolette` again or a hold value is set.
+- **watchdog ok.** Quiet. Ticks run again after one of the two pages above that start with `watchdog skipping` or `NOS runner down, and`.
 
 The supervisor also sends its own alerts:
 
@@ -263,12 +272,15 @@ The supervisor also sends its own alerts:
   It sends "NOS runner drill: supervisor alert path" and exits 0 only when ntfy accepted it.
   It reads the topic from `~/.config/nos-runner/env` and touches no VM, slot or variable.
 - Watchdog, from `workers/nos-runner-watchdog/`: `npx wrangler@4 kv key put drill 1 --binding STATE --remote`.
-  The next tick sends "NOS runner drill: watchdog alert path", then deletes `drill`.
-  Read the result with `npx wrangler@4 kv key get drill-result --binding STATE --remote`: `ok` and `tries` (1 to 3).
+  The next tick sends "NOS runner drill: watchdog alert path" at quiet priority (no sound), then deletes `drill`.
+  To test the page priority (the phone makes a sound), put the value `page` instead of `1`:
+  `npx wrangler@4 kv key put drill page --binding STATE --remote`. That sends "NOS runner drill: watchdog page path".
+  Read the result with `npx wrangler@4 kv key get drill-result --binding STATE --remote`: `ok`, `tries` (1 to 3) and `mode`.
   KV reads can lag a write by about 2 minutes.
 - Watchdog, macOS pool: the same, with the prefixed keys:
   `npx wrangler@4 kv key put swm-macos:drill 1 --binding STATE --remote`.
   The next macOS tick (up to about 10 minutes) sends "macOS runner: drill of the watchdog alert path. No action needed."
+  The value `page` sends "macOS runner: drill of the watchdog page path. No action needed." at page priority.
   Read `npx wrangler@4 kv key get swm-macos:drill-result --binding STATE --remote`.
   The NOS pool must send no new alert. A plain `drill` key belongs to NOS, and the macOS tick does not touch it.
 
