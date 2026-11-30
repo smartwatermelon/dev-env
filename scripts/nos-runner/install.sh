@@ -138,12 +138,13 @@ domain="gui/${uid}"
 
 rc=0
 sup_booted=0
-# updater_changed: log it and send one ntfy (the plist now matches, so the next run stays quiet).
+# updater_changed: log it and send one page-priority ntfy (the plist now matches, so the next run stays quiet).
 updater_changed() {
   local msg="nos-runner: updater plist changed; run install.sh by hand"
   echo "install: ${msg}" >&2
+  echo "install: ALERT class=page pool=nos kind=updater-plist" >&2
   if [[ -n "${topic}" ]]; then
-    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${topic}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "${msg}" >/dev/null 2>&1 ||
+    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${topic}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: 4" -d "${msg}" >/dev/null 2>&1 ||
       echo "install: ntfy delivery failed" >&2
   fi
 }

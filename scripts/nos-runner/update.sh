@@ -23,19 +23,22 @@ log() {
   printf '%s update: %s\n' "${ts}" "$*" >&2
 }
 
-# notify MSG: always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG. Same contract as notify in supervisor.sh.
+# notify PRIORITY KIND MSG: 4 pages, 2 is quiet. Returns 0; NOTIFY_OK=1 only when ntfy accepted MSG.
 notify() {
+  local prio="$1" kind="$2" msg="$3" class=quiet
   NOTIFY_OK=0
+  if [[ "${prio}" -ge 4 ]]; then class=page; fi
+  log "ALERT class=${class} pool=nos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
-    log "warning: NTFY_TOPIC is unset; alert not sent: $1"
+    log "warning: NTFY_TOPIC is unset; alert not sent: ${msg}"
     return 0
   fi
   if [[ ! "${NTFY_TOPIC}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: $1"
+    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: ${msg}"
     return 0
   fi
   # The URL goes to curl on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "$1" >/dev/null 2>&1; then
+  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
   else
     log "ntfy delivery failed"
@@ -56,7 +59,7 @@ pass_failed() {
     alert_after=6
   fi
   if [[ "${n}" -ge "${alert_after}" && ! -e "${ALERTED}" ]]; then
-    notify "NOS runner: the updater has failed ${n} passes in a row. Last failure: $1"
+    notify 4 updater-failed "NOS runner: the updater has failed ${n} passes in a row. No automatic fix known. Last failure: $1"
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${ALERTED}") || log "cannot write ${ALERTED}"; fi
   fi
 }
@@ -65,7 +68,7 @@ pass_failed() {
 pass_ok() {
   "${RM_BIN}" -f "${FAILS}"
   if [[ -e "${ALERTED}" ]]; then
-    notify "NOS runner: the updater works again."
+    notify 2 updater-ok "NOS runner: the updater works again."
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then "${RM_BIN}" -f "${ALERTED}"; fi
   fi
 }

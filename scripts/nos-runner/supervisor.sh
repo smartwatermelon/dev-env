@@ -54,19 +54,22 @@ now() { date +%s; }
 # api_code: set API_CODE to the last HTTP status (000 when unknown).
 api_code() { API_CODE="$(cat "${NOS_API_STATUS_FILE}" 2>/dev/null)" || API_CODE=000; }
 
-# notify MSG: always returns 0, since callers end with it; NOTIFY_OK=1 only when ntfy accepted MSG.
+# notify PRIORITY KIND MSG: PRIORITY 4 pages, 2 is quiet. Always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG.
 notify() {
+  local prio="$1" kind="$2" msg="$3" class=quiet
   NOTIFY_OK=0
+  if [[ "${prio}" -ge 4 ]]; then class=page; fi
+  log "ALERT class=${class} pool=nos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
-    log "warning: NTFY_TOPIC is unset; alert not sent: $1"
+    log "warning: NTFY_TOPIC is unset; alert not sent: ${msg}"
     return 0
   fi
   if [[ ! "${NTFY_TOPIC}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: $1"
+    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: ${msg}"
     return 0
   fi
   # The URL goes to curl on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "$1" >/dev/null 2>&1; then
+  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
   else
     log "ntfy delivery failed"
@@ -107,14 +110,14 @@ ensure_token() {
     log "cannot mint an installation token"
     if [[ ! -f "${mark}" ]]; then
       : >"${mark}"
-      notify "NOS runner: supervisor cannot mint a GitHub App token; it cannot start runners or set NOS_RUNNER"
+      notify 4 token "NOS runner: supervisor cannot mint a GitHub App token; it cannot start runners or set NOS_RUNNER"
     fi
     return 1
   fi
   TOKEN_AT="${t}"
   if [[ -f "${mark}" ]]; then
     "${RM_BIN}" -f "${mark}"
-    notify "NOS runner: supervisor can mint GitHub App tokens again"
+    notify 2 token-ok "NOS runner: supervisor can mint GitHub App tokens again"
   fi
 }
 
@@ -411,11 +414,14 @@ deregister_pending() {
 
 # Alert only after a good write. A failed GET (not 404) still writes: the value is unknown.
 set_ubuntu() {
-  local resp cur=""
+  local resp cur="" WRITE_MARK="${NOS_STATE_DIR}/variable-write-alerted"
   ensure_token || return 1
   if resp="$(gh_api GET "${VAR_PATH}" 2>/dev/null)"; then
     cur="$(printf '%s' "${resp}" | "${JQ_BIN}" -r '.value // empty' 2>/dev/null)"
-    if [[ "${cur}" == ubuntu-latest ]]; then return 0; fi
+    if [[ "${cur}" == ubuntu-latest ]]; then
+      "${RM_BIN}" -f "${WRITE_MARK}"
+      return 0
+    fi
     if [[ -n "${cur}" && "${cur}" != mimolette ]]; then
       log "NOS_RUNNER held at ${cur}; not changed: $1"
       return 0
@@ -430,11 +436,17 @@ set_ubuntu() {
       ! gh_api POST "/orgs/${NOS_ORG}/actions/variables" "${VAR_BODY}" >/dev/null 2>&1; then
       api_code
       log "cannot set NOS_RUNNER=ubuntu-latest (HTTP ${API_CODE})"
+      # The token is valid, so this is a failed recovery: page once per streak. A good write clears the mark.
+      if [[ ! -f "${WRITE_MARK}" ]]; then
+        notify 4 variable-write "NOS runner: cannot set NOS_RUNNER=ubuntu-latest (HTTP ${API_CODE}); jobs wait for a down pool. Set it by hand."
+        if [[ "${NOTIFY_OK}" -eq 1 ]]; then : >"${WRITE_MARK}"; fi
+      fi
       return 1
     fi
   fi
+  "${RM_BIN}" -f "${WRITE_MARK}"
   log "NOS_RUNNER set to ubuntu-latest (was ${cur:-unset}): $1"
-  notify "NOS runner: NOS_RUNNER set to ubuntu-latest (was ${cur:-unset}). Reason: $1"
+  notify 2 failover "NOS runner: NOS_RUNNER set to ubuntu-latest (was ${cur:-unset}). Reason: $1"
 }
 
 # remote_failover REASON: needs a token; later passes retry while the failure lasts. Returns 1 if NOS_RUNNER was not set.
@@ -553,7 +565,7 @@ cmd_once() {
   # The LAN guard may be off: stop every VM now, before anything that needs the network or a token.
   if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then stop_all_slots; fi
   # The marker blocks every start until removed by hand; say so once, even when NOS_RUNNER needs no write.
-  if [[ "${SUBNET_NEW}" -eq 1 ]]; then notify "NOS runner: ${REASON}"; fi
+  if [[ "${SUBNET_NEW}" -eq 1 ]]; then notify 4 subnet "NOS runner: ${REASON}"; fi
   running || return 1
   HAVE_TOKEN=0
   if ensure_token; then HAVE_TOKEN=1; fi
@@ -637,11 +649,12 @@ cmd_run() {
   exit 0
 }
 
-# test-alert: one drill alert; touches no VM, slot or variable. Exit 0 only when ntfy accepted it.
+# test-alert [page]: one drill alert, quiet unless "page"; touches no VM, slot or variable. Exit 0 only when ntfy accepted it.
 
 # By hand NTFY_TOPIC is not set, so read the env file install.sh writes.
 cmd_test_alert() {
-  local f="${NOS_ENV_FILE:-${HOME}/.config/nos-runner/env}" at
+  local f="${NOS_ENV_FILE:-${HOME}/.config/nos-runner/env}" at page=0
+  if [[ "${1:-}" == page ]]; then page=1; fi
   if [[ -z "${NTFY_TOPIC:-}" && -f "${f}" ]]; then
     NTFY_TOPIC="$(sed -n 's/^NTFY_TOPIC=//p' "${f}" | sed -n 1p)"
   fi
@@ -651,7 +664,11 @@ cmd_test_alert() {
   fi
 
   at="$(date '+%H:%M')" || at="?"
-  notify "NOS runner drill: supervisor alert path (${at}). No action needed."
+  if [[ "${page}" -eq 1 ]]; then
+    notify 4 drill-page "NOS runner drill (page): supervisor alert path (${at}). Test of a page; no action needed."
+  else
+    notify 2 drill "NOS runner drill: supervisor alert path (${at}). No action needed."
+  fi
   if [[ "${NOTIFY_OK}" -ne 1 ]]; then return 1; fi
   log "test-alert: sent"
 }
@@ -659,7 +676,7 @@ cmd_test_alert() {
 case "${1:-}" in
   run) cmd_run ;;
   test-alert)
-    cmd_test_alert
+    cmd_test_alert "${2:-}"
     exit $?
     ;;
   once)
@@ -667,7 +684,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: supervisor.sh run|once|test-alert" >&2
+    echo "usage: supervisor.sh run|once|test-alert [page]" >&2
     exit 2
     ;;
 esac

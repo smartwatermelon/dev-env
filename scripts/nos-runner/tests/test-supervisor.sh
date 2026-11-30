@@ -108,11 +108,12 @@ method=""
 data=""
 url=""
 hdr_stdin=0
+prio=none
 while [[ \$# -gt 0 ]]; do
   case "\$1" in
     -X) method="\$2"; shift 2 ;;
     -d | --data) data="\$2"; shift 2 ;;
-    -H) [[ "\$2" == @- ]] && hdr_stdin=1; shift 2 ;;
+    -H) [[ "\$2" == @- ]] && hdr_stdin=1; [[ "\$2" == "Priority: "* ]] && prio="\${2#Priority: }"; shift 2 ;;
     -K) url="\$(sed -n 's/^url = "\(.*\)"\$/\1/p')"; shift 2 ;;
     -w | --max-time | --retry) shift 2 ;;
     -*) shift ;;
@@ -123,6 +124,7 @@ if [[ "\${hdr_stdin}" -eq 1 ]]; then cat >>"\${S}/curl.stdin"; fi
 case "\${url}" in
   https://ntfy.sh/*)
     echo "\${url} \${data}" >>"\${S}/ntfy.log"
+    echo "\${prio}" >>"\${S}/ntfy.prio"
     if [[ -n "\${STUB_NTFY_FAIL:-}" ]]; then exit 22; fi
     exit 0
     ;;
@@ -285,6 +287,8 @@ check "selfcheck_failure_stops_slots_and_deregisters: PATCH body" grep -qxF \
   'PATCH https://api.github.com/orgs/nightowlstudiollc/actions/variables/NOS_RUNNER {"name":"NOS_RUNNER","value":"ubuntu-latest","visibility":"private"}' \
   "${S}/requests.log"
 check_eq "selfcheck_failure_stops_slots_and_deregisters: one alert" 1 count . "${S}/ntfy.log"
+check_eq "failover_is_quiet: priority 2" 2 cat "${S}/ntfy.prio"
+check "failover_is_quiet: ALERT log line" grep -q 'supervisor: ALERT class=quiet pool=nos kind=failover$' "${S}/sup.err"
 check "selfcheck_failure_stops_slots_and_deregisters: alert URL" grep -q '^https://ntfy.sh/stubtopic ' "${S}/ntfy.log"
 check "selfcheck_failure_stops_slots_and_deregisters: busy checked" grep -qE '^GET .*/orgs/nightowlstudiollc/actions/runners/101 ' "${S}/requests.log"
 check "selfcheck_failure_stops_slots_and_deregisters: idle slot 1 stopped" grep -qE '^stop mimolette-1-[0-9]+$' "${S}/container.argv"
@@ -673,6 +677,8 @@ reset ubuntu-latest
 sup once
 STUB_VM_IP=10.0.5.2/24 sup once || true
 check_eq "vm_ip_outside_subnet_alerts_when_already_ubuntu: one alert" 1 count . "${S}/ntfy.log"
+check_eq "subnet_marker_pages: priority 4" 4 cat "${S}/ntfy.prio"
+check "subnet_marker_pages: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=subnet$' "${S}/sup.err"
 check "vm_ip_outside_subnet_alerts_when_already_ubuntu: names the marker" grep -q 'subnet-bad' "${S}/ntfy.log"
 sup once || true
 check_eq "vm_ip_outside_subnet_alerts_when_already_ubuntu: not repeated" 1 count . "${S}/ntfy.log"
@@ -850,11 +856,15 @@ reset
 STUB_TOKEN_FAIL=1 sup once || true
 STUB_TOKEN_FAIL=1 sup once || true
 check_eq "token_failure_alerts_once: one alert" 1 count . "${S}/ntfy.log"
+check_eq "token_failure_pages: priority 4" 4 cat "${S}/ntfy.prio"
+check "token_failure_pages: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=token$' "${S}/sup.err"
 check_eq "token_failure_alerts_once: no VM started" 0 runs
 sup once
 check_eq "token_failure_alerts_once: recovers" 2 runs
 check_eq "token_failure_alerts_once: recovery alert" 2 count . "${S}/ntfy.log"
 check "token_failure_alerts_once: recovery alert text" grep -q 'mint GitHub App tokens again' "${S}/ntfy.log"
+check_eq "token_recovery_is_quiet: priority 2" 2 sed -n 2p "${S}/ntfy.prio"
+check "token_recovery_is_quiet: ALERT log line" grep -q 'supervisor: ALERT class=quiet pool=nos kind=token-ok$' "${S}/sup.err"
 sup once
 check_eq "token_failure_alerts_once: no further alert" 2 count . "${S}/ntfy.log"
 
@@ -926,6 +936,8 @@ reset
 sup test-alert
 check_eq "test_alert_sends_one_alert_and_touches_nothing: exit 0" 0 echo $?
 check_eq "test_alert_sends_one_alert_and_touches_nothing: one alert" 1 count . "${S}/ntfy.log"
+check_eq "test_alert_is_quiet: priority 2" 2 cat "${S}/ntfy.prio"
+check "test_alert_is_quiet: ALERT log line" grep -q 'supervisor: ALERT class=quiet pool=nos kind=drill$' "${S}/sup.err"
 check "test_alert_sends_one_alert_and_touches_nothing: drill text" grep -q 'NOS runner drill: supervisor alert path' "${S}/ntfy.log"
 check_not "test_alert_sends_one_alert_and_touches_nothing: no GitHub call" test -s "${S}/requests.log"
 check_not "test_alert_sends_one_alert_and_touches_nothing: no container call" test -s "${S}/container.argv"
@@ -962,5 +974,36 @@ img="$(
   echo "${NOS_IMAGE}"
 )"
 check "image_tag_from_containerfile" grep -qE '^nos-runner:2\.338\.2-[0-9a-f]{12}$' <<<"${img}"
+
+echo "-- test_alert_page_form"
+reset
+sup test-alert page
+check_eq "test_alert_page_form: exit 0" 0 echo $?
+check_eq "test_alert_page_form: priority 4" 4 cat "${S}/ntfy.prio"
+check "test_alert_page_form: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=drill-page$' "${S}/sup.err"
+check "test_alert_page_form: says it is a test" grep -q 'drill (page)' "${S}/ntfy.log"
+check_not "test_alert_page_form: no GitHub call" test -s "${S}/requests.log"
+
+echo "-- variable_write_failure_pages_once"
+reset
+STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "variable_write_failure_pages_once: variable unchanged" mimolette cat "${S}/var.value"
+check "variable_write_failure_pages_once: page priority 4" grep -qx 4 "${S}/ntfy.prio"
+check "variable_write_failure_pages_once: text names the manual step" grep -q 'Set it by hand' "${S}/ntfy.log"
+check "variable_write_failure_pages_once: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=variable-write$' "${S}/sup.err"
+pages="$(count 'kind=variable-write$' "${S}/sup.err")"
+STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "variable_write_failure_pages_once: second failing pass sends no second page" "${pages}" count 'kind=variable-write$' "${S}/sup.err"
+STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_not "variable_write_failure_pages_once: good write clears the mark" test -e "${S}/state/variable-write-alerted"
+printf mimolette >"${S}/var.value"
+STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check "variable_write_failure_pages_once: cleared by a good write, then pages again" test "$(count 'kind=variable-write$' "${S}/sup.err")" -gt "${pages}"
+
+echo "-- variable_write_failure_without_ntfy_not_marked"
+reset
+NTFY_TOPIC='' STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_not "variable_write_failure_without_ntfy_not_marked: no mark" test -e "${S}/state/variable-write-alerted"
+
 
 exit "${fail}"

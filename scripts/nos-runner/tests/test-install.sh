@@ -393,6 +393,8 @@ check "updater_never_reloads_itself: logged" grep -q 'updater plist changed; run
 check "updater_never_reloads_itself: one ntfy" test "$(grep -c . "${WORK}/log/curl" || true)" -eq 1
 check "updater_never_reloads_itself: topic via stdin" grep -q 'topic-abc' "${WORK}/log/curl.stdin"
 check_not "updater_never_reloads_itself: topic not in argv" grep -q 'topic-abc' "${WORK}/log/curl"
+check "updater_never_reloads_itself: page priority 4" grep -qF -- 'Priority: 4' "${WORK}/log/curl"
+check "updater_never_reloads_itself: ALERT log line" grep -q 'install: ALERT class=page pool=nos kind=updater-plist' "${WORK}/err"
 rm -f "${LC}"
 NOS_FROM_UPDATER=1 run_install
 check_not "updater_never_reloads_itself: next run is quiet" test -s "${LC}"
@@ -475,6 +477,9 @@ check "5 failures: count is 5" test "$(cat "${ns}/update-fails")" = 5
 check "5 failures: no alert" test "$(alerts)" -eq 0
 STUB_PULL_RC=1 run_update
 check "6th failure: one alert" test "$(alerts)" -eq 1
+check "6th failure: page priority 4" grep -qF -- 'Priority: 4' "${WORK}/log/curl"
+check "6th failure: says no automatic fix known" grep -qF -- 'No automatic fix known' "${WORK}/log/curl"
+check "6th failure: ALERT log line" grep -q 'update: ALERT class=page pool=nos kind=updater-failed$' "${WORK}/err"
 check "alert names the runner" grep -qF -- 'NOS runner: the updater has failed 6 passes' "${WORK}/log/curl"
 check "alert gives the last reason" grep -qF -- 'Last failure: git update failed' "${WORK}/log/curl"
 check "alert marker written" test -e "${ns}/update-alerted"
@@ -485,6 +490,8 @@ check "7th failure: still one alert" test "$(alerts)" -eq 1
 STUB_REV=rev1 run_update
 check "success after alert: recovery alert (two in all)" test "$(alerts)" -eq 2
 check "recovery text" grep -qF -- 'NOS runner: the updater works again' "${WORK}/log/curl"
+check "recovery is quiet: priority 2" test "$(sed -n 2p "${WORK}/log/curl" | grep -c 'Priority: 2')" -eq 1
+check "recovery ALERT log line" grep -q 'update: ALERT class=quiet pool=nos kind=updater-ok$' "${WORK}/err"
 check_not "count cleared" test -e "${ns}/update-fails"
 check_not "marker cleared" test -e "${ns}/update-alerted"
 STUB_REV=rev1 run_update

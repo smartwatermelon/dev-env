@@ -260,7 +260,8 @@ The supervisor also sends its own alerts:
 **Alert drill.** Test both alert paths without failing anything:
 
 - Supervisor, on MIMOLETTE: `/bin/bash ~/.local/libexec/nos-runner/supervisor.sh test-alert`.
-  It sends "NOS runner drill: supervisor alert path" and exits 0 only when ntfy accepted it.
+  It sends "NOS runner drill: supervisor alert path" at quiet priority (2) and exits 0 only when ntfy accepted it.
+  Add `page` (`supervisor.sh test-alert page`) to send it at page priority (4): after a deploy, check that the phone makes a sound.
   It reads the topic from `~/.config/nos-runner/env` and touches no VM, slot or variable.
 - Watchdog, from `workers/nos-runner-watchdog/`: `npx wrangler@4 kv key put drill 1 --binding STATE --remote`.
   The next tick sends "NOS runner drill: watchdog alert path", then deletes `drill`.
