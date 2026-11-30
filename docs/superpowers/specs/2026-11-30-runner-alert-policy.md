@@ -183,6 +183,21 @@ run (W5).
   the Cloudflare crons stop, nothing pages.
 - **Q9. Updater bounds.** Unchanged: 6 failed passes, 6 hours pending.
 
+### Derived rules
+
+Each rule below is derived from Q7 (one page per incident) by the
+coordinator, 2026-11-30; Andrew may overrule.
+
+- **G1. Failed write and skipped ticks.** A failed failover write that has
+  paged (X3) opens an incident. The skipped-tick page (W5) is suppressed
+  while that incident is open, so one outage pages once.
+- **G2. macOS disk and build count.** The count is of consecutive failed
+  passes of any kind. A change of failure kind does not reset it; a pass
+  that succeeds does.
+- **G3. Worker page test.** The manual page test reuses the existing drill
+  entry point with a mode parameter (page or quiet). No new route or
+  secret.
+
 ## Deduplication and ownership
 
 | Owner | Owns | Does not send |
@@ -221,6 +236,10 @@ or the NOS supervisor wrote it, so X2 covers both. A supervisor's close
    `scripts/swm-macos-runner/tests/test-update.sh`; for NOS only
    `test-install.sh` names `update.sh`, and whether it covers the alert
    paths is not checked; add `test-update.sh` if it does not.
+
+Merge order: these PRs merge only after the part 2 batch drills (F, G) are
+done, because supervisor changes deploy to MIMOLETTE through the updater
+and would change behaviour during a drill.
 
 ## Live proof after deploy
 
