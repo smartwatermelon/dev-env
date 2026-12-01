@@ -26,9 +26,9 @@ const OPTIONAL_SHARE = 10;
 // A pending run is dropped after this many failed status or rerun calls.
 const MAX_ATTEMPTS = 6;
 const TOKEN_TTL = 3000;
-// Skipped ticks in a row (about 30 minutes) before the one "watchdog skipping" page.
-const SKIP_ALERT = 3;
-// Sends per alert. A tick sends at most two alerts, so retries fit in the CAP headroom.
+// Skipped ticks in a row (about 1 hour, A4) before the one W-BLIND page.
+const SKIP_ALERT = 6;
+// Sends per alert. A tick sends at most three (a page, a fixed notice, a drill); retries stop at the budget.
 const NTFY_TRIES = 3;
 // Lost-runner phase, per probe: the jobs GET, the lostChecked put, the rerun POST, and the last lostChecked put.
 const PROBE_COST = 4;
@@ -110,17 +110,16 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
   const headers = { "Content-Type": "text/plain" };
   if (env.NTFY_TOKEN) headers.Authorization = `Bearer ${env.NTFY_TOKEN}`;
   let notifyTries = 0;
-  // R7: log each alert's class; the line never holds the topic or token.
+  // R7: log each alert's class; the line never holds the topic or token. A removed kind (class none) is logged only.
   const logClass = (cls, kind) =>
     log(`ALERT class=${cls} pool=${pool.alertName} kind=${kind}`);
-  const notify = async (kind, text) => {
+  const notify = async (kind) => {
     const cls = ALERT_CLASS[kind];
     logClass(cls, kind);
-    const init = {
-      method: "POST",
-      headers: { ...headers, Priority: String(PRIORITY[cls]) },
-      body: text,
-    };
+    if (cls === "none") return false;
+    const h = { ...headers, Priority: String(PRIORITY[cls]) };
+    if (pool.links[kind]) h.Click = pool.links[kind];
+    const init = { method: "POST", headers: h, body: pool.messages[kind] };
     notifyTries = 0;
     for (let i = 1; i <= NTFY_TRIES && budget.canAfford(1); i += 1) {
       notifyTries = i;
@@ -135,15 +134,19 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
     }
     return false;
   };
-  // Skipped tick: count it; page once at SKIP_ALERT, or at once for a failed failover write (X3). An accepted page opens the incident (G1).
+  // Skipped tick: count it; W-BLIND at SKIP_ALERT (cause of this tick), W-BLOCKED at once on a failed failover write. One page per streak.
   const skipTick = async (msg, e, writeFailed = false) => {
     log(msg, e);
     const count = (skips?.count ?? 0) + 1;
     let notified = skips?.notified === true;
-    const kind = writeFailed ? "writeFailed" : "skip";
+    const kind = writeFailed
+      ? "blocked"
+      : keyRefused(e)
+        ? "blindKey"
+        : "blindOther";
     if (writeFailed || count >= SKIP_ALERT) {
       if (!notified) {
-        notified = await notify(kind, pool.messages[kind](reasonClass(e)));
+        notified = await notify(kind);
       } else if (writeFailed || count === SKIP_ALERT) {
         logClass("none", kind);
       }
@@ -243,24 +246,26 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
     downSweepLeft,
   };
   await kv.put("state", JSON.stringify(saved));
-  if (decision.notify) {
-    const sent = await notify(
-      decision.notify,
-      pool.messages[decision.notify](decision.next.lastVar),
-    );
-    // X2 is marked sent only when ntfy took it: one more state put, on that failure only.
-    if (!sent && decision.notify === "stuck" && budget.canAfford(1)) {
-      await kv.put("state", JSON.stringify({ ...saved, fallbackPaged: false }));
+  // Transitions (down, recovered, online, held) are removed alerts: logged with class none, never sent.
+  if (decision.notify) await notify(decision.notify);
+  if (decision.page) {
+    const sent = await notify(decision.page);
+    // A page is marked sent only when ntfy took it: one more state put, on that failure only, so the next tick retries.
+    if (!sent && budget.canAfford(1)) {
+      const undo =
+        decision.page === "long"
+          ? { fallbackPaged: false }
+          : { flapPagedAt: prev.flapPagedAt ?? null };
+      await kv.put("state", JSON.stringify({ ...saved, ...undo }));
     }
   }
-  if (skips) {
-    if (skips.notified) await notify("ok", pool.messages.ok);
-    await kv.delete("skips");
-  }
+  // W-OK only after a page in this incident: W-LONG (state) or W-BLOCKED/W-BLIND (skips). One notice even if both closed.
+  if (decision.fixed || skips?.notified === true) await notify("fixed");
+  if (skips) await kv.delete("skips");
   if (drill !== null) {
     const mode = drill === "page" ? "page" : "quiet";
     const kind = mode === "page" ? "drillPage" : "drill";
-    const ok = await notify(kind, pool.messages[kind]);
+    const ok = await notify(kind);
     await kv.put(
       "drill-result",
       JSON.stringify({
@@ -439,17 +444,10 @@ function rerunnable(conclusion, entry) {
   );
 }
 
-// Short class for the skip alert: never a URL, token or message body.
-function reasonClass(e) {
-  if (!(e instanceof gh.GitHubError))
-    return e?.name === "TypeError"
-      ? "network"
-      : `internal ${e?.name ?? "Error"}`;
-  if (e.status === 401) return `github auth (${e.what})`;
-  if (e.status === 403 || e.status === 429)
-    return `github rate limit or permission (${e.what})`;
-  if (e.status >= 500) return `github 5xx (${e.what})`;
-  return `github ${e.status} (${e.what})`;
+// W-BLIND-KEY: GitHub refused the sign-in (401, or a 403 that is not a rate limit). All else is W-BLIND-OTHER.
+function keyRefused(e) {
+  if (!(e instanceof gh.GitHubError)) return false;
+  return e.status === 401 || (e.status === 403 && !e.rateLimited);
 }
 
 function parseOr(raw, fallback, key) {

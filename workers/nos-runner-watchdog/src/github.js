@@ -4,10 +4,24 @@ const API = "https://api.github.com";
 
 /** Non-2xx from GitHub. `what` names the call; it never holds a token. */
 export class GitHubError extends Error {
-  constructor(what, status) {
+  constructor(what, status, rateLimited = false) {
     super(`${what}: HTTP ${status}`);
     this.what = what;
     this.status = status;
+    this.rateLimited = rateLimited;
+  }
+}
+
+// GitHub docs: a rate-limited 403/429 has x-ratelimit-remaining 0, a retry-after header, or a "secondary rate limit" message.
+async function isRateLimited(res) {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  if (res.headers.get("x-ratelimit-remaining") === "0") return true;
+  if (res.headers.get("retry-after") !== null) return true;
+  try {
+    return /rate limit/i.test(await res.text());
+  } catch {
+    return false;
   }
 }
 
@@ -28,7 +42,7 @@ async function call(auth, method, path, what, fetchFn, body) {
   }
   const res = await fetchFn(`${API}${path}`, init);
   if (res.status < 200 || res.status > 299)
-    throw new GitHubError(what, res.status);
+    throw new GitHubError(what, res.status, await isRateLimited(res));
   const text = await res.text();
   return text ? JSON.parse(text) : null;
 }

@@ -13,62 +13,59 @@ export const APPS = {
   },
 };
 
-// Alert policy 2026-11-30: ntfy priority per class (Q1), and the class of each message kind.
+// Alert rules v2 (2026-12-01): ntfy priority per class. "none" kinds were removed (v2 "Removed"): logged, never sent.
 export const PRIORITY = { page: 4, quiet: 2 };
 export const ALERT_CLASS = {
-  down: "quiet",
-  recovered: "quiet",
-  online: "quiet",
-  held: "quiet",
-  ok: "quiet",
+  down: "none",
+  recovered: "none",
+  online: "none",
+  held: "none",
+  fixed: "quiet",
   drill: "quiet",
-  skip: "page",
-  stuck: "page",
-  writeFailed: "page",
+  blocked: "page",
+  long: "page",
+  flap: "page",
+  blindKey: "page",
+  blindOther: "page",
   drillPage: "page",
 };
 
-// NOS texts are the live alert texts, byte for byte; the pools and index tests pin them.
-const NOS_MESSAGES = {
-  down: () =>
-    "NOS runner down: NOS_RUNNER set to ubuntu-latest; stuck runs cancelled for re-run.",
-  recovered: () => "NOS runner recovered: NOS_RUNNER set to mimolette.",
-  online: () => "NOS runner online: NOS_RUNNER was unset, now mimolette.",
-  held: (v) =>
-    `NOS runner held: NOS_RUNNER=${v}; the watchdog leaves it alone.`,
-  skip: (cls) =>
-    `watchdog skipping: ${cls}. The variable is left alone. Check the watchdog App secrets and GitHub status.`,
-  ok: "watchdog ok: ticks are running again.",
-  drill: "NOS runner drill: watchdog alert path. No action needed.",
-  stuck: () =>
-    "NOS runner still on ubuntu-latest after 4 hours: NOS_RUNNER has not gone back to mimolette. Check the runner on MIMOLETTE.",
-  writeFailed: (cls) =>
-    `NOS runner down, and the watchdog could not set NOS_RUNNER to ubuntu-latest: ${cls}. Set NOS_RUNNER to ubuntu-latest by hand and check the watchdog App.`,
-  drillPage: "NOS runner drill: watchdog page path. No action needed.",
-};
+export const RUNBOOK_BASE =
+  "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/";
 
-const MACOS_MESSAGES = {
-  down: () =>
-    "macOS runner: down. SWM_MACOS_RUNNER set to macos-latest; stuck runs cancelled for re-run.",
-  recovered: () =>
-    "macOS runner: recovered. SWM_MACOS_RUNNER set to mimolette-macos.",
-  online: () =>
-    "macOS runner: online. SWM_MACOS_RUNNER was unset, now mimolette-macos.",
-  held: (v) =>
-    `macOS runner: held. SWM_MACOS_RUNNER=${v}; the watchdog leaves it alone.`,
-  skip: (cls) =>
-    `macOS runner: watchdog skipping: ${cls}. The variable is left alone. Check the watchdog App secrets and GitHub status.`,
-  ok: "macOS runner: watchdog ok: ticks are running again.",
-  drill: "macOS runner: drill of the watchdog alert path. No action needed.",
-  stuck: () =>
-    "macOS runner: still on macos-latest after 4 hours: SWM_MACOS_RUNNER has not gone back to mimolette-macos. Check the runner on MIMOLETTE.",
-  writeFailed: (cls) =>
-    `macOS runner: down, and the watchdog could not set SWM_MACOS_RUNNER to macos-latest: ${cls}. Set SWM_MACOS_RUNNER to macos-latest by hand and check the watchdog App.`,
-  drillPage: "macOS runner: drill of the watchdog page path. No action needed.",
-};
+// Texts from the v2 alert table, word for word, built from the pool's name, variable and fallback.
+function messages(p) {
+  const owner = `The ${p.name}' watchdog has not worked for 1 hour`;
+  return {
+    blocked: `${p.name} are down and the switch to GitHub-hosted runners failed, so jobs are stuck. On the page this opens, set ${p.variable} to ${p.fallback}.`,
+    long: `${p.name} have been off for 4 hours; jobs run on GitHub-hosted runners. Open the runner log on MIMOLETTE to find the cause.`,
+    flap: `${p.name} went down 3 times in 24 hours; jobs moved to GitHub-hosted runners each time. Open the runner log on MIMOLETTE to find the repeating cause.`,
+    blindKey: `${owner}: GitHub refused its key. It cannot move jobs if the runners fail. Check its GitHub App and key.`,
+    blindOther: `${owner}: GitHub or the network did not answer. It cannot move jobs if the runners fail. Check githubstatus.com.`,
+    fixed: `${p.name}: fixed. The problem in the last page has cleared.`,
+    drill: `${p.name} drill: watchdog alert path. No action needed.`,
+    drillPage: `${p.name} drill: watchdog page path. No action needed.`,
+  };
+}
+
+// Click link per page kind (A6). Fixed notices and drills carry none.
+function links(p) {
+  const doc = (k) => `${RUNBOOK_BASE}${p.runbook}#${p.anchors[k]}`;
+  return {
+    blocked: `https://github.com/organizations/${p.org}/settings/variables/actions`,
+    long: doc("long"),
+    flap: doc("flap"),
+    blindKey: doc("blindKey"),
+    blindOther: doc("blindOther"),
+  };
+}
+
+function pool(p) {
+  return { ...p, messages: messages(p), links: links(p) };
+}
 
 export const POOLS = {
-  nos: {
+  nos: pool({
     id: "nos",
     alertName: "nos",
     app: "nos",
@@ -80,9 +77,16 @@ export const POOLS = {
     prefix: "",
     cron: "*/10 * * * *",
     rerunLost: false,
-    messages: NOS_MESSAGES,
-  },
-  swmMacos: {
+    name: "NOS Linux runners",
+    runbook: "nos-runner.md",
+    anchors: {
+      long: "9-logs",
+      flap: "9-logs",
+      blindKey: "1-the-two-github-apps",
+      blindOther: "8-alerts",
+    },
+  }),
+  swmMacos: pool({
     id: "swm-macos",
     alertName: "macos",
     app: "swm",
@@ -96,8 +100,15 @@ export const POOLS = {
     rerunLost: true,
     // Optional: with any App secret missing the tick goes quiet. NOS is not optional, so a lost secret stays loud.
     optional: true,
-    messages: MACOS_MESSAGES,
-  },
+    name: "SWM macOS runners",
+    runbook: "swm-macos-runner.md",
+    anchors: {
+      long: "7-alerts-and-logs",
+      flap: "7-alerts-and-logs",
+      blindKey: "10-the-watchdog-app",
+      blindOther: "7-alerts-and-logs",
+    },
+  }),
 };
 
 /** Pool for a cron string. A missing cron is NOS (manual invocation); an unknown cron is null. */

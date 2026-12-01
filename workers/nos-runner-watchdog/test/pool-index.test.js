@@ -165,7 +165,7 @@ test("pool_tokens_not_shared", async () => {
 test("pool_nos_missing_secret_keeps_old_path", async () => {
   const noToken = setupFor(NOS, worldFor(NOS), {
     state: st(NOS),
-    skips: JSON.stringify({ count: 2, notified: false }),
+    skips: JSON.stringify({ count: 5, notified: false }),
   });
   delete noToken.env.APP_KEY_PKCS8;
   await noToken.tick();
@@ -178,17 +178,13 @@ test("pool_nos_missing_secret_keeps_old_path", async () => {
     "put skips",
   ]);
   assert.deepEqual(JSON.parse(noToken.store.map.get("skips")), {
-    count: 3,
+    count: 6,
     notified: true,
   });
+  // A missing key fails before GitHub answers, so by the v2 table it is W-BLIND-OTHER, not W-BLIND-KEY.
   assert.deepEqual(
     noToken.f.calls.map((c) => [c.key, c.init.body]),
-    [
-      [
-        NTFY,
-        "watchdog skipping: network. The variable is left alone. Check the watchdog App secrets and GitHub status.",
-      ],
-    ],
+    [[NTFY, NOS.messages.blindOther]],
   );
 
   // With a cached token the tick still runs in full.
@@ -226,7 +222,7 @@ test("pool_macos_unconfigured_does_nothing", async () => {
   assert.equal(logged.length, 1);
 });
 
-test("pool_macos_down_switches_and_alerts", async () => {
+test("pool_macos_down_switches_quietly", async () => {
   const s = setupFor(
     MAC,
     worldFor(MAC, {
@@ -252,9 +248,7 @@ test("pool_macos_down_switches_and_alerts", async () => {
   );
   assert.equal(patch.length, 1);
   assert.equal(JSON.parse(patch[0].init.body).value, "macos-latest");
-  const alerts = s.f.calls.filter((c) => c.key === NTFY);
-  assert.equal(alerts.length, 1);
-  assert.equal(alerts[0].init.body, MAC.messages.down());
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
   const cancels = s.f.calls
     .filter((c) => c.key.endsWith("/cancel"))
     .map((c) => c.url)
@@ -300,8 +294,7 @@ test("pool_macos_set_var_visibility_all", async () => {
     value: "mimolette-macos",
     visibility: "all",
   });
-  const alert = s.f.calls.find((c) => c.key === NTFY);
-  assert.equal(alert.init.body, MAC.messages.recovered());
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
 });
 
 test("pool_macos_ignores_mimolette_jobs", async () => {
@@ -380,7 +373,7 @@ test("pool_macos_subrequests_at_most_40", async () => {
     s.f.calls.filter((c) => c.key === `PATCH ${varUrl(MAC)}`).length,
     1,
   );
-  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
   assert.equal(stateFor(MAC, s.store).lastVar, "macos-latest");
 });
 
@@ -471,9 +464,10 @@ test("pool_macos_failover_write_failure_pages", async () => {
   assert.deepEqual(s.f.unexpected, []);
   const alerts = s.f.calls.filter((c) => c.key === NTFY);
   assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.body, MAC.messages.blocked);
   assert.equal(
-    alerts[0].init.body,
-    MAC.messages.writeFailed("github 5xx (var update)"),
+    alerts[0].init.headers.Click,
+    "https://github.com/organizations/smartwatermelon/settings/variables/actions",
   );
   assert.equal(alerts[0].init.headers.Priority, "4");
   assert.equal(s.store.map.has("skips"), false);
@@ -499,9 +493,10 @@ test("pool_macos_fallback_4h_pages_once", async (t) => {
   assert.deepEqual(s.f.unexpected, []);
   const alerts = s.f.calls.filter((c) => c.key === NTFY);
   assert.equal(alerts.length, 1);
-  assert.equal(alerts[0].init.body, MAC.messages.stuck());
+  assert.equal(alerts[0].init.body, MAC.messages.long);
+  assert.equal(alerts[0].init.headers.Click, MAC.links.long);
   assert.equal(alerts[0].init.headers.Priority, "4");
-  assert.ok(lines.includes("ALERT class=page pool=macos kind=stuck"));
+  assert.ok(lines.includes("ALERT class=page pool=macos kind=long"));
   assert.equal(stateFor(MAC, s.store).fallbackPaged, true);
 });
 
