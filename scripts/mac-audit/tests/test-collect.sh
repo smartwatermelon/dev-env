@@ -22,6 +22,10 @@ LOG="${T}/calls.log"
 mkdir -p "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
   "${SYS}/Applications/Bar.app" "${SYS}/Applications/Phoneish.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
 
+# Per-user probes drop to the target uid; the stubs report the real uid and gid so a drop in the tests is a no-op.
+TEST_RUID="$(id -u)"
+TEST_RGID="$(id -g)"
+export TEST_RUID TEST_RGID
 pass=0
 fail=0
 ok() {
@@ -59,13 +63,23 @@ for u in awk grep cat ls perl sleep; do
 done
 # Generic stub: prints its name and arguments.
 for n in sw_vers system_profiler sysctl sysadminctl profiles systemextensionsctl networksetup fdesetup \
-  softwareupdate pmset AssetCacheManagerUtil brew bioutil nvram sfltool dscl systemsetup sharing bputil sqlite3; do
+  softwareupdate pmset AssetCacheManagerUtil brew nvram sfltool dscl systemsetup sharing bputil sqlite3; do
   mkstub "${n}" <<'EOS'
 echo "stub-${0##*/} $*"
 EOS
 done
 mkstub ssh-keygen <<'EOS'
 printf '256 SHA256:ZZfpOne me@host (ED25519)\n3072 SHA256:ZZfpTwo other comment words (RSA)\n'
+EOS
+# bioutil reports what it inherited, so the tests can see the environment the uid drop leaves.
+mkstub bioutil <<'EOS'
+echo "stub-bioutil $* STUB_LOG=${STUB_LOG:-unset} PATH=${PATH} uid=$(/usr/bin/id -u)"
+EOS
+mkstub stat <<'EOS'
+case "$*" in
+  "-f %u /dev/console") echo "${TEST_RUID}" ;;
+  *) echo "stub-stat $*" ;;
+esac
 EOS
 mkstub lsof <<'EOS'
 case "$*" in
@@ -74,7 +88,7 @@ case "$*" in
 esac
 EOS
 mkstub id <<'EOS'
-case "$1" in -un) echo tester ;; *) echo 501 ;; esac
+case "$1" in -un) echo tester ;; *) echo "${STUB_UID:-${TEST_RUID}}" ;; esac
 EOS
 mkstub hostname <<'EOS'
 echo testhost
@@ -90,7 +104,7 @@ echo "up 1 day"
 EOS
 mkstub dscacheutil <<'EOS'
 case "$*" in
-  "-q user") printf "name: tester\npassword: *\nuid: 501\ngid: 20\ndir: %s\nshell: /bin/zsh\n\n" "${HOME}" ;;
+  "-q user") printf "name: tester\npassword: *\nuid: %s\ngid: %s\ndir: %s\nshell: /bin/zsh\n\n" "${STUB_UID:-${TEST_RUID}}" "${TEST_RGID}" "${HOME}" ;;
   *) printf "name: admin\npassword: *\ngid: 80\nusers: root tester\n" ;;
 esac
 EOS
@@ -206,7 +220,10 @@ defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginU
 defaults~read~__T__/home/tester/Library/Preferences/(com\.apple\.screensaver~askForPassword(Delay)?|com\.apple\.controlcenter~AirplayRecieverEnabled)
 defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled
 sqlite3~-noinit~-safe~-readonly~-header~-separator~\|~-cmd~\.timeout 3000~--~file:__T__/(sys|home/tester)/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*
-launchctl~print-disabled~(system|gui/501)
+launchctl~print-disabled~(system|gui/[0-9]+)
+launchctl~print~gui/[0-9]+
+stat~-f~%u~/dev/console
+perl~-e~my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/tester~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
 launchctl~list
 launchctl~print~system/com\.(openssh\.sshd|apple\.(screensharing|smbd|RemoteDesktop\.PrivilegedHelper))
 PlistBuddy~-c~Print :(Label|Program|ProgramArguments:0|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
@@ -340,6 +357,31 @@ STUB_PD_FAIL=1 run "${B1F}" --offline
 check "failed print-disabled: override is not determined" has "${B1F}" "STATUS: com.openssh.sshd: launchd override not determined (print-disabled gave no list)"
 check "failed print-disabled: never claims not set" lacks "${B1F}" "launchd override not set"
 
+check "header names the per-user target" has "${B1}" "# per-user probes run as: tester uid=${TEST_RUID} gid=${TEST_RGID} (the caller)"
+check "crontab is labelled by owner" has "${B1}" "### crontab: tester"
+check "user gui domain is printed" has "${B1}" "\$ launchctl print gui/${TEST_RUID}"
+check "without root, per-user probes run directly" has "${B1}" "\$ bioutil -r"
+
+echo "== per-user probes through the uid drop (test switch; the drop is to the caller's own uid)"
+: >"${LOG}"
+BD="${T}/bd.txt"
+MAC_AUDIT_TEST_DROP=1 run "${BD}" --offline
+check "exits 0 with the drop" test "$?" = "0"
+check "every external call is on the exact-argv allowlist (drop)" allowlisted "${LOG}"
+check "bioutil -r is shown as run as the user" has "${BD}" "\$ [as uid ${TEST_RUID}] bioutil -r"
+check "bioutil -rs (system-wide) is not dropped" has "${BD}" "\$ bioutil -rs"
+check "Bluetooth Sharing runs as the user" has "${BD}" "\$ [as uid ${TEST_RUID}] defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled"
+check "user TCC.db is read as the user" hasre "${BD}" "^\\$ \\[as uid ${TEST_RUID}\\] sqlite3 .*home/tester/Library"
+check "the dropped tool ran by absolute path through perl" has "${LOG}" "~${TEST_RUID}~${TEST_RGID}~${HOMEDIR}~${BIN}/bioutil~-r"
+check "the dropped tool gets a cleared environment and a pinned PATH" has "${BD}" "| stub-bioutil -r STUB_LOG=unset PATH=/usr/bin:/bin:/usr/sbin:/sbin uid=${TEST_RUID}"
+check "user TCC hint no longer blames Full Disk Access" lacks "${BD}" "(needs Full Disk Access for the terminal)"
+if [ "${TEST_RUID}" != "0" ]; then
+  BX="${T}/bx.txt"
+  STUB_UID=$((TEST_RUID + 1)) MAC_AUDIT_TEST_DROP=1 run "${BX}" --offline
+  check "a uid the drop cannot reach gives NOT READABLE, not root output" hasre "${BX}" "^NOT READABLE: exit status [0-9]+: cannot set uid $((TEST_RUID + 1))"
+  check "after a failed drop the tool never ran" lacks "${BX}" "| stub-bioutil -r STUB_LOG"
+fi
+
 echo "== non-root run, online"
 : >"${LOG}"
 B2="${T}/b2.txt"
@@ -369,6 +411,8 @@ check "SYSROOT override is ignored" lacks "${B3}" "${SYS}"
 check "brew probe is skipped as root" has "${B3}" "SKIPPED AS ROOT: run by hand without sudo"
 check "brew line is followed by the skip, not a plan" test "$(grep -A2 -F '$ brew services list' "${B3}" | tail -n 1)" = "SKIPPED AS ROOT: run by hand without sudo"
 check "invalid SUDO_USER gives an unknown invoking user" has "${B3}" "# invoking-user: unknown"
+# B3 is plan-only: no stub runs, so the user list and the console owner are empty and no target user exists.
+check "as root with no known user, per-user probes are not run as root" has "${B3}" "NOT READABLE: per-user probe not run: the invoking user is unknown"
 check "plan-only header says no probe output" has "${B3}" "# PLAN-ONLY RUN: no probe was run, so this bundle has no probe output"
 check "a normal run has no plan-only header" lacks "${B1}" "PLAN-ONLY RUN"
 check "last line is ## end in plan mode" test "$(tail -n 1 "${B3}")" = "## end"

@@ -121,9 +121,42 @@ capture() {
     CAP_MISSING=1
     return 0
   fi
+  if [ "${AS_USER}" = "1" ]; then
+    as_user_capture "${tmo}" "$@"
+    return 0
+  fi
   CAP="$("${PERL_BIN}" -e 'alarm shift; exec @ARGV; print STDERR "cannot execute: $!\n"; exit 127' "${tmo}" "$@" 2>&1 </dev/null)"
   CAP_RC=$?
   return 0
+}
+
+# Per-user probe as root: pinned perl drops to the user's uid and gid for good, then execs the tool by path. No shell.
+AS_USER=0
+AS_TAG=""
+DROP_PL="my (\$t, \$u, \$g, \$h) = splice(@ARGV, 0, 4); require POSIX; my \$r = POSIX::geteuid() == 0; \$) = \"\$g \$g\"; POSIX::setgid(\$g) or die \"cannot set gid \$g: \$!\\n\"; POSIX::setuid(\$u) or die \"cannot set uid \$u: \$!\\n\"; die \"uid or gid drop failed\\n\" if POSIX::getuid() != \$u || POSIX::geteuid() != \$u || POSIX::getgid() != \$g || POSIX::getegid() != \$g || POSIX::setuid(0); die \"supplementary groups not dropped\\n\" if \$r && grep { \$_ != \$g } split(\" \", \$)); %ENV = (\"PATH\", \"/usr/bin:/bin:/usr/sbin:/sbin\", \"HOME\", \$h); alarm \$t; exec { \$ARGV[0] } @ARGV; print STDERR \"cannot execute: \$!\\n\"; exit 127"
+as_user_capture() {
+  local tmo="$1" tool
+  shift
+  tool="$(command -v "$1")"
+  case "${tool}" in
+    /*) ;;
+    *) tool="" ;;
+  esac
+  # As root only tools from the pinned system directories run; none of them is user-writable.
+  if [ "${HARDEN}" = "1" ]; then
+    case "${tool}" in
+      /usr/bin/* | /bin/* | /usr/sbin/* | /sbin/* | /usr/libexec/*) ;;
+      *) tool="" ;;
+    esac
+  fi
+  if [ -z "${tool}" ] || ! valid_uid "${TU_UID}" || ! valid_uid "${TU_GID}" || [ "${TU_UID}" -lt 500 ]; then
+    CAP="per-user probe refused: no system path for $1, or no valid target uid"
+    CAP_RC=126
+    return 0
+  fi
+  shift
+  CAP="$("${PERL_BIN}" -e "${DROP_PL}" "${tmo}" "${TU_UID}" "${TU_GID}" "${TU_HOME}" "${tool}" "$@" 2>&1 </dev/null)"
+  CAP_RC=$?
 }
 
 # Every probe's output: PEM blocks dropped, secret-looking values replaced, control characters shown as "?".
@@ -312,7 +345,7 @@ probe() {
   local filter="$1" tmo="$2" out first
   shift 2
   N_PROBES=$((N_PROBES + 1))
-  emit "\$ $(shown_cmd "$@")"
+  emit "\$ ${AS_TAG}$(shown_cmd "$@")"
   if [ "${PLAN_ONLY}" = "1" ]; then
     emit "# exit: n/a"
     emit "PLANNED: not run (plan-only mode)"
@@ -387,9 +420,25 @@ skipped_root() {
   emit "# exit: n/a"
   emit "SKIPPED AS ROOT: run by hand without sudo"
 }
-# rootnote: after a per-user probe that, under sudo, describes root instead.
-rootnote() {
-  if [ "${IS_ROOT}" = "1" ]; then emit "NOTE: describes root under sudo; run it by hand without sudo (see runbook)"; fi
+# pu CMD...: per-user probe. As root (or with the test switch) it runs as the target user; otherwise as the caller.
+pu() {
+  if [ "${HARDEN}" = "0" ] && [ "${TEST_DROP}" = "0" ]; then
+    probe "" "${TIMEOUT}" "$@"
+    return 0
+  fi
+  if [ -z "${TU_UID}" ]; then
+    N_PROBES=$((N_PROBES + 1))
+    N_NOTREAD=$((N_NOTREAD + 1))
+    emit "\$ [as the invoking user] $(shown_cmd "$@")"
+    emit "# exit: n/a"
+    emit "NOT READABLE: per-user probe not run: the invoking user is unknown, and running it as root would describe root"
+    return 0
+  fi
+  AS_USER=1
+  AS_TAG="[as uid ${TU_UID}] "
+  probe "" "${TIMEOUT}" "$@"
+  AS_USER=0
+  AS_TAG=""
 }
 
 # --- filters ------------------------------------------------------------------
@@ -429,11 +478,12 @@ valid_scan_name() { case "$1" in '' | [!A-Za-z_]* | *[!A-Za-z0-9_.-]*) return 1 
 USER_NAMES=()
 USER_UIDS=()
 USER_HOMES=()
+USER_GIDS=()
 N_ODD_USERS=0
 capture 15 dscacheutil -q user
 raw_users=""
 if [ "${CAP_RC}" = "0" ]; then
-  raw_users="$(printf '%s\n' "${CAP}" | awk '/^name:/{n=$2} /^uid:/{u=$2} /^dir:/{ if (500 <= u+0 && u+0 < 65534) print n ":" u ":" $2 }')"
+  raw_users="$(printf '%s\n' "${CAP}" | awk '/^name:/{n=$2} /^uid:/{u=$2} /^gid:/{g=$2} /^dir:/{ if (500 <= u+0 && u+0 < 65534) print n ":" u ":" g ":" $2 }')"
 fi
 set -f
 IFS="${NL}"
@@ -441,10 +491,13 @@ for line in ${raw_users}; do
   un="${line%%:*}"
   rest="${line#*:}"
   uu="${rest%%:*}"
+  rest="${rest#*:}"
+  ug="${rest%%:*}"
   uh="${rest#*:}"
-  if valid_scan_name "${un}" && valid_uid "${uu}" && [ "${uh#/}" != "${uh}" ]; then
+  if valid_scan_name "${un}" && valid_uid "${uu}" && valid_uid "${ug}" && [ "${uh#/}" != "${uh}" ]; then
     USER_NAMES[${#USER_NAMES[@]}]="${un}"
     USER_UIDS[${#USER_UIDS[@]}]="${uu}"
+    USER_GIDS[${#USER_GIDS[@]}]="${ug}"
     USER_HOMES[${#USER_HOMES[@]}]="${uh}"
   else
     N_ODD_USERS=$((N_ODD_USERS + 1))
@@ -478,6 +531,37 @@ while [ "${i}" -lt "${#USER_NAMES[@]}" ]; do
 done
 if [ -z "${INV_HOME}" ] && [ -n "${INV_USER}" ] && [ "${HARDEN}" = "0" ]; then INV_HOME="${HOME}"; fi
 
+# Target user for per-user probes: the sudo caller, else the console owner. The uid must be a listed user (500 and up).
+TEST_DROP=0
+[ "${HARDEN}" = "0" ] && [ "${MAC_AUDIT_TEST_DROP:-}" = "1" ] && TEST_DROP=1
+CONSOLE_UID=""
+capture 5 stat -f %u /dev/console
+[ "${CAP_RC}" = "0" ] && valid_uid "${CAP}" && CONSOLE_UID="${CAP}"
+TU_UID=""
+TU_GID=""
+TU_NAME=""
+TU_HOME=""
+TU_SRC=""
+INV_SRC="the caller"
+[ "${HARDEN}" = "1" ] && INV_SRC="sudo caller"
+for cand in "${INV_UID}:${INV_SRC}" "${CONSOLE_UID}:console owner"; do
+  [ -z "${TU_UID}" ] || break
+  cu="${cand%%:*}"
+  valid_uid "${cu}" || continue
+  i=0
+  while [ "${i}" -lt "${#USER_UIDS[@]}" ]; do
+    if [ "${USER_UIDS[${i}]}" = "${cu}" ] && [ "${cu}" -ge 500 ]; then
+      TU_UID="${cu}"
+      TU_GID="${USER_GIDS[${i}]}"
+      TU_NAME="${USER_NAMES[${i}]}"
+      TU_HOME="${USER_HOMES[${i}]}"
+      TU_SRC="${cand#*:}"
+      break
+    fi
+    i=$((i + 1))
+  done
+done
+
 # Users whose home we scan: all listed users as root, only the invoking user otherwise.
 SCAN_NAMES=()
 SCAN_HOMES=()
@@ -509,6 +593,11 @@ else
   emit "# invoking-user: unknown (SUDO_USER missing, not a plain name, or not resolvable); probes for that user are skipped"
 fi
 [ "${N_ODD_USERS}" = "0" ] || emit "# users skipped (name or home not plain): ${N_ODD_USERS}"
+if [ -n "${TU_UID}" ]; then
+  emit "# per-user probes run as: ${TU_NAME} uid=${TU_UID} gid=${TU_GID} (${TU_SRC}); console owner uid=${CONSOLE_UID:-unknown}"
+else
+  emit "# per-user probes run as: unknown (no sudo caller or console owner among the listed users); as root they are not run"
+fi
 emit "# running-as-root: $([ "${IS_ROOT}" = "1" ] && echo yes || echo no)"
 esc "${PATH}"
 emit "# hardened: $([ "${HARDEN}" = "1" ] && echo yes || echo no) PATH=${ESC}"
@@ -544,22 +633,27 @@ p sysadminctl -autologin status
 # ==============================================================================
 section privacy-tcc
 TCC_SQL="SELECT service, client, client_type, auth_value, datetime(last_modified,'unixepoch') AS last_modified, COALESCE(indirect_object_identifier,'') AS target FROM access ORDER BY service, client;"
-# tcc DB: open read-only by URI; %, ? and # in the path are percent-encoded.
+# tcc FN PATH: read-only URI (%, ? and # encoded); FN is p (this process) or pu (the target user).
 tcc() {
-  local u="$1"
+  local fn="$1" u="$2"
   u="${u//%/%25}"
   u="${u//\?/%3f}"
   u="${u//\#/%23}"
-  p sqlite3 -noinit -safe -readonly -header -separator '|' -cmd '.timeout 3000' -- "file:${u}?mode=ro" "${TCC_SQL}"
+  "${fn}" sqlite3 -noinit -safe -readonly -header -separator '|' -cmd '.timeout 3000' -- "file:${u}?mode=ro" "${TCC_SQL}"
 }
 sub "system TCC database"
 HINT="needs root and Full Disk Access for the terminal"
-tcc "${SR}/Library/Application Support/com.apple.TCC/TCC.db"
+tcc p "${SR}/Library/Application Support/com.apple.TCC/TCC.db"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   sub "user TCC database: ${SCAN_NAMES[${i}]}"
-  HINT="needs Full Disk Access for the terminal"
-  tcc "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
+  # Cause unproven: on ASIAGO the system TCC.db opened in the same run, so Full Disk Access alone does not explain it.
+  HINT="cause not known; the system TCC.db result above shows whether this terminal has Full Disk Access"
+  if [ "${SCAN_NAMES[${i}]}" = "${TU_NAME}" ]; then
+    tcc pu "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
+  else
+    tcc p "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
+  fi
   i=$((i + 1))
 done
 HINT=""
@@ -577,8 +671,12 @@ else
   SKIP_WHY="invoking user unknown"
   skipped launchctl print-disabled "gui/(unknown)"
 fi
+sub "launchd jobs of this process's domain (the system domain when run as root)"
 p launchctl list
-rootnote
+if [ -n "${TU_UID}" ]; then
+  sub "launchd gui domain of uid ${TU_UID} (the user's LaunchAgents as loaded)"
+  p launchctl print "gui/${TU_UID}"
+fi
 
 # plist_summary FILE: Label, Program, ProgramArguments index 0, RunAtLoad, KeepAlive, env keys, and its signature.
 plist_summary() {
@@ -633,15 +731,19 @@ while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   p ls -la -- "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.backgroundtaskmanagementagent"
   i=$((i + 1))
 done
-sub "crontabs"
-p crontab -l
-rootnote
+sub "crontabs (each labelled by owner)"
 if [ "${IS_ROOT}" = "1" ]; then
+  sub "crontab: root"
+  p crontab -l -u root
   i=0
   while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
+    sub "crontab: ${SCAN_NAMES[${i}]}"
     p crontab -l -u "${SCAN_NAMES[${i}]}"
     i=$((i + 1))
   done
+else
+  sub "crontab: ${INV_USER:-the caller}"
+  p crontab -l
 fi
 pr ls -la -- "${SR}/var/at/tabs"
 p ls -la -- "${SR}/etc/crontab"
@@ -699,7 +801,12 @@ section sharing-remote
 sub "listening sockets with owning process"
 p lsof -nP -iTCP -sTCP:LISTEN
 LSOF_TCP=""
-[ "${CAP_RC}" = "0" ] && LSOF_TCP="${CAP}"
+# lsof may exit non-zero without root yet list sockets: LISTEN rows count, unless it timed out (list may be cut).
+case "${CAP_RC}:${CAP}" in
+  142:*) ;;
+  0:* | *"(LISTEN)"*) LSOF_TCP="${CAP}" ;;
+  *) ;;
+esac
 p lsof -nP -iUDP
 # listener PORT: yes, no, or not determined, from the TCP LISTEN list above.
 listener() {
@@ -760,8 +867,7 @@ emit "STATUS: TCP listener on port 7000 (used by AirPlay Receiver; unverified on
 sub "Internet Sharing (whole file: Enabled lines sit in nested dicts)"
 p defaults read "${SR}/Library/Preferences/SystemConfiguration/com.apple.nat"
 sub "Bluetooth Sharing"
-p defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
-rootnote
+pu defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
 sub "Content Caching"
 p AssetCacheManagerUtil status
 
@@ -802,13 +908,10 @@ done
 
 # ==============================================================================
 section biometrics-unlock
-sub "Touch ID"
-p bioutil -r
-rootnote
+sub "Touch ID (-r and -c per user; -rs is system-wide)"
+pu bioutil -r
 p bioutil -rs
-rootnote
-p bioutil -c
-rootnote
+pu bioutil -c
 sub "Apple Watch unlock (Auto Unlock)"
 byhand "System Settings, Touch ID & Password, Apple Watch"
 

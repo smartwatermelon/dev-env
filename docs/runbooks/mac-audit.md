@@ -39,17 +39,19 @@ The test switches:
 
 Both switches only make the script do less.
 
-### Run these by hand, without sudo
+### Per-user probes
 
-Under sudo the following describe root, not you. The script skips the brew probe as root (`SKIPPED AS ROOT`). It runs the others and adds a `NOTE: describes root under sudo` line after each one.
+Some probes describe the user who runs them: `bioutil -r`, `bioutil -c`, `defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled`, and the target user's own TCC.db. As root the script runs these as the target user, and the bundle shows them as `$ [as uid N] ...`.
 
-```bash
-brew services list
-bioutil -r; bioutil -rs; bioutil -c
-launchctl list
-crontab -l
-defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
-```
+- **Target user.** The sudo caller (`SUDO_USER`, checked as above) comes first, then the console owner (`stat -f %u /dev/console`). The uid must belong to a user listed by `dscacheutil` with uid 500 or above. The header line `# per-user probes run as:` names the user, the uid and gid, and the source. If no user qualifies, each per-user probe prints `NOT READABLE: per-user probe not run: ...` and is not run as root.
+- **How.** The pinned `/usr/bin/perl` does all of this, with no shell, `sudo`, `su` or login: it sets the groups to the user's primary gid, calls `setgid` and `setuid`, and stops unless the real and effective uid and gid match, no other group is left, and `setuid(0)` fails. It then clears the environment to `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `HOME=<the user's home>`, arms the timeout, and execs the tool. The tool path must resolve inside `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` or `/usr/libexec`. Nothing from the user's files, dotfiles or environment is read or run as root.
+- **No `launchctl asuser`.** It is not used: `man launchctl` says it changes the bootstrap namespace, not the uid. `sudo` started from the user's terminal already runs in that user's bootstrap and audit session.
+- **Root-only views stay root.** `bioutil -rs` (system-wide) runs as root. `launchctl list` is labelled as the system domain. The user's loaded agents come from `launchctl print gui/<uid>`. Crontabs are labelled by owner: `crontab -l -u root` and `crontab -l -u <user>` as root, `crontab -l` without root.
+- **Unverified.** The drop is tested only to the caller's own uid (the test switch `MAC_AUDIT_TEST_DROP=1`, which does nothing as root). Whether `bioutil` and `defaults -currentHost` give the user's real state after the drop has not been proven on a Mac. Read those lines with that in mind, and compare once by hand without sudo.
+
+`brew services list` is still skipped as root (`SKIPPED AS ROOT`). Homebrew is user-writable code, and a root script must not start it, even after a uid drop. Run it by hand without sudo.
+
+The user TCC.db failed to open on ASIAGO, although the system TCC.db opened in the same run. The cause is not known, so the hint no longer blames Full Disk Access. The read is now made as the user. The TCC.db files of other users, and every user's when no target user exists, are still read as root: their rows are file contents and do not depend on who reads them.
 
 ## Bundle format
 
@@ -73,7 +75,7 @@ When a probe does not succeed, it adds one verdict line:
 ## What it never does
 
 - Opens, creates, truncates, chmods or chowns a file. It has no output redirection except to stderr and `/dev/null`, and no heredoc (bash 3.2 backs a heredoc with a temp file). The tests take a snapshot of their temp dir before and after a run, and check that nothing changed.
-- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an allowlist of whole-line patterns. Tool flags are pinned exactly. Paths may be any path under the test temp dir, and `awk` and `grep -E` filter programs are not pinned; static checks cover those (no `system(`, `getline` or redirection).
+- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. The only identity change is the per-user uid drop described above. It happens inside a perl child process and ends when that probe ends. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an allowlist of whole-line patterns. Tool flags are pinned exactly. Paths may be any path under the test temp dir, and `awk` and `grep -E` filter programs are not pinned; static checks cover those (no `system(`, `getline` or redirection).
 - Runs the `brew` probe as root. That would run user-owned Ruby as root.
 - Writes the Gatekeeper cache (`spctl --no-cache`) or rescans the update catalog (`softwareupdate --no-scan`). `--` goes before paths for `codesign`, `spctl`, `ls`, `cat`, `grep` and `sqlite3`. `PlistBuddy` rejects `--` (it reads it as a file name), so it gets an absolute path from a glob instead.
 - Prints secrets:
@@ -118,9 +120,10 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 | host | `defaults read ...loginwindow autoLoginUser / GuestEnabled`, `sysadminctl -guestAccount status`, `sysadminctl -autologin status` | yes |
 | privacy-tcc | `sqlite3 -noinit -safe -readonly ... -- "file:<TCC.db>?mode=ro"` (system and each user) | flags and read-only URI proven on ASIAGO against a scratch database (an INSERT is refused); the TCC files need root and Full Disk Access |
 | launch-items | `sfltool dumpbtm` | no (needs root) |
-| launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list` | no (denied here) |
+| launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list`, `launchctl print gui/<uid>` | no (denied here) |
+| host header | `stat -f %u /dev/console` (console owner uid) | no (new) |
 | launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments:0/RunAtLoad/KeepAlive/EnvironmentVariables"` (environment keys only), `codesign -dv --verbose=2 -- <program>` | yes |
-| launch-items | `crontab -l`, `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
+| launch-items | `crontab -l`, `crontab -l -u root` and `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
 | extensions-profiles | `systemextensionsctl list`, `kmutil showloaded --no-kernel-components --list-only`, `profiles list` | no (denied here) |
 | extensions-profiles | `scutil --nc list`, `networksetup -listallnetworkservices` | yes (names only) |
 | security-posture | `csrutil status`, `spctl --status`, `socketfilterfw --getglobalstate/--getstealthmode/--getblockall/--getallowsigned/--listapps`, `defaults read ...SoftwareUpdate`, `sysadminctl -screenLock status`, `pmset -g` | yes |
@@ -129,7 +132,7 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 | security-posture | `bputil -d` | no (needs root) |
 | security-posture | `nvram fmm-mobileme-token-FMM` (presence only) | yes (variable absent on ASIAGO; its presence meaning is unproven) |
 | sharing-remote | `systemsetup -getremotelogin`, `-getremoteappleevents`, `sharing -l` | no (needs root) |
-| sharing-remote | `launchctl print system/<service>` for sshd, screensharing, smbd, RemoteDesktop, each followed by a `STATUS` line | no (denied here); the overrides and listeners were seen on ASIAGO under sudo |
+| sharing-remote | `launchctl print system/<service>` for sshd, screensharing and smbd (each followed by a `STATUS` line), and RemoteDesktop | no (denied here); the overrides and listeners were seen on ASIAGO under sudo |
 | sharing-remote | `defaults read .../SystemConfiguration/com.apple.smb.server AllowGuestAccess`, `defaults read /Library/Preferences/com.apple.RemoteManagement` | no (new; key and file not proven on macOS 27, so absent prints `NOT DETERMINED`) |
 | sharing-remote | `dscl`/`dscacheutil` for `com.apple.access_ssh`, `defaults read ...com.apple.nat` (whole file: the `Enabled` lines sit in nested dicts) | yes (`dscl` no) |
 | sharing-remote | AirPlay Receiver (`AirplayRecieverEnabled`, Apple's spelling), Bluetooth Sharing (`PrefKeyServicesEnabled`) | read yes; meaning of the value unproven |
@@ -139,8 +142,8 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 | sudo-ssh | `ls -la /etc/sudoers.d`, `cat /etc/pam.d/sudo`, `sudo_local`, `grep -n pam_tid`, `cat /etc/ssh/sshd_config` and drop-ins, authorized_keys (type, options flag, comment hash), `ls -la ~/.ssh` | yes |
 | sudo-ssh | `ssh-keygen -l -f <authorized_keys>` (bits, fingerprint, type; comment dropped) | no (new; read-only per `man ssh-keygen`: `-l` shows the fingerprint of a public key file) |
 | sudo-ssh | `sshd -T` | no (needs root) |
-| biometrics-unlock | `bioutil -c` | yes (count of enrolled templates; 0 on ASIAGO for uid 501) |
-| biometrics-unlock | `bioutil -r`, `bioutil -rs` | no (denied here) |
+| biometrics-unlock | `bioutil -c` | yes without sudo (count of enrolled templates); as root it now runs as the target user (unproven) |
+| biometrics-unlock | `bioutil -r` (as the target user), `bioutil -rs` (root) | no (denied here) |
 | biometrics-unlock | Apple Watch unlock | by hand |
 | software | `softwareupdate -l --no-scan` | no (skipped by `--offline`; `--no-scan` is listed by `softwareupdate -h` on ASIAGO) |
 | software | `brew services list` | not run as root (`SKIPPED AS ROOT`); run it by hand without sudo |
