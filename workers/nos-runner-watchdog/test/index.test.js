@@ -472,6 +472,10 @@ test("failback_write_failure_keeps_skip_bound", async () => {
   const alerts = s.f.calls.filter((c) => c.key === NTFY);
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].init.body, POOLS.nos.messages.blindOther);
+  assert.equal(
+    alerts[0].init.headers.Click,
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#8-alerts",
+  );
   assert.equal(alerts[0].init.headers.Priority, "4");
 });
 
@@ -512,6 +516,10 @@ test("fallback_4h_pages_once", async () => {
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].init.headers.Priority, "4");
   assert.equal(alerts[0].init.body, POOLS.nos.messages.long);
+  assert.equal(
+    alerts[0].init.headers.Click,
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#9-logs",
+  );
   assert.equal(stateOf(s.store).fallbackPaged, true);
   await s.tick(NOW + 600000);
   assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
