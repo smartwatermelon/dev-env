@@ -134,7 +134,7 @@ release_lock() {
   return 0
 }
 trap release_lock EXIT
-trap 'exit 1' HUP INT TERM
+trap 'exit 0' HUP INT TERM
 
 # git_update: fetch and merge under the clone lock. Lock still busy but the clone is at origin/main: good.
 git_update() {
