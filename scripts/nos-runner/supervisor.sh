@@ -20,6 +20,10 @@ CURL_BIN="${CURL_BIN:-curl}"
 DF_BIN="${DF_BIN:-df}"
 RM_BIN="${RM_BIN:-rm}"
 JQ_BIN="${JQ_BIN:-$(_default_jq)}"
+LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-launchctl}"
+SLEEP_BIN="${SLEEP_BIN:-sleep}"
+# The only job the supervisor ever reloads. Its own label is never passed to launchctl.
+UPD_LABEL="com.nightowlstudio.nos-runner-update"
 
 # The supervisor only ever writes this value. The Cloudflare Worker is the only writer of mimolette.
 VAR_BODY='{"name":"NOS_RUNNER","value":"ubuntu-latest","visibility":"private"}'
@@ -37,6 +41,12 @@ RUNNING=""
 LS_OK=0
 KIND=""
 REASON=""
+# Per pass: CAUSE names the latest failure for the page; START_FAILED, GH_SIDE and RELOAD_FAILED feed cmd_once.
+CAUSE=""
+START_FAILED=0
+GH_SIDE=0
+RELOAD_FAILED=0
+INCIDENT_FILE="${NOS_STATE_DIR}/incident"
 STOP=0
 RESTART=0
 SLEEP_PID=""
@@ -54,12 +64,10 @@ now() { date +%s; }
 # api_code: set API_CODE to the last HTTP status (000 when unknown).
 api_code() { API_CODE="$(cat "${NOS_API_STATUS_FILE}" 2>/dev/null)" || API_CODE=000; }
 
-# notify PRIORITY KIND MSG: PRIORITY 4 pages, 2 is quiet. Always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG.
-# NOTIFY_REFUSED=1 only when a send was tried and failed (not when NTFY_TOPIC is unset or bad).
+# notify PRIORITY KIND MSG [CLICK]: 4 pages, 2 is quiet; CLICK is the ntfy tap-through link. Returns 0; NOTIFY_OK=1 when sent.
 notify() {
-  local prio="$1" kind="$2" msg="$3" class=quiet
+  local prio="$1" kind="$2" msg="$3" click="${4:-}" class=quiet rc=0
   NOTIFY_OK=0
-  NOTIFY_REFUSED=0
   if [[ "${prio}" -ge 4 ]]; then class=page; fi
   log "ALERT class=${class} pool=nos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
@@ -71,14 +79,22 @@ notify() {
     return 0
   fi
   # The URL goes to curl on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
+  if [[ -n "${click}" ]]; then
+    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" |
+      "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -H "Click: ${click}" -d "${msg}" >/dev/null 2>&1 || rc=1
+  else
+    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" |
+      "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1 || rc=1
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
     NOTIFY_OK=1
   else
-    NOTIFY_REFUSED=1
     log "ntfy delivery failed"
   fi
   return 0
 }
+# log_none KIND: an event that sends no push under alert rules v2 still logs its class.
+log_none() { log "ALERT class=none pool=nos kind=$1"; }
 
 # bounded SECS CMD...: run CMD in the background (stdout to CTR_OUT); kill it after SECS; return its status or 124.
 
@@ -103,26 +119,17 @@ bounded() {
 }
 ctr() { bounded "${NOS_CONTAINER_TIMEOUT}" "${CONTAINER_BIN}" "$@"; }
 
-# Installation tokens last 60 min; mint a new one after 50. A failed mint alerts once, until a mint works again.
+# Installation tokens last 60 min; mint a new one after 50. A failed mint is cause "key" for the 1-hour clock (cmd_once).
 ensure_token() {
-  local t mark="${NOS_STATE_DIR}/token-alerted"
+  local t
   t="$(now)"
   if [[ -n "${NOS_TOKEN}" && $((t - TOKEN_AT)) -lt 3000 ]]; then return 0; fi
   if ! NOS_TOKEN="$(app_token "${NOS_APP_ID}" "${NOS_INSTALLATION_ID}")"; then
     NOS_TOKEN=""
     log "cannot mint an installation token"
-    if [[ ! -f "${mark}" ]]; then
-      notify 4 token "NOS runner: supervisor cannot mint a GitHub App token; it cannot start runners or set NOS_RUNNER"
-      # A refused send leaves no mark, so the next pass pages again.
-      if [[ "${NOTIFY_REFUSED}" -ne 1 ]]; then : >"${mark}"; fi
-    fi
     return 1
   fi
   TOKEN_AT="${t}"
-  if [[ -f "${mark}" ]]; then
-    "${RM_BIN}" -f "${mark}"
-    notify 2 token-ok "NOS runner: supervisor can mint GitHub App tokens again"
-  fi
 }
 
 # Slot state, one file per slot: name= VM (empty: none), id= runner to deregister, fails=, started= epoch.
@@ -186,20 +193,21 @@ bad_vm_ip() {
   if [[ -n "${noip}" ]]; then log "VM with no IPv4 address in container ls yet: ${noip}"; fi
 }
 SUBNET_MARK="${NOS_STATE_DIR}/subnet-bad"
-SUBNET_NEW=0
-SUBNET_PAGED="${NOS_STATE_DIR}/subnet-alerted"
 
-# local_check: no token needed. On failure set KIND (pf | apiserver | other) and REASON. pf wins: it is the LAN guard.
+# local_check: no token needed. On failure set KIND (pf | apiserver | other), CAUSE (the page to send) and REASON.
+
+# pf wins: it is the LAN guard. KIND drives the stop logic; CAUSE only picks the page text.
 local_check() {
   local gb bad=""
   refresh_ls
   KIND=""
-  SUBNET_NEW=0
   if ! pf_ok_fresh; then
     KIND=pf
+    CAUSE=firewall
     REASON="pf ok file ${NOS_PF_OK_FILE} is missing or older than 10 min"
   elif [[ "${LS_OK}" -ne 1 ]]; then
     KIND=apiserver
+    CAUSE=container
     REASON="container apiserver does not answer (container ls failed or timed out)"
   elif [[ -f "${SUBNET_MARK}" ]] || {
     bad="$(bad_vm_ip)"
@@ -207,26 +215,26 @@ local_check() {
   }; then
     # Sticky: VMs started on the next pass would reach the LAN again. Remove the marker by hand once the network is fixed.
     if [[ -n "${bad}" ]]; then
-      SUBNET_NEW=1
-      "${RM_BIN}" -f "${SUBNET_PAGED}"
+      log_none subnet-marker
       printf '%s\n' "${bad}" >"${SUBNET_MARK}" || log "cannot write ${SUBNET_MARK}; the next pass may start VMs again"
     else
       bad="$(cat "${SUBNET_MARK}")" || bad="?"
-      # A page that ntfy refused left no paged mark: send it again.
-      if [[ ! -f "${SUBNET_PAGED}" ]]; then SUBNET_NEW=1; fi
     fi
     KIND=pf
+    CAUSE=network
     REASON="VM ${bad} is outside 192.168.64.0/24, which the pf rules cover; remove ${SUBNET_MARK} once fixed"
     if [[ "${bad}" == "header no-IP-column" ]]; then REASON="container ls has no IP column; remove ${SUBNET_MARK} once checked"; fi
   elif ! running; then
     : # SIGTERM or SIGHUP: skip the slower checks; cmd_once returns next.
   elif [[ -z "${NOS_IMAGE}" ]] || ! ctr image inspect "${NOS_IMAGE}"; then
     KIND=other
+    CAUSE=image
     REASON="image ${NOS_IMAGE:-<unset>} is missing"
   else
     gb="$(free_gb)"
     if [[ ! "${gb}" =~ ^[0-9]+$ ]] || [[ "${gb}" -lt "${NOS_MIN_FREE_GB}" ]]; then
       KIND=other
+      CAUSE=disk
       REASON="free disk ${gb:-unknown} GB is below ${NOS_MIN_FREE_GB} GB"
     fi
   fi
@@ -420,16 +428,13 @@ deregister_pending() {
 
 # set_ubuntu REASON: write ubuntu-latest only over mimolette or an unset/empty value; any other value is a manual hold.
 
-# Alert only after a good write. A failed GET (not 404) still writes: the value is unknown.
+# No push either way (alert rules v2 removed N3 and X1); both outcomes log their class. A failed GET (not 404) still writes.
 set_ubuntu() {
-  local resp cur="" WRITE_MARK="${NOS_STATE_DIR}/variable-write-alerted"
+  local resp cur=""
   ensure_token || return 1
   if resp="$(gh_api GET "${VAR_PATH}" 2>/dev/null)"; then
     cur="$(printf '%s' "${resp}" | "${JQ_BIN}" -r '.value // empty' 2>/dev/null)"
-    if [[ "${cur}" == ubuntu-latest ]]; then
-      "${RM_BIN}" -f "${WRITE_MARK}"
-      return 0
-    fi
+    if [[ "${cur}" == ubuntu-latest ]]; then return 0; fi
     if [[ -n "${cur}" && "${cur}" != mimolette ]]; then
       log "NOS_RUNNER held at ${cur}; not changed: $1"
       return 0
@@ -444,17 +449,13 @@ set_ubuntu() {
       ! gh_api POST "/orgs/${NOS_ORG}/actions/variables" "${VAR_BODY}" >/dev/null 2>&1; then
       api_code
       log "cannot set NOS_RUNNER=ubuntu-latest (HTTP ${API_CODE})"
-      # The token is valid, so this is a failed recovery: page once per streak. A good write clears the mark.
-      if [[ ! -f "${WRITE_MARK}" ]]; then
-        notify 4 variable-write "NOS runner: cannot set NOS_RUNNER=ubuntu-latest (HTTP ${API_CODE}); jobs wait for a down pool. Set it by hand."
-        if [[ "${NOTIFY_OK}" -eq 1 ]]; then : >"${WRITE_MARK}"; fi
-      fi
+      # Happens only while a check fails, so the 1-hour page names that cause. Blocked jobs are the watchdog's page.
+      log_none variable-write
       return 1
     fi
   fi
-  "${RM_BIN}" -f "${WRITE_MARK}"
   log "NOS_RUNNER set to ubuntu-latest (was ${cur:-unset}): $1"
-  notify 2 failover "NOS runner: NOS_RUNNER set to ubuntu-latest (was ${cur:-unset}). Reason: $1"
+  log_none failover
 }
 
 # remote_failover REASON: needs a token; later passes retry while the failure lasts. Returns 1 if NOS_RUNNER was not set.
@@ -495,8 +496,14 @@ start_slot() {
   if ! resp="$(gh_api POST "/orgs/${NOS_ORG}/actions/runners/generate-jitconfig" "${body}" 2>/dev/null)"; then
     api_code
     log "slot ${n}: generate-jitconfig failed (HTTP ${API_CODE})"
-    # A GitHub-side error (5xx, 429, no reply) is not a failed start; the next pass retries.
-    case "${API_CODE}" in 000 | 429 | 5[0-9][0-9]) ;; *) fails=$((fails + 1)) ;; esac
+    # A GitHub-side error (5xx, 429, no reply) is not a failed start; the next pass retries. It neither starts nor ends an incident.
+    case "${API_CODE}" in
+      000 | 429 | 5[0-9][0-9]) GH_SIDE=1 ;;
+      *)
+        fails=$((fails + 1))
+        START_FAILED=1
+        ;;
+    esac
     slot_put "${n}" "" "" "${fails}" 0
     return 1
   fi
@@ -510,6 +517,7 @@ start_slot() {
   fi
   if [[ -z "${id}" || -z "${jit}" ]]; then
     log "slot ${n}: generate-jitconfig reply lacks runner.id or encoded_jit_config"
+    START_FAILED=1
     drop_minted "${n}" "${id}" $((fails + 1))
     return 1
   fi
@@ -531,6 +539,7 @@ start_slot() {
   if [[ "${rc}" -ne 0 ]]; then
     # A timed-out run may still have booted the VM; the next reconcile stops it as unnamed.
     log "slot ${n}: container run failed (rc ${rc}, try $((fails + 1)))"
+    START_FAILED=1
     drop_minted "${n}" "${id}" $((fails + 1))
     return 1
   fi
@@ -562,21 +571,13 @@ tend_slots() {
   done
 }
 
-cmd_once() {
+# pass_body: one pass. Returns 1 on a failed self-check, token or slot check (CAUSE set), or when a signal cut it short.
+pass_body() {
   local ok=1
-  (umask 077 && mkdir -p "${NOS_STATE_DIR}") || {
-    log "cannot create ${NOS_STATE_DIR}"
-    return 1
-  }
   local_check || ok=0
   if [[ "${LS_OK}" -eq 1 ]]; then reconcile; fi
   # The LAN guard may be off: stop every VM now, before anything that needs the network or a token.
   if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then stop_all_slots; fi
-  # The marker blocks every start until removed by hand; say so once, even when NOS_RUNNER needs no write.
-  if [[ "${SUBNET_NEW}" -eq 1 ]]; then
-    notify 4 subnet "NOS runner: ${REASON}"
-    if [[ "${NOTIFY_REFUSED}" -ne 1 ]]; then : >"${SUBNET_PAGED}"; fi
-  fi
   running || return 1
   HAVE_TOKEN=0
   if ensure_token; then HAVE_TOKEN=1; fi
@@ -593,6 +594,7 @@ cmd_once() {
   running || return 1
   if [[ "${HAVE_TOKEN}" -ne 1 ]]; then
     log "no installation token; no new slots this pass"
+    CAUSE=key
     return 1
   fi
   deregister_pending
@@ -600,6 +602,7 @@ cmd_once() {
   running || return 1
   if ! slots_ok; then
     log "self-check failed: a slot failed 3 starts in a row"
+    CAUSE=start
     # Keep the counts until NOS_RUNNER is set, so the next pass retries the failover.
     if failover_idle "a slot failed 3 starts in a row"; then reset_fails; fi
     return 1
@@ -607,10 +610,166 @@ cmd_once() {
   tend_slots
   if ! slots_ok; then
     log "self-check failed: a slot failed 3 starts in a row"
+    CAUSE=start
     # Keep the counts until NOS_RUNNER is set, so the next pass retries the failover.
     if failover_idle "a slot failed 3 starts in a row"; then reset_fails; fi
     return 1
   fi
+  return 0
+}
+
+# The 1-hour clock (alert rules v2): incident file since= (epoch of the first failed pass), paged= (0|1), cause= (latest).
+
+# Missing, old or garbled state loads as "no incident". The shutdown path never touches it, so a restart keeps the clock.
+inc_load() {
+  local k v
+  INC_SINCE=0
+  INC_PAGED=0
+  [[ -f "${INCIDENT_FILE}" ]] || return 0
+  while IFS='=' read -r k v; do
+    case "${k}" in
+      since) INC_SINCE="${v}" ;;
+      paged) INC_PAGED="${v}" ;;
+      *) ;;
+    esac
+  done <"${INCIDENT_FILE}"
+  [[ "${INC_SINCE}" =~ ^[0-9]+$ ]] || INC_SINCE=0
+  [[ "${INC_PAGED}" == 1 ]] || INC_PAGED=0
+}
+
+# page_text CAUSE: set PAGE_KIND, PAGE_MSG and PAGE_CLICK. Texts and links are the approved v2 table, word for word.
+page_text() {
+  case "$1" in
+    firewall)
+      PAGE_KIND=L-FIREWALL
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#9-logs"
+      PAGE_MSG="NOS Linux runners: the firewall guard that keeps job VMs off the home network is not confirmed, so no runner starts. Jobs move to GitHub-hosted runners. Read the guard log."
+      ;;
+    container)
+      PAGE_KIND=L-CONTAINER
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#10-the-container-service-does-not-answer"
+      PAGE_MSG="NOS Linux runners: Apple's container service does not answer, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE run: container system start"
+      ;;
+    network)
+      PAGE_KIND=L-NETWORK
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#11-a-job-vm-is-on-the-wrong-network"
+      PAGE_MSG="NOS Linux runners: a job VM got an address outside the guarded network, so starts are blocked until you clear it. Jobs move to GitHub-hosted runners. Follow the runbook."
+      ;;
+    image)
+      PAGE_KIND=L-IMAGE
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#5-updates"
+      PAGE_MSG="NOS Linux runners: the runner image is missing, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE run: /bin/bash ~/.local/share/dev-env/scripts/nos-runner/install.sh"
+      ;;
+    disk)
+      PAGE_KIND=L-DISK
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#12-disk-low"
+      PAGE_MSG="NOS Linux runners: MIMOLETTE's disk is below 20 GB free or did not answer, so no runner starts. Jobs move to GitHub-hosted runners. Free disk space."
+      ;;
+    key)
+      PAGE_KIND=L-KEY
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#2-store-the-supervisor-key-in-the-keychain"
+      PAGE_MSG="NOS Linux runners: the supervisor cannot sign in to GitHub, so no runner starts. Jobs move to GitHub-hosted runners. Check its key in the Keychain."
+      ;;
+    *)
+      PAGE_KIND=L-START
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#9-logs"
+      PAGE_MSG="NOS Linux runners: new runners keep failing to start. Jobs move to GitHub-hosted runners. Read the log: tail -n 100 ~/Library/Logs/nos-runner.log"
+      ;;
+  esac
+}
+
+# incident_bad CAUSE: start the clock on the first failed pass; page once when it has run NOS_PAGE_AFTER_S.
+incident_bad() {
+  local t after="${NOS_PAGE_AFTER_S}"
+  [[ "${after}" =~ ^[0-9]+$ ]] || after=3600
+  t="$(now)"
+  inc_load
+  if [[ "${INC_SINCE}" -eq 0 ]]; then
+    INC_SINCE="${t}"
+    log "incident opened (cause ${1}); one page after ${after} s of failed passes"
+  fi
+  if [[ "${INC_PAGED}" -ne 1 ]] && ((t - INC_SINCE >= after)); then
+    page_text "$1"
+    notify 4 "${PAGE_KIND}" "${PAGE_MSG}" "${PAGE_CLICK}"
+    # Only a page ntfy accepted counts. A refused or unsent page (no topic) leaves paged=0, so the next failed pass tries again.
+    if [[ "${NOTIFY_OK}" -eq 1 ]]; then INC_PAGED=1; fi
+  fi
+  printf 'since=%s\npaged=%s\ncause=%s\n' "${INC_SINCE}" "${INC_PAGED}" "$1" >"${INCIDENT_FILE}" ||
+    log "cannot write ${INCIDENT_FILE}; the 1-hour clock restarts"
+}
+
+# incident_good: a good pass ends the incident. L-OK goes out only when this incident paged.
+incident_good() {
+  local t
+  [[ -f "${INCIDENT_FILE}" ]] || return 0
+  inc_load
+  t="$(now)"
+  if [[ "${INC_PAGED}" -eq 1 ]]; then
+    notify 2 L-OK "NOS Linux runners: fixed. Runners start again."
+  else
+    log "incident ended after $((t - INC_SINCE)) s; no page was delivered for it"
+  fi
+  "${RM_BIN}" -f "${INCIDENT_FILE}"
+}
+
+# reload_updater (A8): the updater cannot reload its own job, so install.sh leaves pending/load-<label> for us.
+
+# The marker goes only after a good bootstrap; a hand-run of install.sh also consumes it.
+
+# A bootout while install.sh still runs kills it; its pending markers and RunAtLoad rerun it, so that is safe.
+reload_updater() {
+  local marker="${NOS_STATE_DIR}/pending/load-${UPD_LABEL}" domain uid i
+  [[ -e "${marker}" ]] || return 0
+  uid="$(id -u)" || uid=""
+  if [[ ! "${uid}" =~ ^[0-9]+$ ]]; then
+    log "cannot read the user id; cannot reload ${UPD_LABEL}"
+    RELOAD_FAILED=1
+    return 0
+  fi
+  domain="gui/${uid}"
+  log "updater plist changed: reloading ${UPD_LABEL}"
+  "${LAUNCHCTL_BIN}" bootout "${domain}/${UPD_LABEL}" >/dev/null 2>&1 || true
+  # bootout returns while the job drains; an early bootstrap fails with 5.
+  for ((i = 0; i < NOS_RELOAD_WAIT_S; i += 1)); do
+    "${LAUNCHCTL_BIN}" print "${domain}/${UPD_LABEL}" >/dev/null 2>&1 || break
+    running || return 0
+    "${SLEEP_BIN}" 1
+  done
+  running || return 0
+  if "${LAUNCHCTL_BIN}" bootstrap "${domain}" "${HOME}/Library/LaunchAgents/${UPD_LABEL}.plist" >/dev/null 2>&1; then
+    "${RM_BIN}" -f "${marker}"
+    log "reloaded ${UPD_LABEL}"
+  else
+    log "cannot reload ${UPD_LABEL}: launchctl bootstrap failed; marker kept, the next pass retries"
+    RELOAD_FAILED=1
+  fi
+}
+
+# cmd_once: one pass, then judge it. Bad (a failed check, start or reload) runs the clock. Good (all true) ends it.
+
+# Neutral (a signal, or only a GitHub-side error) leaves the clock alone.
+cmd_once() {
+  local rc=0
+  (umask 077 && mkdir -p "${NOS_STATE_DIR}") || {
+    log "cannot create ${NOS_STATE_DIR}"
+    return 1
+  }
+  CAUSE=""
+  START_FAILED=0
+  GH_SIDE=0
+  RELOAD_FAILED=0
+  reload_updater
+  running || return 1
+  pass_body || rc=1
+  running || return 1
+  if [[ "${rc}" -ne 0 || "${START_FAILED}" -eq 1 || "${RELOAD_FAILED}" -eq 1 ]]; then
+    # The v2 table has no reload text: A8 says a failed reload pages with the L-START text, so its cause is "start".
+    if [[ -z "${CAUSE}" ]]; then CAUSE=start; fi
+    incident_bad "${CAUSE}"
+    return 1
+  fi
+  if [[ "${GH_SIDE}" -eq 1 ]]; then return 0; fi
+  incident_good
   return 0
 }
 
@@ -631,8 +790,9 @@ cmd_run() {
   # SIGHUP (install.sh after a script change): leave without failover; slot state stays and KeepAlive respawns the new code.
   trap 'RESTART=1; [[ -z "${SLEEP_PID}" ]] || kill "${SLEEP_PID}" 2>/dev/null' HUP
   (umask 077 && mkdir -p "${NOS_STATE_DIR}") || exit 1
-  # A SIGKILL mid-start can leave a JIT file behind.
-  "${RM_BIN}" -f "${NOS_STATE_DIR}"/jit-*.env
+  # A SIGKILL mid-start can leave a JIT file behind. The three *-alerted marks are from before the incident file; nothing reads them.
+  "${RM_BIN}" -f "${NOS_STATE_DIR}"/jit-*.env "${NOS_STATE_DIR}/token-alerted" "${NOS_STATE_DIR}/subnet-alerted" \
+    "${NOS_STATE_DIR}/variable-write-alerted"
   while running; do
     cmd_once || true
     running || break
@@ -676,9 +836,9 @@ cmd_test_alert() {
 
   at="$(date '+%H:%M')" || at="?"
   if [[ "${page}" -eq 1 ]]; then
-    notify 4 drill-page "NOS runner drill (page): supervisor alert path (${at}). Test of a page; no action needed."
+    notify 4 drill-page "NOS Linux runners drill (page): supervisor alert path (${at}). Test of a page; no action needed."
   else
-    notify 2 drill "NOS runner drill: supervisor alert path (${at}). No action needed."
+    notify 2 drill "NOS Linux runners drill: supervisor alert path (${at}). No action needed."
   fi
   if [[ "${NOTIFY_OK}" -ne 1 ]]; then return 1; fi
   log "test-alert: sent"

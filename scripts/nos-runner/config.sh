@@ -14,6 +14,12 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${NOS_INTERVAL:=30}"
 : "${NOS_CONTAINER_TIMEOUT:=60}"
 
+# Seconds of failure before the one page per incident (rules v2, A2). A failed updater reload pages with the L-START text (A8).
+: "${NOS_PAGE_AFTER_S:=3600}"
+
+# Seconds to wait for the updater job to go after bootout, when the supervisor reloads it (A8).
+: "${NOS_RELOAD_WAIT_S:=60}"
+
 # Seconds a runner may wait idle for a job before its slot is restarted; 0 disables. A JIT runner idle too long goes stale (dev-env#297).
 : "${NOS_IDLE_MAX_S:=3600}"
 
