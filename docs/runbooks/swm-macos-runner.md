@@ -88,7 +88,7 @@ Whether the phone makes a sound depends on the ntfy app settings. The drills car
 
 The updater job runs `update.sh` at load and every 600 s. It always exits 0.
 
-- It runs `git fetch --no-write-fetch-head origin` and `git merge --ff-only origin/main` in `~/.local/share/dev-env`. A failure (network down, or a lost race with the NOS updater) is logged as `git update failed; will retry` and tried again on the next run.
+- It runs `git fetch --no-write-fetch-head origin` and `git merge --ff-only origin/main` in `~/.local/share/dev-env`. The step runs under the lock file `~/.local/state/dev-env-clone.lock`, shared with the NOS updater: the later job waits up to 60 s, and a lock over 300 s old is broken. A failure (network down, or the lock still busy after 60 s) is logged as `git update failed; will retry` and tried again on the next run.
 - Not `git pull`: launchd starts this job and the NOS updater in the same second. Two pulls then both fail with `Cannot rebase onto multiple branches`, because each fetch appends to the shared `FETCH_HEAD`. That stalled both updaters on every pass on 2026-11-18.
 - The version is the last commit that touched `scripts/swm-macos-runner/` or `scripts/nos-runner/github-app.sh`.
   The installed version is in `~/.local/state/swm-macos-runner/installed`.

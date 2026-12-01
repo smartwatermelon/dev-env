@@ -6,6 +6,7 @@ unset CDPATH
 GIT_BIN="${GIT_BIN:-git}"
 BASH_BIN="${BASH_BIN:-/bin/bash}"
 RM_BIN="${RM_BIN:-rm}"
+SLEEP_BIN="${SLEEP_BIN:-sleep}"
 CURL_BIN="${CURL_BIN:-curl}"
 NTFY_BASE="${NTFY_BASE:-https://ntfy.sh}"
 CLONE="${SWM_CLONE:-${HOME}/.local/share/dev-env}"
@@ -103,12 +104,80 @@ mark_pending() {
   (umask 077 && mkdir -p "${STATE_DIR}" && date +%s >"${PENDING}") || log "cannot write ${PENDING}"
 }
 
-main() {
-  # Not `git pull`: the NOS updater runs in the same second, and two pulls
-  # collide on FETCH_HEAD. Any failure retries.
+# Clone lock, same path in both updaters: "<epoch> <pid>". Busy: wait CLONE_LOCK_WAIT_S s. Older than CLONE_LOCK_STALE_S s: break.
+GIT_LOCK="${CLONE_LOCK:-${HOME}/.local/state/dev-env-clone.lock}"
+LOCK_WAIT_S="${CLONE_LOCK_WAIT_S:-60}"
+LOCK_STALE_S="${CLONE_LOCK_STALE_S:-300}"
+LOCK_HELD=0
+UPDATE_WHY="git update failed"
+
+# take_lock: 0 when this process holds the lock, 1 when it stayed busy for LOCK_WAIT_S s.
+take_lock() {
+  local waited=0 held now since
+  mkdir -p "$(dirname "${GIT_LOCK}")" 2>/dev/null || true
+  while :; do
+    now="$(date +%s)" || now=0
+    if (set -C && printf '%s %s\n' "${now}" "$$" >"${GIT_LOCK}") 2>/dev/null; then
+      LOCK_HELD=1
+      return 0
+    fi
+    held="$(cat "${GIT_LOCK}" 2>/dev/null)" || held=""
+    since="${held%% *}"
+    if [[ "${since}" =~ ^[0-9]+$ ]]; then
+      if ((now - since >= LOCK_STALE_S)); then
+        log "breaking a clone lock ${LOCK_STALE_S} s old or more"
+        "${RM_BIN}" -f "${GIT_LOCK}"
+        waited=$((waited + 1))
+        [[ "${waited}" -le "${LOCK_WAIT_S}" ]] && continue
+      fi
+    fi
+    if [[ "${waited}" -ge "${LOCK_WAIT_S}" ]]; then
+      # A lock with no epoch is a holder that died while writing it: clear it for the next pass.
+      if [[ ! "${since}" =~ ^[0-9]+$ ]]; then "${RM_BIN}" -f "${GIT_LOCK}"; fi
+      return 1
+    fi
+    waited=$((waited + 1))
+    "${SLEEP_BIN}" 1
+  done
+}
+
+# release_lock: remove the lock only when this process still owns it (a stale-break may have replaced it).
+release_lock() {
+  local held
+  [[ "${LOCK_HELD}" -eq 1 ]] || return 0
+  LOCK_HELD=0
+  held="$(cat "${GIT_LOCK}" 2>/dev/null)" || held=""
+  if [[ "${held##* }" == "$$" ]]; then "${RM_BIN}" -f "${GIT_LOCK}"; fi
+  return 0
+}
+trap release_lock EXIT
+trap 'exit 1' HUP INT TERM
+
+# git_update: fetch and merge under the clone lock. Lock still busy but the clone is at origin/main: good.
+git_update() {
+  local rc=0 head remote
+  if ! take_lock; then
+    head="$("${GIT_BIN}" -C "${CLONE}" rev-parse HEAD 2>/dev/null)" || head=""
+    remote="$("${GIT_BIN}" -C "${CLONE}" rev-parse origin/main 2>/dev/null)" || remote=""
+    if [[ -n "${head}" && "${head}" == "${remote}" ]]; then
+      log "clone lock busy; the clone is already at origin/main"
+      return 0
+    fi
+    UPDATE_WHY="git update failed: the clone lock stayed busy for ${LOCK_WAIT_S} s"
+    return 1
+  fi
   if ! "${GIT_BIN}" -C "${CLONE}" fetch --quiet --no-write-fetch-head origin >/dev/null 2>&1 ||
     ! "${GIT_BIN}" -C "${CLONE}" merge --quiet --ff-only origin/main >/dev/null 2>&1; then
-    pass_failed "git update failed"
+    rc=1
+  fi
+  release_lock
+  return "${rc}"
+}
+
+main() {
+  # Not `git pull`: two pulls collide on FETCH_HEAD. The NOS updater runs in the same second; the clone lock orders them.
+  if ! git_update; then
+    pass_failed "${UPDATE_WHY}"
     return 0
   fi
 
