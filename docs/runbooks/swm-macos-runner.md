@@ -111,7 +111,8 @@ The updater job runs `update.sh` at load and every 600 s. It always exits 0.
   So when `install.sh`, run by the updater, finds that the updater's plist changed, it writes `~/.local/state/swm-macos-runner/updater-reload`.
   The supervisor (a separate launchd job) looks for that file at the start of each pass, when no job VM runs.
   It boots the updater's job out, waits until it is gone, bootstraps it again, and then deletes the file.
-  It never touches its own job. While the updater job is running (`state = running`), it waits for a later pass, so it never cuts an install short.
+  It never touches its own job. While the updater job is running (`state = running`), it waits up to 30 s and then leaves the reload to a later pass, so it never cuts an install short.
+  A later pass can be up to an hour away when a runner is up, so the reload can come that late.
   A reload that fails keeps the file, is logged as `could not bootstrap ...`, and fails the pass: no runner starts until it works.
   After 1 hour of that, the supervisor pages `runners keep failing to start` (section 7).
   A hand run of `install.sh` still reloads the updater itself and deletes the file.

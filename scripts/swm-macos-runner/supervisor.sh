@@ -505,7 +505,12 @@ reload_updater() {
   [[ -e "${RELOAD_MARK}" ]] || return 0
   uid="$("${ID_BIN}" -u)" || set_fail start "cannot read the uid to reload ${UPD_LABEL}" || return 1
   if out="$("${LAUNCHCTL_BIN}" print "gui/${uid}/${UPD_LABEL}" 2>/dev/null)"; then
-    # A bootout now could cut install.sh short in the updater run that left the marker; the next pass tries again.
+    # A bootout now could cut install.sh short in the updater run that left the marker: wait a little, then defer to a later pass.
+    for ((i = 0; i < SWM_RELOAD_WAIT_S; i += 1)); do
+      grep -qE '^[[:space:]]*state = running$' <<<"${out}" || break
+      sleep 1
+      out="$("${LAUNCHCTL_BIN}" print "gui/${uid}/${UPD_LABEL}" 2>/dev/null)" || out=""
+    done
     if grep -qE '^[[:space:]]*state = running$' <<<"${out}"; then
       log "updater plist changed but ${UPD_LABEL} is running; reload waits for a later pass"
       return 0
@@ -576,7 +581,8 @@ cmd_run() {
     fi
     sleep "${pause}" &
     SLEEP_PID=$!
-    wait "${SLEEP_PID}" 2>/dev/null
+    # A TERM before SLEEP_PID was set only set STOP; end the sleep here, or the loop waits out the whole pause.
+    if running; then wait "${SLEEP_PID}" 2>/dev/null; else kill "${SLEEP_PID}" 2>/dev/null; fi
     SLEEP_PID=""
     running || break
     slot_load

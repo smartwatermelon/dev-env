@@ -1051,7 +1051,8 @@ mkdir -p "${S}/state"
 : >"${S}/lc-loaded"
 STUB_LC_RUNNING=1 sup once
 rc=$?
-check_is "reload while the updater runs: print only" "print gui/501/${UPD}|" "$(tr '\n' '|' <"${S}/launchctl.argv")"
+check_is "reload while the updater runs: print only, no bootout" "" "$(grep -v "^print gui/501/${UPD}\$" "${S}/launchctl.argv")"
+check "reload while the updater runs: checked again before deferring" test "$(count . "${S}/launchctl.argv")" -ge 2
 check "reload while the updater runs: marker kept" test -e "${S}/state/updater-reload"
 check "reload while the updater runs: the pass goes on" test "${rc}" -eq 0
 reset
