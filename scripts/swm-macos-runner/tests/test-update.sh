@@ -392,5 +392,12 @@ printf 'name=\nid=\nfails=0\nalert=\njob=0\n' >"${S}/slot"
 again NTFY_TOPIC=topic-abc
 check "old pending page: MU-OK owed" grep -qF -- "-d ${OK_TEXT}" "${L}/curl"
 check_not "old pending marker removed" test -e "${S}/update-pending-alerted"
+run_update
+: >"${S}/update-pending-alerted"
+fails 1 NTFY_TOPIC=topic-abc
+check_not "old pending marker without update-pending: dropped at a new incident" test -e "${S}/update-pending-alerted"
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+check "and the new incident pages" test "$(alerts)" -eq 1
 
 exit "${fail}"

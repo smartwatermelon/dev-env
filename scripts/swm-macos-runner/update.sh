@@ -68,6 +68,8 @@ pass_bad() {
       log "the fixed notice for the last updater page never reached ntfy; dropped for this new incident"
       "${RM_BIN}" -f "${ALERTED}"
     fi
+    # The v1 pending marker lived only while update-pending did; without it, that page's incident is over.
+    if [[ -e "${OLD_PENDING_ALERTED}" && ! -e "${PENDING}" ]]; then "${RM_BIN}" -f "${OLD_PENDING_ALERTED}"; fi
     since="${t}"
     (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${since}" >"${BAD_SINCE}") || log "cannot write ${BAD_SINCE}"
   fi
