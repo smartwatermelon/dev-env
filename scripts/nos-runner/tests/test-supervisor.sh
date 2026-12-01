@@ -4,6 +4,7 @@ set -uo pipefail
 unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
+unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -108,11 +109,18 @@ method=""
 data=""
 url=""
 hdr_stdin=0
+prio=none
+click=none
 while [[ \$# -gt 0 ]]; do
   case "\$1" in
     -X) method="\$2"; shift 2 ;;
     -d | --data) data="\$2"; shift 2 ;;
-    -H) [[ "\$2" == @- ]] && hdr_stdin=1; shift 2 ;;
+    -H)
+      [[ "\$2" == @- ]] && hdr_stdin=1
+      [[ "\$2" == "Priority: "* ]] && prio="\${2#Priority: }"
+      [[ "\$2" == "Click: "* ]] && click="\${2#Click: }"
+      shift 2
+      ;;
     -K) url="\$(sed -n 's/^url = "\(.*\)"\$/\1/p')"; shift 2 ;;
     -w | --max-time | --retry) shift 2 ;;
     -*) shift ;;
@@ -123,6 +131,9 @@ if [[ "\${hdr_stdin}" -eq 1 ]]; then cat >>"\${S}/curl.stdin"; fi
 case "\${url}" in
   https://ntfy.sh/*)
     echo "\${url} \${data}" >>"\${S}/ntfy.log"
+    echo "\${data}" >>"\${S}/ntfy.msg"
+    echo "\${prio}" >>"\${S}/ntfy.prio"
+    echo "\${click}" >>"\${S}/ntfy.click"
     if [[ -n "\${STUB_NTFY_FAIL:-}" ]]; then exit 22; fi
     exit 0
     ;;
@@ -207,15 +218,30 @@ echo "\$*" >>"${S}/openssl.argv"
 if [[ "\$1" == base64 ]]; then base64 | tr -d '\n'; exit 0; fi
 printf 'SIGNATURE'
 STUB
+# launchctl stub: print says "loaded" for STUB_LC_LOADED_PRINTS calls, then "gone" (113); bootstrap fails on request.
 cat >"${BIN}/launchctl" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"${S}/launchctl.argv"
+if [[ "\$1" == print ]]; then
+  n="\$(cat "${S}/lc.loaded" 2>/dev/null || echo "\${STUB_LC_LOADED_PRINTS:-0}")"
+  if [[ "\${n}" -gt 0 ]]; then
+    echo "\$((n - 1))" >"${S}/lc.loaded"
+    exit 0
+  fi
+  exit 113
+fi
+if [[ "\$1" == bootstrap && -n "\${STUB_LC_BOOTSTRAP_FAIL:-}" ]]; then exit 5; fi
+exit 0
+STUB
+cat >"${BIN}/sleep-stub" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"${S}/sleep.argv"
 STUB
 chmod +x "${BIN}"/*
 
 export PATH="${BIN}:${PATH}"
 export CONTAINER_BIN="${BIN}/container" CURL_BIN="${BIN}/curl" DF_BIN="${BIN}/df" RM_BIN="${BIN}/rm"
-export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" LAUNCHCTL_BIN="${BIN}/launchctl"
+export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" LAUNCHCTL_BIN="${BIN}/launchctl" SLEEP_BIN="${BIN}/sleep-stub"
 export NOS_STATE_DIR="${S}/state" NOS_PF_OK_FILE="${S}/pf.ok" NOS_DISK_PATH="${S}" NTFY_TOPIC=stubtopic
 export NOS_INTERVAL=60
 
@@ -228,6 +254,14 @@ reset() {
 }
 sup() { /bin/bash "${SCRIPT}" "$@" 2>>"${S}/sup.err"; }
 runs() { count '^run ' "${S}/container.argv"; }
+# age_incident SECS: move the open incident's start SECS seconds into the past (the 1-hour clock, without waiting).
+age_incident() {
+  local old
+  old="$(($(date +%s || true) - $1))"
+  sed "s/^since=.*/since=${old}/" "${S}/state/incident" >"${S}/state/incident.new" && mv "${S}/state/incident.new" "${S}/state/incident"
+}
+inc_since() { sed -n 's/^since=//p' "${S}/state/incident" 2>/dev/null; }
+LINK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md"
 
 echo "-- starts_two_slots_when_healthy"
 reset
@@ -284,8 +318,8 @@ check_eq "selfcheck_failure_stops_slots_and_deregisters: variable is ubuntu-late
 check "selfcheck_failure_stops_slots_and_deregisters: PATCH body" grep -qxF \
   'PATCH https://api.github.com/orgs/nightowlstudiollc/actions/variables/NOS_RUNNER {"name":"NOS_RUNNER","value":"ubuntu-latest","visibility":"private"}' \
   "${S}/requests.log"
-check_eq "selfcheck_failure_stops_slots_and_deregisters: one alert" 1 count . "${S}/ntfy.log"
-check "selfcheck_failure_stops_slots_and_deregisters: alert URL" grep -q '^https://ntfy.sh/stubtopic ' "${S}/ntfy.log"
+check_eq "failover_sends_nothing: no push (N3 removed)" 0 count . "${S}/ntfy.log"
+check "failover_sends_nothing: ALERT class=none log line" grep -q 'supervisor: ALERT class=none pool=nos kind=failover$' "${S}/sup.err"
 check "selfcheck_failure_stops_slots_and_deregisters: busy checked" grep -qE '^GET .*/orgs/nightowlstudiollc/actions/runners/101 ' "${S}/requests.log"
 check "selfcheck_failure_stops_slots_and_deregisters: idle slot 1 stopped" grep -qE '^stop mimolette-1-[0-9]+$' "${S}/container.argv"
 check_not "selfcheck_failure_stops_slots_and_deregisters: busy slot 2 left" grep -qE '^stop mimolette-2-' "${S}/container.argv"
@@ -296,7 +330,7 @@ patch_at="$(grep -n '^curl PATCH .*/variables/NOS_RUNNER' "${S}/order.log" | hea
 stop_at="$(grep -n '^container stop mimolette-1-' "${S}/order.log" | head -n 1 | cut -d: -f1)"
 check "selfcheck_failure_stops_slots_and_deregisters: variable set before idle stop" test "${patch_at:-999}" -lt "${stop_at:-0}"
 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
-check_eq "selfcheck_failure_stops_slots_and_deregisters: still one alert" 1 count . "${S}/ntfy.log"
+check_eq "selfcheck_failure_stops_slots_and_deregisters: still no push" 0 count . "${S}/ntfy.log"
 check_eq "selfcheck_failure_stops_slots_and_deregisters: one variable write" \
   1 count '^(PATCH|POST) .*/actions/variables' "${S}/requests.log"
 STUB_DF_AVAIL_KB=$((20 * GB)) sup once
@@ -345,14 +379,17 @@ check "variable_missing_uses_post: POST made" grep -qxF \
   'POST https://api.github.com/orgs/nightowlstudiollc/actions/variables {"name":"NOS_RUNNER","value":"ubuntu-latest","visibility":"private"}' \
   "${S}/requests.log"
 check_eq "variable_missing_uses_post: variable is ubuntu-latest" ubuntu-latest cat "${S}/var.value"
-check_eq "variable_missing_uses_post: one alert" 1 count . "${S}/ntfy.log"
+check_eq "variable_missing_uses_post: no push" 0 count . "${S}/ntfy.log"
 
 echo "-- no_ntfy_topic_warns"
 reset
 NTFY_TOPIC='' STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+age_incident 3700
+NTFY_TOPIC='' STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
 check_eq "no_ntfy_topic_warns: variable still written" ubuntu-latest cat "${S}/var.value"
 check_eq "no_ntfy_topic_warns: no ntfy call" 0 count . "${S}/ntfy.log"
 check "no_ntfy_topic_warns: stderr warning" grep -q 'NTFY_TOPIC' "${S}/sup.err"
+check "no_ntfy_topic_warns: an unsent page leaves paged=0" grep -qx 'paged=0' "${S}/state/incident"
 
 # bg_run [ENV=VAL...]: start `supervisor.sh run` in the background; sets pid.
 bg_run() {
@@ -402,7 +439,8 @@ end_pid TERM
 check "sigterm_sets_ubuntu_then_exits: exited within 15 s" test "${exited}" -eq 0
 check "sigterm_sets_ubuntu_then_exits: exit 0" test "${rc}" -eq 0
 check_eq "sigterm_sets_ubuntu_then_exits: variable is ubuntu-latest" ubuntu-latest cat "${S}/var.value"
-check_eq "sigterm_sets_ubuntu_then_exits: one alert" 1 count . "${S}/ntfy.log"
+check_eq "sigterm_sets_ubuntu_then_exits: no push" 0 count . "${S}/ntfy.log"
+check "sigterm_sets_ubuntu_then_exits: ALERT class=none log line" grep -q 'supervisor: ALERT class=none pool=nos kind=failover$' "${S}/sup.err"
 check_eq "sigterm_sets_ubuntu_then_exits: idle slots stopped" 2 count '^stop mimolette-' "${S}/container.argv"
 
 echo "-- planned_stop_keeps_variable"
@@ -427,7 +465,7 @@ for marker in 1000 garbage; do
   mkdir -p "${S}/state" && echo "${marker}" >"${S}/state/planned-stop"
   end_pid TERM
   check_eq "planned_stop_stale_or_bad_fails_over (${marker}): variable is ubuntu-latest" ubuntu-latest cat "${S}/var.value"
-  check_eq "planned_stop_stale_or_bad_fails_over (${marker}): one alert" 1 count . "${S}/ntfy.log"
+  check_eq "planned_stop_stale_or_bad_fails_over (${marker}): no push" 0 count . "${S}/ntfy.log"
   check_not "planned_stop_stale_or_bad_fails_over (${marker}): marker removed" test -e "${S}/state/planned-stop"
 done
 
@@ -607,7 +645,8 @@ while [[ "${passes}" -lt 4 && "${i}" -lt 150 ]]; do
 done
 end_pid TERM
 check "subnet_alert_not_repeated_in_run_loop: several passes ran" test "${passes}" -ge 4
-check_eq "subnet_alert_not_repeated_in_run_loop: one subnet alert" 1 count 'subnet-bad' "${S}/ntfy.log"
+check_eq "subnet_alert_not_repeated_in_run_loop: no push inside the hour" 0 count . "${S}/ntfy.log"
+check_eq "subnet_alert_not_repeated_in_run_loop: one incident opened" 1 count 'incident opened' "${S}/sup.err"
 
 echo "-- hup_exits_without_failover"
 reset
@@ -636,6 +675,8 @@ check_eq "hup_mid_pass: variable untouched" mimolette cat "${S}/var.value"
 echo "-- ntfy_topic_not_in_argv"
 reset
 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+age_incident 3700
+STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
 check_eq "ntfy_topic_not_in_argv: alert sent" 1 count . "${S}/ntfy.log"
 check_not "ntfy_topic_not_in_argv: topic absent from curl argv" grep -q stubtopic "${S}/curl.argv"
 check "ntfy_topic_not_in_argv: curl reads its config from stdin" grep -q -- '-K -' "${S}/curl.argv"
@@ -657,14 +698,16 @@ sup once
 echo 102 >"${S}/busy"
 STUB_VM_IP=10.0.5.2/24 sup once || true
 check_eq "vm_ip_outside_subnet_is_pf_failure: variable is ubuntu-latest" ubuntu-latest cat "${S}/var.value"
+check_eq "vm_ip_outside_subnet_is_pf_failure: no immediate push" 0 count . "${S}/ntfy.log"
+check "vm_ip_outside_subnet_is_pf_failure: ALERT class=none log line" grep -q 'supervisor: ALERT class=none pool=nos kind=subnet-marker$' "${S}/sup.err"
 check "vm_ip_outside_subnet_is_pf_failure: idle slot 1 stopped" grep -qE '^stop mimolette-1-' "${S}/container.argv"
 check "vm_ip_outside_subnet_is_pf_failure: busy slot 2 stopped too" grep -qE '^stop mimolette-2-' "${S}/container.argv"
 check "vm_ip_outside_subnet_is_pf_failure: logged with the IP" grep -q '10.0.5.2/24' "${S}/sup.err"
-check "vm_ip_outside_subnet_is_pf_failure: alert names the subnet" grep -q '192.168.64.0/24' "${S}/ntfy.log"
+check "vm_ip_outside_subnet_is_pf_failure: log names the subnet" grep -q '192.168.64.0/24' "${S}/sup.err"
 check "vm_ip_outside_subnet_is_pf_failure: marker kept" test -f "${S}/state/subnet-bad"
 sup once || true
 check_eq "vm_ip_outside_subnet_is_pf_failure: marker blocks new VMs" 2 runs
-check_eq "vm_ip_outside_subnet_is_pf_failure: failover alert plus one subnet alert, no repeat" 2 count . "${S}/ntfy.log"
+check_eq "vm_ip_outside_subnet_is_pf_failure: still no push" 0 count . "${S}/ntfy.log"
 /bin/rm -f "${S}/state/subnet-bad"
 sup once
 check_eq "vm_ip_outside_subnet_is_pf_failure: starts again once the marker is removed" 4 runs
@@ -672,10 +715,13 @@ check_eq "vm_ip_outside_subnet_is_pf_failure: starts again once the marker is re
 reset ubuntu-latest
 sup once
 STUB_VM_IP=10.0.5.2/24 sup once || true
-check_eq "vm_ip_outside_subnet_alerts_when_already_ubuntu: one alert" 1 count . "${S}/ntfy.log"
-check "vm_ip_outside_subnet_alerts_when_already_ubuntu: names the marker" grep -q 'subnet-bad' "${S}/ntfy.log"
+check_eq "subnet_marker_waits_the_hour: no push" 0 count . "${S}/ntfy.log"
+age_incident 3700
 sup once || true
-check_eq "vm_ip_outside_subnet_alerts_when_already_ubuntu: not repeated" 1 count . "${S}/ntfy.log"
+check_eq "subnet_marker_waits_the_hour: one page after 1 hour" 1 count . "${S}/ntfy.log"
+check "subnet_marker_waits_the_hour: L-NETWORK ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-NETWORK$' "${S}/sup.err"
+sup once || true
+check_eq "subnet_marker_waits_the_hour: not repeated" 1 count . "${S}/ntfy.log"
 
 echo "-- vm_ip_rules"
 reset
@@ -697,17 +743,17 @@ sup once
 STUB_LS_HEADER="ID IMAGE OS ARCH STATE ADDR CPUS MEMORY STARTED" sup once || true
 check_eq "vm_ip_rules: a header with no IP column fails closed" ubuntu-latest cat "${S}/var.value"
 check "vm_ip_rules: no IP column stops the VMs" grep -qE '^stop mimolette-1-' "${S}/container.argv"
-check "vm_ip_rules: no IP column has its own reason" grep -q "has no IP column" "${S}/ntfy.log"
+check "vm_ip_rules: no IP column has its own reason" grep -q "has no IP column" "${S}/sup.err"
 
 echo "-- three_failed_slot_starts_is_selfcheck_failure"
 reset
 STUB_RUN_FAIL=1 sup once || true
 STUB_RUN_FAIL=1 sup once || true
 check_eq "three_failed_slot_starts_is_selfcheck_failure: two failures do not switch" mimolette cat "${S}/var.value"
-check_eq "three_failed_slot_starts_is_selfcheck_failure: no alert after two" 0 count . "${S}/ntfy.log"
+check_eq "three_failed_slot_starts_is_selfcheck_failure: no push after two" 0 count . "${S}/ntfy.log"
 STUB_RUN_FAIL=1 sup once || true
 check_eq "three_failed_slot_starts_is_selfcheck_failure: third failure switches" ubuntu-latest cat "${S}/var.value"
-check_eq "three_failed_slot_starts_is_selfcheck_failure: one alert" 1 count . "${S}/ntfy.log"
+check_eq "three_failed_slot_starts_is_selfcheck_failure: no push inside the hour" 0 count . "${S}/ntfy.log"
 check_eq "three_failed_slot_starts_is_selfcheck_failure: failed runners deleted" \
   6 count '^DELETE .*/actions/runners/' "${S}/requests.log"
 left=0
@@ -768,9 +814,9 @@ check "apiserver_down_deregisters_idle_runners: idle runner 101 deleted" grep -q
 check_not "apiserver_down_deregisters_idle_runners: busy runner 102 kept" grep -qE '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
 check "apiserver_down_deregisters_idle_runners: slot 1 VM name kept" grep -qE '^name=mimolette-1-' "${S}/state/slot-1"
 check "apiserver_down_deregisters_idle_runners: slot 2 VM name kept" grep -qE '^name=mimolette-2-' "${S}/state/slot-2"
-check_eq "apiserver_down_deregisters_idle_runners: one alert" 1 count . "${S}/ntfy.log"
+check_eq "apiserver_down_deregisters_idle_runners: no push inside the hour" 0 count . "${S}/ntfy.log"
 STUB_LS_FAIL=1 STUB_STOP_FAIL=1 sup once || true
-check_eq "apiserver_down_deregisters_idle_runners: second down pass sends no alert" 1 count . "${S}/ntfy.log"
+check_eq "apiserver_down_deregisters_idle_runners: second down pass sends no push" 0 count . "${S}/ntfy.log"
 check_eq "apiserver_down_deregisters_idle_runners: no VM started while down" 2 runs
 stops="$(count '^stop mimolette-1-' "${S}/container.argv")"
 sup once || true
@@ -838,25 +884,34 @@ STUB_TOKEN_FAIL=1 sup once || true
 check "pf_stale_stops_all_without_token: slot 1 stopped" grep -qE '^stop mimolette-1-' "${S}/container.argv"
 check "pf_stale_stops_all_without_token: busy slot 2 stopped too" grep -qE '^stop mimolette-2-' "${S}/container.argv"
 check_eq "pf_stale_stops_all_without_token: no variable write without a token" mimolette cat "${S}/var.value"
-check_eq "pf_stale_stops_all_without_token: token failure alerted" 1 count 'token' "${S}/ntfy.log"
+check_eq "pf_stale_stops_all_without_token: no immediate push" 0 count . "${S}/ntfy.log"
+check "pf_stale_stops_all_without_token: the self-check cause is named, not the key" grep -qx 'cause=firewall' "${S}/state/incident"
 sup once || true
 check_eq "pf_stale_stops_all_without_token: retry sets ubuntu-latest" ubuntu-latest cat "${S}/var.value"
 check "pf_stale_stops_all_without_token: retry deletes runner 101" grep -qE '^DELETE .*/actions/runners/101 ' "${S}/requests.log"
 check "pf_stale_stops_all_without_token: retry deletes runner 102" grep -qE '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
 check_eq "pf_stale_stops_all_without_token: no VM started" 2 runs
 
-echo "-- token_failure_alerts_once"
+echo "-- token_failure_pages_after_the_hour"
 reset
 STUB_TOKEN_FAIL=1 sup once || true
 STUB_TOKEN_FAIL=1 sup once || true
-check_eq "token_failure_alerts_once: one alert" 1 count . "${S}/ntfy.log"
-check_eq "token_failure_alerts_once: no VM started" 0 runs
+check_eq "token_failure_pages_after_the_hour: no push inside the hour" 0 count . "${S}/ntfy.log"
+check "token_failure_pages_after_the_hour: cause key" grep -qx 'cause=key' "${S}/state/incident"
+check_eq "token_failure_pages_after_the_hour: no VM started" 0 runs
+age_incident 3700
+STUB_TOKEN_FAIL=1 sup once || true
+STUB_TOKEN_FAIL=1 sup once || true
+check_eq "token_failure_pages_after_the_hour: one page" 1 count . "${S}/ntfy.log"
+check_eq "token_failure_pages_after_the_hour: priority 4" 4 cat "${S}/ntfy.prio"
+check "token_failure_pages_after_the_hour: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-KEY$' "${S}/sup.err"
 sup once
-check_eq "token_failure_alerts_once: recovers" 2 runs
-check_eq "token_failure_alerts_once: recovery alert" 2 count . "${S}/ntfy.log"
-check "token_failure_alerts_once: recovery alert text" grep -q 'mint GitHub App tokens again' "${S}/ntfy.log"
+check_eq "token_failure_pages_after_the_hour: recovers" 2 runs
+check_eq "token_failure_pages_after_the_hour: L-OK follows" 2 count . "${S}/ntfy.log"
+check_eq "token_failure_pages_after_the_hour: L-OK is quiet" 2 sed -n 2p "${S}/ntfy.prio"
+check "token_failure_pages_after_the_hour: L-OK ALERT log line" grep -q 'supervisor: ALERT class=quiet pool=nos kind=L-OK$' "${S}/sup.err"
 sup once
-check_eq "token_failure_alerts_once: no further alert" 2 count . "${S}/ntfy.log"
+check_eq "token_failure_pages_after_the_hour: no further push" 2 count . "${S}/ntfy.log"
 
 echo "-- github_side_jitconfig_errors_are_not_failed_starts"
 for code in 503 429; do
@@ -926,7 +981,9 @@ reset
 sup test-alert
 check_eq "test_alert_sends_one_alert_and_touches_nothing: exit 0" 0 echo $?
 check_eq "test_alert_sends_one_alert_and_touches_nothing: one alert" 1 count . "${S}/ntfy.log"
-check "test_alert_sends_one_alert_and_touches_nothing: drill text" grep -q 'NOS runner drill: supervisor alert path' "${S}/ntfy.log"
+check_eq "test_alert_is_quiet: priority 2" 2 cat "${S}/ntfy.prio"
+check "test_alert_is_quiet: ALERT log line" grep -q 'supervisor: ALERT class=quiet pool=nos kind=drill$' "${S}/sup.err"
+check "test_alert_sends_one_alert_and_touches_nothing: drill text" grep -q 'NOS Linux runners drill: supervisor alert path' "${S}/ntfy.log"
 check_not "test_alert_sends_one_alert_and_touches_nothing: no GitHub call" test -s "${S}/requests.log"
 check_not "test_alert_sends_one_alert_and_touches_nothing: no container call" test -s "${S}/container.argv"
 check_not "test_alert_sends_one_alert_and_touches_nothing: no slot state" test -e "${S}/state"
@@ -962,5 +1019,258 @@ img="$(
   echo "${NOS_IMAGE}"
 )"
 check "image_tag_from_containerfile" grep -qE '^nos-runner:2\.338\.2-[0-9a-f]{12}$' <<<"${img}"
+
+echo "-- test_alert_page_form"
+reset
+sup test-alert page
+check_eq "test_alert_page_form: exit 0" 0 echo $?
+check_eq "test_alert_page_form: priority 4" 4 cat "${S}/ntfy.prio"
+check "test_alert_page_form: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=drill-page$' "${S}/sup.err"
+check "test_alert_page_form: says it is a test" grep -q 'drill (page)' "${S}/ntfy.log"
+check_not "test_alert_page_form: no GitHub call" test -s "${S}/requests.log"
+
+echo "-- variable_write_failure_sends_nothing"
+reset
+STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "variable_write_failure_sends_nothing: variable unchanged" mimolette cat "${S}/var.value"
+check_eq "variable_write_failure_sends_nothing: no push (X1 removed)" 0 count . "${S}/ntfy.log"
+check "variable_write_failure_sends_nothing: ALERT class=none log line" grep -q 'supervisor: ALERT class=none pool=nos kind=variable-write$' "${S}/sup.err"
+check_not "variable_write_failure_sends_nothing: no mark file" test -e "${S}/state/variable-write-alerted"
+age_incident 3700
+STUB_PATCH_FAIL=1 STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "variable_write_failure_sends_nothing: the 1-hour page names the self-check cause" 1 count . "${S}/ntfy.msg"
+check "variable_write_failure_sends_nothing: that page is L-DISK" grep -q 'supervisor: ALERT class=page pool=nos kind=L-DISK$' "${S}/sup.err"
+
+echo "-- page_refused_is_retried"
+reset
+STUB_LS_FAIL=1 sup once || true
+age_incident 3700
+STUB_NTFY_FAIL=1 STUB_LS_FAIL=1 sup once || true
+check_eq "page_refused_is_retried: refused page was tried" 1 count . "${S}/ntfy.log"
+check "page_refused_is_retried: refused page leaves paged=0" grep -qx 'paged=0' "${S}/state/incident"
+STUB_LS_FAIL=1 sup once || true
+check_eq "page_refused_is_retried: accepted page follows" 2 count . "${S}/ntfy.log"
+check "page_refused_is_retried: accepted page sets paged=1" grep -qx 'paged=1' "${S}/state/incident"
+STUB_LS_FAIL=1 sup once || true
+check_eq "page_refused_is_retried: silent after an accepted page" 2 count . "${S}/ntfy.log"
+
+# --- alert rules v2: the 1-hour clock (docs/superpowers/specs/2026-12-01-runner-alert-rules-v2.md)
+
+L_CONTAINER="NOS Linux runners: Apple's container service does not answer, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE run: container system start"
+L_OK="NOS Linux runners: fixed. Runners start again."
+
+echo "-- acceptance_container_down_59_minutes_sends_nothing"
+reset
+sup once
+STUB_LS_FAIL=1 sup once || true
+check "acceptance 59 min: incident opened" test -f "${S}/state/incident"
+age_incident 3540
+STUB_LS_FAIL=1 sup once || true
+check_eq "acceptance 59 min: no push while down" 0 count . "${S}/ntfy.log"
+sup once
+check_eq "acceptance 59 min: no push after it answers again" 0 count . "${S}/ntfy.log"
+check_not "acceptance 59 min: the good pass ends the incident" test -e "${S}/state/incident"
+check "acceptance 59 min: logged as ended before its page" grep -q 'no page was delivered' "${S}/sup.err"
+
+echo "-- acceptance_container_down_61_minutes_pages_once"
+reset
+sup once
+STUB_LS_FAIL=1 sup once || true
+age_incident 3660
+STUB_LS_FAIL=1 sup once || true
+STUB_LS_FAIL=1 sup once || true
+check_eq "acceptance 61 min: exactly one push" 1 count . "${S}/ntfy.log"
+check "acceptance 61 min: the L-CONTAINER text" grep -qxF -- "${L_CONTAINER}" "${S}/ntfy.msg"
+check_eq "acceptance 61 min: Click link" "${LINK}#10-the-container-service-does-not-answer" cat "${S}/ntfy.click"
+check_eq "acceptance 61 min: priority 4" 4 cat "${S}/ntfy.prio"
+check "acceptance 61 min: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-CONTAINER$' "${S}/sup.err"
+sup once
+check_eq "acceptance 61 min: a good pass sends one more push" 2 count . "${S}/ntfy.log"
+check_eq "acceptance 61 min: it is L-OK" "${L_OK}" sed -n 2p "${S}/ntfy.msg"
+check_eq "acceptance 61 min: L-OK priority 2" 2 sed -n 2p "${S}/ntfy.prio"
+check_eq "acceptance 61 min: L-OK has no Click link" none sed -n 2p "${S}/ntfy.click"
+sup once
+check_eq "acceptance 61 min: nothing more" 2 count . "${S}/ntfy.log"
+
+echo "-- acceptance_restart_keeps_the_clock"
+reset
+bg_run NOS_INTERVAL=1 STUB_LS_FAIL=1
+i=0
+while [[ ! -f "${S}/state/incident" && "${i}" -lt 100 ]]; do
+  sleep 0.1
+  ((i += 1))
+done
+since0="$(inc_since)"
+end_pid HUP
+check "acceptance restart: incident opened before the restart" test -n "${since0}"
+sleep 1.2
+for sig in HUP TERM; do
+  passes="$(count '^ls' "${S}/container.argv")"
+  bg_run NOS_INTERVAL=1 STUB_LS_FAIL=1
+  i=0
+  while [[ "$(count '^ls' "${S}/container.argv")" -le "${passes}" && "${i}" -lt 100 ]]; do
+    sleep 0.1
+    ((i += 1))
+  done
+  sleep 0.3
+  end_pid "${sig}"
+  check_eq "acceptance restart (${sig}): the clock kept its start" "${since0}" inc_since
+done
+check_eq "acceptance restart: one incident opened in all" 1 count 'incident opened' "${S}/sup.err"
+check_eq "acceptance restart: no push" 0 count . "${S}/ntfy.log"
+
+echo "-- change_of_cause_keeps_the_clock"
+reset
+sup once
+STUB_LS_FAIL=1 sup once || true
+age_incident 3000
+since0="$(inc_since)"
+STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "change_of_cause_keeps_the_clock: start kept" "${since0}" inc_since
+check "change_of_cause_keeps_the_clock: latest cause stored" grep -qx 'cause=disk' "${S}/state/incident"
+age_incident 3700
+STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "change_of_cause_keeps_the_clock: one page" 1 count . "${S}/ntfy.log"
+check "change_of_cause_keeps_the_clock: names the latest cause" grep -q 'supervisor: ALERT class=page pool=nos kind=L-DISK$' "${S}/sup.err"
+
+echo "-- failed_starts_keep_the_clock"
+reset
+STUB_RUN_FAIL=1 sup once || true
+since0="$(inc_since)"
+check "failed_starts_keep_the_clock: one failed start opens the incident" test -n "${since0}"
+check "failed_starts_keep_the_clock: cause start" grep -qx 'cause=start' "${S}/state/incident"
+for _ in 1 2 3 4 5; do STUB_RUN_FAIL=1 sup once || true; done
+check_eq "failed_starts_keep_the_clock: the failover reset of fails= does not end it" "${since0}" inc_since
+age_incident 3700
+STUB_RUN_FAIL=1 sup once || true
+check_eq "failed_starts_keep_the_clock: one page" 1 count . "${S}/ntfy.log"
+check "failed_starts_keep_the_clock: L-START" grep -q 'supervisor: ALERT class=page pool=nos kind=L-START$' "${S}/sup.err"
+
+echo "-- github_side_error_is_neutral"
+reset
+STUB_LS_FAIL=1 sup once || true
+since0="$(inc_since)"
+STUB_JIT_CODE=503 sup once || true
+check_eq "github_side_error_is_neutral: the incident stays open" "${since0}" inc_since
+sup once
+check_not "github_side_error_is_neutral: a good pass ends it" test -e "${S}/state/incident"
+
+echo "-- each cause pages its own text and link"
+# page_case CAUSE KIND ANCHOR TEXT SETUP...: open an incident with SETUP, age it past the hour, check the one page.
+page_case() {
+  local cause="$1" kind="$2" anchor="$3" text="$4"
+  shift 4
+  reset
+  # A VM must run before its address can be wrong; every other cause starts from an empty pool.
+  if [[ "${cause}" == network ]]; then sup once; fi
+  env "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true
+  age_incident 3700
+  env "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true
+  check_eq "page ${kind}: one push" 1 count . "${S}/ntfy.log"
+  check "page ${kind}: cause ${cause}" grep -qx "cause=${cause}" "${S}/state/incident"
+  check "page ${kind}: text" grep -qxF -- "${text}" "${S}/ntfy.msg"
+  check_eq "page ${kind}: Click link" "${LINK}#${anchor}" cat "${S}/ntfy.click"
+  check_eq "page ${kind}: priority 4" 4 cat "${S}/ntfy.prio"
+  check "page ${kind}: ALERT log line" grep -q "supervisor: ALERT class=page pool=nos kind=${kind}$" "${S}/sup.err"
+}
+page_case firewall L-FIREWALL 9-logs \
+  "NOS Linux runners: the firewall guard that keeps job VMs off the home network is not confirmed, so no runner starts. Jobs move to GitHub-hosted runners. Read the guard log." \
+  NOS_PF_OK_FILE="${S}/no-such-pf.ok"
+page_case container L-CONTAINER 10-the-container-service-does-not-answer "${L_CONTAINER}" STUB_LS_FAIL=1
+page_case network L-NETWORK 11-a-job-vm-is-on-the-wrong-network \
+  "NOS Linux runners: a job VM got an address outside the guarded network, so starts are blocked until you clear it. Jobs move to GitHub-hosted runners. Follow the runbook." \
+  STUB_VM_IP=10.0.5.2/24
+page_case image L-IMAGE 5-updates \
+  "NOS Linux runners: the runner image is missing, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE run: /bin/bash ~/.local/share/dev-env/scripts/nos-runner/install.sh" \
+  STUB_IMAGE_MISSING=1
+page_case disk L-DISK 12-disk-low \
+  "NOS Linux runners: MIMOLETTE's disk is below 20 GB free or did not answer, so no runner starts. Jobs move to GitHub-hosted runners. Free disk space." \
+  STUB_DF_AVAIL_KB=$((19 * GB))
+page_case key L-KEY 2-store-the-supervisor-key-in-the-keychain \
+  "NOS Linux runners: the supervisor cannot sign in to GitHub, so no runner starts. Jobs move to GitHub-hosted runners. Check its key in the Keychain." \
+  STUB_TOKEN_FAIL=1
+page_case start L-START 9-logs \
+  "NOS Linux runners: new runners keep failing to start. Jobs move to GitHub-hosted runners. Read the log: tail -n 100 ~/Library/Logs/nos-runner.log" \
+  STUB_RUN_FAIL=1
+
+echo "-- old_or_bad_incident_state_loads_with_defaults"
+reset
+mkdir -p "${S}/state"
+printf 'since=%s\n' "$(($(date +%s) - 3700))" >"${S}/state/incident"
+STUB_LS_FAIL=1 sup once || true
+check_eq "old state without paged=: pages as not yet paged" 1 count . "${S}/ntfy.log"
+reset
+mkdir -p "${S}/state"
+printf 'since=garbage\npaged=yes\n' >"${S}/state/incident"
+STUB_LS_FAIL=1 sup once || true
+check_eq "garbled state: starts a new clock, no push" 0 count . "${S}/ntfy.log"
+check "garbled state: since rewritten as a number" grep -qE '^since=[0-9]+$' "${S}/state/incident"
+reset
+mkdir -p "${S}/state"
+printf 'since=%s\n' "$(($(date +%s) - 100))" >"${S}/state/incident"
+sup once
+check_eq "old state, good pass: no L-OK without paged=1" 0 count . "${S}/ntfy.log"
+reset
+mkdir -p "${S}/state"
+: >"${S}/state/token-alerted"
+: >"${S}/state/subnet-alerted"
+: >"${S}/state/variable-write-alerted"
+bg_run
+wait_runs 2
+end_pid HUP
+check_not "run removes the obsolete token-alerted mark" test -e "${S}/state/token-alerted"
+check_not "run removes the obsolete subnet-alerted mark" test -e "${S}/state/subnet-alerted"
+check_not "run removes the obsolete variable-write-alerted mark" test -e "${S}/state/variable-write-alerted"
+
+# --- A8: the supervisor reloads the updater's job when install.sh (run by the updater) leaves the marker.
+UPD_MARK_REL="state/pending/load-com.nightowlstudio.nos-runner-update"
+UID_NOW="$(id -u)"
+mark_updater() { mkdir -p "${S}/state/pending" && : >"${S}/${UPD_MARK_REL}"; }
+
+echo "-- reload_updater_on_marker"
+reset
+mark_updater
+STUB_LC_LOADED_PRINTS=3 sup once
+check "reload_updater_on_marker: bootout of the updater" grep -qx "bootout gui/${UID_NOW}/com.nightowlstudio.nos-runner-update" "${S}/launchctl.argv"
+check_eq "reload_updater_on_marker: polled until gone" 4 count '^print gui/[0-9]+/com.nightowlstudio.nos-runner-update$' "${S}/launchctl.argv"
+check_eq "reload_updater_on_marker: slept between polls" 3 count . "${S}/sleep.argv"
+check "reload_updater_on_marker: bootstrap of the updater plist" \
+  grep -qx "bootstrap gui/${UID_NOW} ${HOME}/Library/LaunchAgents/com.nightowlstudio.nos-runner-update.plist" "${S}/launchctl.argv"
+check_eq "reload_updater_on_marker: bootstrap is last" bootstrap sh -c "tail -n 1 '${S}/launchctl.argv' | cut -d' ' -f1"
+check_not "reload_updater_on_marker: marker removed" test -e "${S}/${UPD_MARK_REL}"
+check_not "reload_updater_on_marker: never its own job" grep -qE 'com\.nightowlstudio\.nos-runner( |$)' "${S}/launchctl.argv"
+check_eq "reload_updater_on_marker: no push" 0 count . "${S}/ntfy.log"
+check_eq "reload_updater_on_marker: slots still tended" 2 runs
+check_not "reload_updater_on_marker: a good pass" test -e "${S}/state/incident"
+: >"${S}/launchctl.argv"
+sup once
+check_not "reload_updater_on_marker: no marker, no launchctl call" test -s "${S}/launchctl.argv"
+
+echo "-- reload_updater_failure_counts_for_the_clock"
+reset
+mark_updater
+STUB_LC_BOOTSTRAP_FAIL=1 sup once || true
+check "reload failure: marker kept" test -e "${S}/${UPD_MARK_REL}"
+check "reload failure: logged" grep -q 'cannot reload com.nightowlstudio.nos-runner-update' "${S}/sup.err"
+check "reload failure: a failed pass with cause start" grep -qx 'cause=start' "${S}/state/incident"
+check_eq "reload failure: slots still tended" 2 runs
+check_eq "reload failure: no push inside the hour" 0 count . "${S}/ntfy.log"
+age_incident 3700
+STUB_LC_BOOTSTRAP_FAIL=1 sup once || true
+check_eq "reload failure: one page after the hour" 1 count . "${S}/ntfy.log"
+check "reload failure: L-START text" grep -qxF -- \
+  "NOS Linux runners: new runners keep failing to start. Jobs move to GitHub-hosted runners. Read the log: tail -n 100 ~/Library/Logs/nos-runner.log" \
+  "${S}/ntfy.msg"
+sup once
+check_not "reload failure: a good reload removes the marker" test -e "${S}/${UPD_MARK_REL}"
+check_eq "reload failure: then L-OK" 2 count . "${S}/ntfy.log"
+check_not "reload failure: never its own job" grep -qE 'com\.nightowlstudio\.nos-runner( |$)' "${S}/launchctl.argv"
+
+echo "-- reload_wait_is_bounded"
+reset
+mark_updater
+STUB_LC_LOADED_PRINTS=100000 NOS_RELOAD_WAIT_S=5 sup once
+check_eq "reload_wait_is_bounded: at most NOS_RELOAD_WAIT_S polls" 5 count '^print ' "${S}/launchctl.argv"
+check "reload_wait_is_bounded: still tries bootstrap" grep -q '^bootstrap ' "${S}/launchctl.argv"
 
 exit "${fail}"

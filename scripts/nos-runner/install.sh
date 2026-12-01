@@ -10,12 +10,10 @@ LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-launchctl}"
 CP_BIN="${CP_BIN:-cp}"
 MV_BIN="${MV_BIN:-mv}"
 RM_BIN="${RM_BIN:-rm}"
-CURL_BIN="${CURL_BIN:-curl}"
 SLEEP_BIN="${SLEEP_BIN:-sleep}"
 if [[ -z "${CONTAINER_BIN:-}" ]]; then
   if [[ -x /opt/homebrew/bin/container ]]; then CONTAINER_BIN=/opt/homebrew/bin/container; else CONTAINER_BIN=container; fi
 fi
-NTFY_BASE="${NTFY_BASE:-https://ntfy.sh}"
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIBEXEC="${HOME}/.local/libexec/nos-runner"
 AGENTS="${HOME}/Library/LaunchAgents"
@@ -138,15 +136,6 @@ domain="gui/${uid}"
 
 rc=0
 sup_booted=0
-# updater_changed: log it and send one ntfy (the plist now matches, so the next run stays quiet).
-updater_changed() {
-  local msg="nos-runner: updater plist changed; run install.sh by hand"
-  echo "install: ${msg}" >&2
-  if [[ -n "${topic}" ]]; then
-    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${topic}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "${msg}" >/dev/null 2>&1 ||
-      echo "install: ntfy delivery failed" >&2
-  fi
-}
 # wait_gone LABEL: bootout returns while the job drains; an early bootstrap fails with 5. Waits up to the exit timeout + 30 s.
 wait_gone() {
   local i
@@ -180,10 +169,13 @@ for label in "${SUP_LABEL}" "${UPD_LABEL}"; do
   # put_file sets the mode only on a change; repair drift on an unchanged plist.
   chmod 0600 "${AGENTS}/${label}.plist" || die "cannot chmod ${AGENTS}/${label}.plist"
   if [[ "${label}" == "${UPD_LABEL}" && "${NOS_FROM_UPDATER:-}" == 1 ]]; then
-    # Booting the updater out from inside its own job kills this script. The marker makes a manual run load it.
+    # Booting the updater out from inside its own job kills this script. The supervisor (another job) reloads it.
+
+    # It sees this marker on its next pass. A hand-run of install.sh loads it too.
     if [[ "${PUT}" == 1 ]]; then
       : >"${PENDING}/load-${label}"
-      updater_changed
+      echo "install: updater plist changed; the supervisor reloads the updater job on its next pass" >&2
+      echo "install: ALERT class=none pool=nos kind=updater-plist" >&2
     fi
     continue
   fi
