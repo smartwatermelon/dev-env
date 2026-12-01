@@ -11,6 +11,7 @@ INSTALL_BIN="${INSTALL_BIN:-install}"
 RM_BIN="${RM_BIN:-rm}"
 GIT_BIN="${GIT_BIN:-git}"
 SLEEP_BIN="${SLEEP_BIN:-sleep}"
+CMP_BIN="${CMP_BIN:-cmp}"
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIBEXEC="${HOME}/.local/libexec/swm-macos-runner"
 AGENTS="${HOME}/Library/LaunchAgents"
@@ -19,6 +20,9 @@ LABEL="com.smartwatermelon.swm-macos-runner"
 PLIST="${AGENTS}/${LABEL}.plist"
 UPD_LABEL="com.smartwatermelon.swm-macos-runner-update"
 UPD_PLIST="${AGENTS}/${UPD_LABEL}.plist"
+state_dir="${SWM_STATE_DIR:-${HOME}/.local/state/swm-macos-runner}"
+# The supervisor reloads the updater's job when it finds this (A8); a run from the updater cannot.
+RELOAD_MARK="${state_dir}/updater-reload"
 # Matches ExitTimeOut in the plist (300 s); bootout returns while the job drains.
 EXIT_TIMEOUT=300
 
@@ -55,7 +59,7 @@ else
   echo "install: warning: no NTFY_TOPIC in ${ENV_FILE}; alerts will not be sent" >&2
 fi
 
-# The updater plist gets the topic (its alerts) and only SWM_UPDATE_PENDING_ALERT_S of the knobs below.
+# The updater plist gets the topic (its alerts), none of the knobs below.
 upd_env="${ntfy_env}"
 
 # SWM_<NAME>_S=<secs> env-file lines go into the plist; other SWM_ lines are refused.
@@ -70,8 +74,6 @@ if [[ -f "${ENV_FILE}" ]]; then
     knob_keys="${knob_keys}${BASH_REMATCH[1]} "
     knob_xml="$(printf '    <key>%s</key>\n    <string>%s</string>' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")"
     ntfy_env="${ntfy_env:+${ntfy_env}$'\n'}${knob_xml}"
-    # The one knob update.sh reads: its pending-update alert age.
-    if [[ "${BASH_REMATCH[1]}" == SWM_UPDATE_PENDING_ALERT_S ]]; then upd_env="${upd_env:+${upd_env}$'\n'}${knob_xml}"; fi
   done <"${ENV_FILE}"
 fi
 
@@ -102,6 +104,9 @@ render "${HERE}/launchd/${LABEL}.plist" "${rendered}/${LABEL}.plist" || die "can
 if grep -q '@[A-Z_]*@' "${rendered}/${LABEL}.plist"; then die "an unfilled placeholder is left in ${LABEL}.plist"; fi
 render "${HERE}/launchd/${UPD_LABEL}.plist" "${rendered}/${UPD_LABEL}.plist" "${upd_env}" || die "cannot render ${UPD_LABEL}.plist"
 if grep -q '@[A-Z_]*@' "${rendered}/${UPD_LABEL}.plist"; then die "an unfilled placeholder is left in ${UPD_LABEL}.plist"; fi
+# Compared before put overwrites it: a changed (or new) updater plist needs a reload of that job.
+upd_changed=0
+"${CMP_BIN}" -s "${rendered}/${UPD_LABEL}.plist" "${UPD_PLIST}" || upd_changed=1
 
 domain="gui/${uid}"
 # Stop the old job first: bash reads a script as it runs. Bootout returns mid-drain; wait up to 330 s.
@@ -115,6 +120,14 @@ for ((i = 0; i < EXIT_TIMEOUT + 30; i += 1)); do
   "${SLEEP_BIN}" 1
 done
 if [[ "${gone}" != 1 ]]; then echo "install: ${LABEL} still loaded after bootout; trying bootstrap anyway" >&2; fi
+# After the old supervisor is gone (it must not reload the updater mid-install), before any step that can die.
+if [[ "${SWM_FROM_UPDATER:-}" == 1 && "${upd_changed}" == 1 ]]; then
+  if (umask 077 && mkdir -p "${state_dir}" && : >"${RELOAD_MARK}"); then
+    echo "install: ${UPD_LABEL} plist changed; the supervisor reloads that job on its next pass" >&2
+  else
+    echo "install: cannot write ${RELOAD_MARK}; run install.sh by hand to reload ${UPD_LABEL}" >&2
+  fi
+fi
 
 # Everything the supervisor runs lives on the internal disk: launchd hits a hidden TCC prompt under /Volumes.
 "${INSTALL_BIN}" -d -m 0755 "${LIBEXEC}" "${LIBEXEC}/image" "${LIBEXEC}/guest" "${AGENTS}" "${HOME}/Library/Logs" || die "cannot create install directories"
@@ -136,13 +149,9 @@ put "${rendered}/${UPD_LABEL}.plist" "${UPD_PLIST}" 0600
 "${LAUNCHCTL_BIN}" bootstrap "${domain}" "${PLIST}" || die "launchctl bootstrap failed; rerun install.sh"
 echo "install: ${LABEL} loaded. The first start builds the image (about 15 min)." >&2
 
-# Booting the updater out from inside its own job would kill this script, so the updater run only writes the files.
-if [[ "${SWM_FROM_UPDATER:-}" == 1 ]]; then
-  echo "install: ${UPD_LABEL} not reloaded from the updater; run install.sh by hand if its plist changed" >&2
-  exit 0
-fi
+# Booting the updater out from inside its own job would kill this script; RELOAD_MARK hands the reload to the supervisor.
+if [[ "${SWM_FROM_UPDATER:-}" == 1 ]]; then exit 0; fi
 # Record this version so the updater's first run does not restart the supervisor and cut a build short.
-state_dir="${SWM_STATE_DIR:-${HOME}/.local/state/swm-macos-runner}"
 if rev="$("${GIT_BIN}" -C "${HERE}/../.." log -1 --format=%H -- scripts/swm-macos-runner scripts/nos-runner/github-app.sh 2>/dev/null)" && [[ -n "${rev}" ]]; then
   (umask 077 && mkdir -p "${state_dir}" && printf '%s\n' "${rev}" >"${state_dir}/installed") || echo "install: cannot write ${state_dir}/installed" >&2
 fi
@@ -152,4 +161,6 @@ for ((i = 0; i < 30; i += 1)); do
   "${SLEEP_BIN}" 1
 done
 "${LAUNCHCTL_BIN}" bootstrap "${domain}" "${UPD_PLIST}" || die "launchctl bootstrap of the updater failed; rerun install.sh"
+# This hand run did the reload, so a marker left by an updater run is done.
+"${RM_BIN}" -f "${RELOAD_MARK}"
 echo "install: ${UPD_LABEL} loaded (every 600 s)." >&2
