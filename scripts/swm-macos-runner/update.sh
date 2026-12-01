@@ -1,6 +1,5 @@
 #!/bin/bash
-# Updater LaunchAgent job (every 600 s): update the clone and run install.sh when the runner code changed and no job runs. Always exits 0.
-# After SWM_UPDATE_ALERT_AFTER (default 6) failed passes in a row it sends one ntfy alert, and one more when a pass succeeds again.
+# Updater job (every 600 s): pull; run install.sh on new runner code when no job runs; exits 0. Pages after 24 h not good (A5).
 set -uo pipefail
 unset CDPATH
 
@@ -15,13 +14,14 @@ MARK="${STATE_DIR}/installed"
 SLOT_FILE="${STATE_DIR}/slot"
 # Tells an idle supervisor to hold off starting a VM until this install is done.
 PENDING="${STATE_DIR}/update-pending"
-# Consecutive failed passes, and a marker that the failure alert went out (so later failures stay quiet).
-FAILS="${STATE_DIR}/update-fails"
+# BAD_SINCE: epoch of the first pass that was not good; ALERTED: MU-STALE went out for it.
+BAD_SINCE="${STATE_DIR}/update-bad-since"
 ALERTED="${STATE_DIR}/update-alerted"
-ALERT_AFTER="${SWM_UPDATE_ALERT_AFTER:-6}"
-# PENDING holds the epoch it was first written; one alert once it is older than this, marked by PENDING_ALERTED.
-PENDING_ALERT_S="${SWM_UPDATE_PENDING_ALERT_S:-21600}"
-PENDING_ALERTED="${STATE_DIR}/update-pending-alerted"
+STALE_S="${SWM_UPDATE_STALE_S:-86400}"
+# Left by the v1 updater: a count, and its pending page's marker (a page went out, so an MU-OK is owed).
+OLD_FAILS="${STATE_DIR}/update-fails"
+OLD_PENDING_ALERTED="${STATE_DIR}/update-pending-alerted"
+LINK=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-macos-runner.md#3a-the-updater
 
 log() {
   local ts
@@ -29,19 +29,23 @@ log() {
   printf '%s update: %s\n' "${ts}" "$*" >&2
 }
 
-# notify MSG: always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG. Same contract as notify in lib.sh, which this job does not source.
+# notify PRIO KIND MSG [CLICK]: Priority 4 page, 2 quiet; CLICK: tap-through link. NOTIFY_OK=1 when ntfy took it; logs ALERT.
 notify() {
+  local prio="$1" kind="$2" msg="$3" class=quiet click=()
   NOTIFY_OK=0
+  if [[ -n "${4:-}" ]]; then click=(-H "Click: $4"); fi
+  if [[ "${prio}" -eq 4 ]]; then class=page; fi
+  log "ALERT class=${class} pool=macos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
-    log "warning: NTFY_TOPIC is unset; alert not sent: $1"
+    log "warning: NTFY_TOPIC is unset; alert not sent: ${msg}"
     return 0
   fi
   if [[ ! "${NTFY_TOPIC}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: $1"
+    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: ${msg}"
     return 0
   fi
   # The URL goes to curl on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "$1" >/dev/null 2>&1; then
+  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" ${click[@]+"${click[@]}"} -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
   else
     log "ntfy delivery failed"
@@ -49,62 +53,54 @@ notify() {
   return 0
 }
 
-# pass_failed REASON: count the failed pass; alert once when the count reaches the threshold.
-pass_failed() {
-  local n alert_after="${ALERT_AFTER}"
-  log "$1; will retry"
-  n="$(cat "${FAILS}" 2>/dev/null)" || n=0
-  [[ "${n}" =~ ^[0-9]+$ ]] || n=0
-  n=$((n + 1))
-  (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${n}" >"${FAILS}") || log "cannot write ${FAILS}"
-  if [[ ! "${alert_after}" =~ ^[0-9]+$ ]] || [[ "${alert_after}" -lt 1 ]]; then
-    log "SWM_UPDATE_ALERT_AFTER is not a positive number; using 6"
-    alert_after=6
+# pass_bad: a pass that failed or only waited. Starts the clock; one MU-STALE page once it is SWM_UPDATE_STALE_S old.
+pass_bad() {
+  local since t limit="${STALE_S}"
+  if [[ ! "${limit}" =~ ^[0-9]+$ ]] || [[ "${limit}" -lt 1 ]]; then
+    log "SWM_UPDATE_STALE_S is not a positive number; using 86400"
+    limit=86400
   fi
-  if [[ "${n}" -ge "${alert_after}" && ! -e "${ALERTED}" ]]; then
-    notify "macOS runner: the updater has failed ${n} passes in a row. Last failure: $1"
-    if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${ALERTED}") || log "cannot write ${ALERTED}"; fi
+  t="$(date +%s)"
+  since="$(cat "${BAD_SINCE}" 2>/dev/null)" || since=""
+  if [[ ! "${since}" =~ ^[0-9]+$ ]]; then
+    # A new incident. ALERTED left with no v1 count is a fixed notice that never reached ntfy: drop it so this one can page.
+    if [[ -e "${ALERTED}" && ! -e "${OLD_FAILS}" ]]; then
+      log "the fixed notice for the last updater page never reached ntfy; dropped for this new incident"
+      "${RM_BIN}" -f "${ALERTED}"
+    fi
+    # The v1 pending marker lived only while update-pending did; without it, that page's incident is over.
+    if [[ -e "${OLD_PENDING_ALERTED}" && ! -e "${PENDING}" ]]; then "${RM_BIN}" -f "${OLD_PENDING_ALERTED}"; fi
+    since="${t}"
+    (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${since}" >"${BAD_SINCE}") || log "cannot write ${BAD_SINCE}"
   fi
-}
-
-# pass_ok: a pass that ended up to date or installed. Clears the count; sends one recovery alert if a failure alert went out.
-pass_ok() {
-  "${RM_BIN}" -f "${FAILS}"
-  if [[ -e "${ALERTED}" ]]; then
-    notify "macOS runner: the updater works again."
-    if [[ "${NOTIFY_OK}" -eq 1 ]]; then "${RM_BIN}" -f "${ALERTED}"; fi
-  fi
-}
-
-# pending_since: the epoch in PENDING; writes the current one when the file is missing or holds no number.
-pending_since() {
-  local s
-  s="$(cat "${PENDING}" 2>/dev/null)" || s=""
-  if [[ ! "${s}" =~ ^[0-9]+$ ]]; then
-    s="$(date +%s)"
-    (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${s}" >"${PENDING}") || log "cannot write ${PENDING}"
-  fi
-  printf '%s' "${s}"
-}
-
-# pending_backstop: after every pass. One alert when PENDING is older than the limit; its marker goes with PENDING.
-pending_backstop() {
-  local since t age limit="${PENDING_ALERT_S}"
-  if [[ ! -e "${PENDING}" ]]; then
-    if [[ -e "${PENDING_ALERTED}" ]]; then "${RM_BIN}" -f "${PENDING_ALERTED}"; fi
+  [[ $((t - since)) -ge "${limit}" ]] || return 0
+  if [[ -e "${ALERTED}" || -e "${OLD_PENDING_ALERTED}" ]]; then
+    log "ALERT class=none pool=macos kind=updater-stale (paged for this incident)"
     return 0
   fi
-  if [[ ! "${limit}" =~ ^[0-9]+$ ]] || [[ "${limit}" -lt 1 ]]; then
-    log "SWM_UPDATE_PENDING_ALERT_S is not a positive number; using 21600"
-    limit=21600
+  notify 4 updater-stale "SWM macOS runners: no update has installed for 24 hours, so the runner keeps old code. Read the log: ~/Library/Logs/swm-macos-runner-update.log" "${LINK}"
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${ALERTED}") || log "cannot write ${ALERTED}"; fi
+}
+
+# pass_failed REASON: log the failed pass and count it as not good.
+pass_failed() {
+  log "$1; will retry"
+  pass_bad
+}
+
+# pass_ok: a pass that ended up to date or installed. Ends the clock; one MU-OK only when MU-STALE (or a v1 page) went out.
+pass_ok() {
+  "${RM_BIN}" -f "${BAD_SINCE}" "${OLD_FAILS}"
+  if [[ -e "${ALERTED}" || -e "${OLD_PENDING_ALERTED}" ]]; then
+    notify 2 updater-ok "SWM macOS runners: fixed. Updates install again."
+    if [[ "${NOTIFY_OK}" -eq 1 ]]; then "${RM_BIN}" -f "${ALERTED}" "${OLD_PENDING_ALERTED}"; fi
   fi
-  since="$(pending_since)"
-  t="$(date +%s)"
-  age=$((t - since))
-  if [[ "${age}" -ge "${limit}" && ! -e "${PENDING_ALERTED}" ]]; then
-    notify "macOS runner: an update has been pending for $((age / 3600)) h $((age % 3600 / 60)) min and has not installed. See the supervisor and updater logs."
-    if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${PENDING_ALERTED}") || log "cannot write ${PENDING_ALERTED}"; fi
-  fi
+}
+
+# mark_pending: write PENDING (with its first epoch, for the log) so an idle supervisor holds off a new VM.
+mark_pending() {
+  [[ -e "${PENDING}" ]] && return 0
+  (umask 077 && mkdir -p "${STATE_DIR}" && date +%s >"${PENDING}") || log "cannot write ${PENDING}"
 }
 
 main() {
@@ -138,10 +134,10 @@ main() {
     done <"${SLOT_FILE}"
   fi
   if [[ "${job}" != 0 ]]; then
-    # Waiting is neither a failure nor a success: the failure count stays as it is.
     log "new version ${rev} but a job is running; waiting"
-    # Written once, so its epoch tells the backstop how long the wait is.
-    pending_since >/dev/null
+    mark_pending
+    # Not a failure, but not good either: an update that waits 24 hours pages (A5).
+    pass_bad
     return 0
   fi
 
@@ -158,4 +154,4 @@ main() {
 }
 
 # One line, so bash has parsed it all before install.sh can replace this file.
-main; pending_backstop; exit 0
+main; exit 0

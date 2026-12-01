@@ -24,6 +24,11 @@ _default_bin() {
 : "${DF_BIN:=df}"
 : "${JQ_BIN:=$(_default_jq)}"
 : "${SWM_BUILD_BIN:=${HERE}/image/build-image.sh}"
+: "${LAUNCHCTL_BIN:=launchctl}"
+: "${ID_BIN:=id}"
+: "${RM_BIN:=rm}"
+# Page after this long of continuous failure (A2); the clock is SL_SINCE in the slot file, so a restart keeps it.
+: "${SWM_PAGE_AFTER_S:=3600}"
 # build-image.sh reads these from the environment.
 export TART_BIN KILL_BIN SWM_IMAGE
 # github-app.sh: the swm-runner key, never the NOS one.
@@ -39,6 +44,12 @@ OUT_FILE="${SWM_STATE_DIR}/tart.out"
 START_MARK="${SWM_STATE_DIR}/vm-start"
 # update.sh writes this while it holds a new version back for a busy slot.
 UPDATE_PENDING="${SWM_STATE_DIR}/update-pending"
+# install.sh, run by update.sh, leaves this when the updater's plist changed; this job reloads the updater (A8).
+RELOAD_MARK="${SWM_STATE_DIR}/updater-reload"
+UPD_LABEL=com.smartwatermelon.swm-macos-runner-update
+: "${SWM_UPD_PLIST:=${HOME}/Library/LaunchAgents/${UPD_LABEL}.plist}"
+: "${SWM_RELOAD_WAIT_S:=30}"
+RUNBOOK=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-macos-runner.md
 NOS_TOKEN=""
 TOKEN_AT=0
 SL_NAME=""
@@ -46,9 +57,13 @@ SL_ID=""
 SL_FAILS=0
 SL_ALERT=""
 SL_JOB=0
+SL_SINCE=0
+SL_CAUSE=""
 KIND=""
 REASON=""
 HUNG=0
+TOKEN_FAIL=0
+UP_SEEN=0
 VM=""
 STOP=0
 ABORT_OK=0
@@ -67,9 +82,10 @@ running() { [[ "${STOP}" -eq 0 ]]; }
 now() { date +%s; }
 api_code() { API_CODE="$(cat "${NOS_API_STATUS_FILE}" 2>/dev/null)" || API_CODE=000; }
 
-# Slot state: name= VM, id= runner to deregister, fails=, alert= last KIND alerted, job= 1 while a job may run.
+# Slot: name= VM, id= runner, fails=, alert= KIND paged, job= 1 in a job, since= incident start epoch, cause= last fail KIND.
 slot_save() {
-  printf 'name=%s\nid=%s\nfails=%s\nalert=%s\njob=%s\n' "${SL_NAME}" "${SL_ID}" "${SL_FAILS}" "${SL_ALERT}" "${SL_JOB}" >"${SLOT_FILE}"
+  printf 'name=%s\nid=%s\nfails=%s\nalert=%s\njob=%s\nsince=%s\ncause=%s\n' \
+    "${SL_NAME}" "${SL_ID}" "${SL_FAILS}" "${SL_ALERT}" "${SL_JOB}" "${SL_SINCE}" "${SL_CAUSE}" >"${SLOT_FILE}"
 }
 slot_load() {
   local k v
@@ -78,6 +94,8 @@ slot_load() {
   SL_FAILS=0
   SL_ALERT=""
   SL_JOB=0
+  SL_SINCE=0
+  SL_CAUSE=""
   [[ -f "${SLOT_FILE}" ]] || return 0
   while IFS='=' read -r k v; do
     case "${k}" in
@@ -92,6 +110,8 @@ slot_load() {
       fails) [[ "${v}" =~ ^[0-9]+$ ]] && SL_FAILS="${v}" ;;
       alert) SL_ALERT="${v}" ;;
       job) SL_JOB="${v:-0}" ;;
+      since) [[ "${v}" =~ ^[0-9]+$ ]] && SL_SINCE="${v}" ;;
+      cause) SL_CAUSE="${v}" ;;
       *) ;;
     esac
   done <"${SLOT_FILE}"
@@ -119,6 +139,7 @@ ensure_token() {
   if [[ -n "${NOS_TOKEN}" && $((t - TOKEN_AT)) -lt 3000 ]]; then return 0; fi
   if ! NOS_TOKEN="$(app_token "${SWM_APP_ID}" "${SWM_INSTALLATION_ID}")"; then
     NOS_TOKEN=""
+    TOKEN_FAIL=1
     log "cannot mint a swm-runner installation token"
     return 1
   fi
@@ -173,6 +194,7 @@ sweep() {
   if [[ -n "${SL_ID}" ]]; then
     delete_runner "${SL_ID}" || {
       slot_save
+      if [[ "${TOKEN_FAIL}" -eq 1 ]]; then set_fail key "cannot mint a swm-runner token" || return 1; fi
       set_fail start "runner ${SL_ID} from the last slot is still registered" || return 1
     }
     SL_ID=""
@@ -215,7 +237,7 @@ pf_ok_fresh() {
 # self_checks: pf, then disk, then the image (built here when missing).
 self_checks() {
   local gb
-  pf_ok_fresh || set_fail pf "ok file ${SWM_PF_OK_FILE} is missing or older than 10 min" || return 1
+  pf_ok_fresh || set_fail firewall "ok file ${SWM_PF_OK_FILE} is missing or older than 10 min" || return 1
   gb=""
   if SWM_OUT="${OUT_FILE}" bounded "${SWM_DF_LIMIT_S}" "${DF_BIN}" -Pk "${SWM_DISK_PATH}"; then
     gb="$(awk 'NR == 2 { print int($4 / 1048576) }' "${OUT_FILE}")"
@@ -230,7 +252,7 @@ self_checks() {
   ABORT_OK=1
   bounded "${SWM_BUILD_LIMIT_S}" /bin/bash "${SWM_BUILD_BIN}" || {
     ABORT_OK=0
-    set_fail build "image ${SWM_IMAGE:-<unset>} could not be built" || return 1
+    set_fail start "image ${SWM_IMAGE:-<unset>} could not be built" || return 1
   }
   ABORT_OK=0
 }
@@ -280,17 +302,19 @@ start_vm() {
   ip="$(tr -d '[:space:]' <"${OUT_FILE}")"
   if [[ ! "${ip}" =~ ^192\.168\.65\.[0-9]+$ ]]; then
     log "VM ${VM} has IP '${ip}', outside 192.168.65.0/24"
-    set_fail pf "VM ${VM} has IP '${ip}', not on the guarded 192.168.65.0/24" || return 1
+    set_fail network "VM ${VM} has IP '${ip}', not on the guarded 192.168.65.0/24" || return 1
   fi
   wait_until "${SWM_READY_LIMIT_S}" "${SWM_READY_STEP_S}" ready ||
     set_fail start "tart exec not ready within ${SWM_READY_LIMIT_S} s" || return 1
   wait_until "${SWM_V6_LIMIT_S}" "${SWM_V6_STEP_S}" v6 ||
-    set_fail pf "IPv6 ok file ${SWM_PF_OK_FILE_V6} not renewed within ${SWM_V6_LIMIT_S} s of the VM start" || return 1
+    set_fail firewall "IPv6 ok file ${SWM_PF_OK_FILE_V6} not renewed within ${SWM_V6_LIMIT_S} s of the VM start" || return 1
 }
 
 # bounded_check: update pending or SWM_IDLE_MAX_S passed: DELETE the runner (422 if busy). 0 = 2xx: end the VM.
 bounded_check() {
   local why age=0
+  # The first tick comes SWM_UPDATE_IDLE_CHECK_S after the handoff: the runner stayed up, so the incident ends.
+  runner_up
   [[ -n "${SL_ID}" ]] || return 1
   if [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
     why=update
@@ -329,7 +353,7 @@ bounded_check() {
 run_job() {
   local body resp jit id rc=0
   running || return 1
-  ensure_token || set_fail start "cannot mint a swm-runner token" || return 1
+  ensure_token || set_fail key "cannot mint a swm-runner token" || return 1
   body="$(printf '{"name":"%s","runner_group_id":1,"labels":["%s"],"work_folder":"_work"}' "${VM}" "${SWM_LABEL}")"
   if ! resp="$(gh_api POST "/orgs/${SWM_ORG}/actions/runners/generate-jitconfig" "${body}" 2>/dev/null)"; then
     api_code
@@ -353,6 +377,7 @@ run_job() {
   IDLE_ENDED=0
   IDLE_WHY=""
   IDLE_REFUSAL_LOGGED=0
+  UP_SEEN=0
   JIT_AT="$(now)"
   if [[ ! "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ ]]; then
     log "SWM_IDLE_MAX_S='${SWM_IDLE_MAX_S}' is not whole seconds; no idle limit for runner ${VM}"
@@ -367,6 +392,7 @@ run_job() {
   if [[ "${STOP}" -eq 1 ]]; then return 1; fi
   # Ended idle (pending update or SWM_IDLE_MAX_S): neutral, like the SWM_JOB_MAX_S case below.
   if [[ "${IDLE_ENDED}" -eq 1 ]]; then
+    runner_up
     if [[ "${IDLE_WHY}" == update ]]; then
       log "runner ${VM} ended idle for the pending update; not counted"
     else
@@ -376,17 +402,12 @@ run_job() {
   fi
   # An idle JIT runner reaches SWM_JOB_MAX_S every 6 h: neutral, so it never counts as a fail or a recovery.
   if [[ "${rc}" -eq 124 ]]; then
+    runner_up
     log "runner ${VM} reached SWM_JOB_MAX_S (${SWM_JOB_MAX_S} s); not counted"
     return 0
   fi
   [[ "${rc}" -eq 0 ]] || set_fail start "runner exited with status ${rc}" || return 1
-  # The job ran to the end: only now is the runner known good.
-  SL_FAILS=0
-  if [[ -n "${SL_ALERT}" ]]; then
-    notify "macOS runner: recovered; runner ${VM} ran a job again (last alert: ${SL_ALERT})"
-    SL_ALERT=""
-  fi
-  slot_save
+  runner_up
   log "runner ${VM} finished its job"
 }
 
@@ -403,27 +424,109 @@ teardown() {
   slot_save
 }
 
-# alert_text KIND REASON: the ntfy message; each one starts "macOS runner:".
-alert_text() {
+# page_text KIND: the page for the cause KIND (spec v2 table, word for word).
+page_text() {
+  local p="SWM macOS runners:" j="Jobs move to GitHub-hosted runners."
   case "$1" in
-    pf) echo "macOS runner: pf LAN block not confirmed: $2. No VM runs until it is." ;;
-    disk) echo "macOS runner: disk check failed: $2" ;;
-    build) echo "macOS runner: image build failed: $2" ;;
-    tart-hung) echo "macOS runner: tart is hung ($2). The removable-volume TCC prompt may need Allow." ;;
-    *) echo "macOS runner: ${SL_FAILS} starts failed in a row; last: $2" ;;
+    firewall) echo "${p} the firewall guard that keeps job VMs off the home network is not confirmed, so no runner starts. ${j} Read the guard log." ;;
+    network) echo "${p} a job VM got an address outside the guarded network, so no runner starts. ${j} On MIMOLETTE run: container system start" ;;
+    disk) echo "${p} the macOS VM disk is below 60 GB free or did not answer, so no runner starts. ${j} Free disk space." ;;
+    hung) echo "${p} Tart is stuck waiting for a permission click, so no runner starts. ${j} On MIMOLETTE's screen, click Allow." ;;
+    key) echo "${p} the supervisor cannot sign in to GitHub, so no runner starts. ${j} Check its key in the Keychain." ;;
+    *) echo "${p} runners keep failing to start. ${j} Read the log: tail -f ~/Library/Logs/swm-macos-runner.log" ;;
   esac
 }
-# fail_pass: count the fail; alert once per change of KIND. start alerts only after 3 fails.
-fail_pass() {
-  # A time-out anywhere in the pass beats the generic start KIND, so a hang does not flap between the two.
-  if [[ "${KIND}" == start && "${HUNG}" -eq 1 ]]; then KIND=tart-hung; fi
-  SL_FAILS=$((SL_FAILS + 1))
-  log "pass failed (${KIND}, try ${SL_FAILS}): ${REASON}"
-  if [[ "${KIND}" != "${SL_ALERT}" ]] && [[ "${KIND}" != start || "${SL_FAILS}" -ge 3 ]]; then
-    notify "$(alert_text "${KIND}" "${REASON}")"
-    SL_ALERT="${KIND}"
+# page_link KIND: the runbook section the page opens (ntfy Click).
+page_link() {
+  case "$1" in
+    network) echo "${RUNBOOK}#11-a-job-vm-is-on-the-wrong-network" ;;
+    disk) echo "${RUNBOOK}#12-disk-low-on-the-macos-vm-disk" ;;
+    hung) echo "${RUNBOOK}#5-the-tcc-allow-and-how-a-hang-shows-up" ;;
+    key) echo "${RUNBOOK}#1-credentials" ;;
+    *) echo "${RUNBOOK}#7-alerts-and-logs" ;;
+  esac
+}
+
+# page_due: one page per incident once the failure has lasted SWM_PAGE_AFTER_S; it names the cause of the latest failed pass.
+page_due() {
+  local age
+  [[ "${SL_SINCE}" -gt 0 && -z "${SL_ALERT}" ]] || return 0
+  age=$(($(now) - SL_SINCE))
+  [[ "${age}" -ge "${SWM_PAGE_AFTER_S}" ]] || return 0
+  notify 4 "${SL_CAUSE:-start}" "$(page_text "${SL_CAUSE}")" "$(page_link "${SL_CAUSE}")"
+  # Set only when ntfy took it, so the next failed pass or wake-up retries the page.
+  if notify_ok; then SL_ALERT="${SL_CAUSE:-start}"; fi
+  slot_save
+}
+
+# runner_up: a runner is up and waiting for (or running) a job, the only thing that ends an incident (spec v2, the 1-hour clock).
+runner_up() {
+  [[ "${UP_SEEN}" -eq 0 ]] || return 0
+  UP_SEEN=1
+  if [[ "${SL_SINCE}" -gt 0 ]]; then log "runner ${VM} is up; failing since $((($(now) - SL_SINCE) / 60)) min, clock reset"; fi
+  SL_FAILS=0
+  SL_SINCE=0
+  SL_CAUSE=""
+  if [[ -n "${SL_ALERT}" ]]; then
+    notify 2 ok "SWM macOS runners: fixed. A runner is up again."
+    # Clear only when ntfy took it, so the next runner up retries the quiet message.
+    if notify_ok; then SL_ALERT=""; fi
   fi
   slot_save
+}
+
+# fail_pass: count the fail and start the clock on the first one; any later cause keeps the clock running.
+fail_pass() {
+  local age
+  # A time-out anywhere in the pass beats the generic start KIND, so a hang does not flap between the two.
+  if [[ "${KIND}" == start && "${HUNG}" -eq 1 ]]; then KIND=hung; fi
+  if [[ "${SL_SINCE}" -eq 0 ]]; then
+    # fails=0 with alert= set: the last incident ended but its fixed notice failed. fails>0: state from before since=.
+    if [[ -n "${SL_ALERT}" && "${SL_FAILS}" -eq 0 ]]; then
+      log "the fixed notice for the last incident (${SL_ALERT}) never reached ntfy; dropped for this new incident"
+      SL_ALERT=""
+    fi
+    SL_SINCE="$(now)"
+  fi
+  SL_FAILS=$((SL_FAILS + 1))
+  SL_CAUSE="${KIND}"
+  age=$(($(now) - SL_SINCE))
+  log "pass failed (${KIND}, try ${SL_FAILS}, failing for ${age} s): ${REASON}"
+  if [[ -n "${SL_ALERT}" ]]; then
+    log "ALERT class=none pool=macos kind=${KIND} (paged for this incident: ${SL_ALERT})"
+  fi
+  slot_save
+  page_due
+}
+
+# reload_updater: RELOAD_MARK says the updater's plist changed; boot that job out and in. Never this job's own label.
+reload_updater() {
+  local uid out i
+  [[ -e "${RELOAD_MARK}" ]] || return 0
+  uid="$("${ID_BIN}" -u)" || set_fail start "cannot read the uid to reload ${UPD_LABEL}" || return 1
+  if out="$("${LAUNCHCTL_BIN}" print "gui/${uid}/${UPD_LABEL}" 2>/dev/null)"; then
+    # A bootout now could cut install.sh short in the updater run that left the marker: wait a little, then defer to a later pass.
+    for ((i = 0; i < SWM_RELOAD_WAIT_S; i += 1)); do
+      grep -qE '^[[:space:]]*state = running$' <<<"${out}" || break
+      sleep 1
+      out="$("${LAUNCHCTL_BIN}" print "gui/${uid}/${UPD_LABEL}" 2>/dev/null)" || out=""
+    done
+    if grep -qE '^[[:space:]]*state = running$' <<<"${out}"; then
+      log "updater plist changed but ${UPD_LABEL} is running; reload waits for a later pass"
+      return 0
+    fi
+    "${LAUNCHCTL_BIN}" bootout "gui/${uid}/${UPD_LABEL}" >/dev/null 2>&1 || true
+    for ((i = 0; i < SWM_RELOAD_WAIT_S; i += 1)); do
+      "${LAUNCHCTL_BIN}" print "gui/${uid}/${UPD_LABEL}" >/dev/null 2>&1 || break
+      sleep 1
+    done
+  fi
+  if ! "${LAUNCHCTL_BIN}" bootstrap "gui/${uid}" "${SWM_UPD_PLIST}" >/dev/null 2>&1; then
+    log "could not bootstrap ${UPD_LABEL} from ${SWM_UPD_PLIST}; ${RELOAD_MARK} kept for the next pass"
+    set_fail start "could not reload the updater's launchd job ${UPD_LABEL}" || return 1
+  fi
+  "${RM_BIN}" -f "${RELOAD_MARK}"
+  log "reloaded ${UPD_LABEL} because its plist changed"
 }
 
 cmd_once() {
@@ -435,10 +538,12 @@ cmd_once() {
   KIND=""
   REASON=""
   HUNG=0
+  TOKEN_FAIL=0
   VM=""
   UPDATE_GAVE_UP=0
   slot_load
-  if sweep && running && update_wait && self_checks && start_vm && run_job; then ok=0; fi
+  # Between passes no job VM runs (one slot), so the updater reload cannot cut a job short.
+  if reload_updater && sweep && running && update_wait && self_checks && start_vm && run_job; then ok=0; fi
   teardown
   if [[ "${STOP}" -eq 1 ]]; then
     log "stopped mid-pass; slot cleaned up"
@@ -453,7 +558,7 @@ cmd_once() {
 
 # On SIGTERM: end the abortable tart call or build at once; the pass then tears the slot down.
 cmd_run() {
-  local pause
+  local pause left
   trap 'STOP=1
     [[ -z "${SLEEP_PID}" ]] || kill "${SLEEP_PID}" 2>/dev/null
     [[ "${ABORT_OK}" -ne 1 ]] || abort_bounded' TERM INT
@@ -466,18 +571,41 @@ cmd_run() {
       pause="${SWM_BACKOFF_S}"
       log "${SL_FAILS} fails in a row; next pass in ${pause} s"
     fi
+    # Wake at the page deadline, not up to SWM_BACKOFF_S after it. Overdue (ntfy refused): keep the pause, no spin.
+    if [[ "${SL_SINCE}" -gt 0 && -z "${SL_ALERT}" && "${pause}" =~ ^[0-9]+$ ]]; then
+      left=$((SL_SINCE + SWM_PAGE_AFTER_S - $(now)))
+      if [[ "${left}" -gt 0 && "${left}" -lt "${pause}" ]]; then
+        pause="${left}"
+        log "page due in ${pause} s; next check then"
+      fi
+    fi
     sleep "${pause}" &
     SLEEP_PID=$!
-    wait "${SLEEP_PID}" 2>/dev/null
+    # A TERM before SLEEP_PID was set only set STOP; end the sleep here, or the loop waits out the whole pause.
+    if running; then wait "${SLEEP_PID}" 2>/dev/null; else kill "${SLEEP_PID}" 2>/dev/null; fi
     SLEEP_PID=""
+    running || break
+    slot_load
+    page_due
   done
   log "stopping on SIGTERM"
   exit 0
 }
 
-# test-alert: one drill alert; touches no VM or slot. Exit 0 only when ntfy accepted it.
+# test-alert [page]: one drill alert, quiet unless "page"; touches no VM or slot. Exit 0 only when ntfy accepted it.
 cmd_test_alert() {
-  local f="${SWM_ENV_FILE:-${HOME}/.config/nos-runner/env}" at
+  local f="${SWM_ENV_FILE:-${HOME}/.config/nos-runner/env}" at prio=2 note="No action needed."
+  case "${1:-}" in
+    "") ;;
+    page)
+      prio=4
+      note="Page-priority test: this one should make a sound."
+      ;;
+    *)
+      log "test-alert: unknown form '$1'; use no argument or page"
+      return 2
+      ;;
+  esac
   if [[ -z "${NTFY_TOPIC:-}" && -f "${f}" ]]; then
     NTFY_TOPIC="$(sed -n 's/^NTFY_TOPIC=//p' "${f}" | sed -n 1p)"
   fi
@@ -486,7 +614,7 @@ cmd_test_alert() {
     return 1
   fi
   at="$(date '+%H:%M')" || at="?"
-  notify "macOS runner: drill of the supervisor alert path (${at}). No action needed."
+  notify "${prio}" drill "SWM macOS runners drill: supervisor alert path (${at}). ${note}"
   notify_ok || return 1
   log "test-alert: sent"
 }
@@ -498,11 +626,11 @@ case "${1:-}" in
     exit $?
     ;;
   test-alert)
-    cmd_test_alert
+    cmd_test_alert "${2:-}"
     exit $?
     ;;
   *)
-    echo "usage: supervisor.sh run|once|test-alert" >&2
+    echo "usage: supervisor.sh run|once|test-alert [page]" >&2
     exit 2
     ;;
 esac

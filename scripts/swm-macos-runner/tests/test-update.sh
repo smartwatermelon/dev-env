@@ -2,7 +2,7 @@
 # update.sh with stub git and a stub bash for install.sh: new commit with job=0/1, failures, github-app.sh version.
 set -uo pipefail
 unset CDPATH
-unset SWM_STATE_DIR SWM_CLONE NTFY_TOPIC
+unset SWM_STATE_DIR SWM_CLONE NTFY_TOPIC SWM_UPDATE_STALE_S
 fail=0
 _pass() { echo "  PASS: $1"; }
 _fail() { echo "  FAIL: $1" >&2; fail=1; }
@@ -23,6 +23,8 @@ check_is() {
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UPDATE="${HERE}/../update.sh"
+# shellcheck source=links.sh
+. "${HERE}/links.sh"
 WORK="${TMPDIR:-/tmp}/swm-update-test-$$"
 mkdir -p "${WORK}/bin"
 # WORK is under TMPDIR, never a real clone or state dir.
@@ -223,157 +225,179 @@ fails() {
   for ((i = 0; i < count; i += 1)); do again STUB_PULL_FAIL=1 "$@"; done
 }
 alerts() { if [[ -e "${L}/curl" ]]; then grep -c . "${L}/curl"; else echo 0; fi; }
+# backdate SECS: the not-good clock started SECS ago.
+backdate() { printf '%s\n' $(($(date +%s) - $1)) >"${S}/update-bad-since"; }
+STALE_TEXT="SWM macOS runners: no update has installed for 24 hours, so the runner keeps old code. Read the log: ~/Library/Logs/swm-macos-runner-update.log"
+OK_TEXT="SWM macOS runners: fixed. Updates install again."
+LINK=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-macos-runner.md#3a-the-updater
 
-echo "== alert after repeated failures"
+echo "== MU-STALE after 24 hours of failed passes"
 run_update
-fails 5 NTFY_TOPIC=topic-abc
-check "5 failures: count is 5" test "$(cat "${S}/update-fails")" = 5
-check "5 failures: no alert" test "$(alerts)" -eq 0
+fails 7 NTFY_TOPIC=topic-abc
+check "7 failures: no alert" test "$(alerts)" -eq 0
+check "clock started" grep -qE '^[0-9]{10,}$' "${S}/update-bad-since"
+first="$(cat "${S}/update-bad-since")"
 fails 1 NTFY_TOPIC=topic-abc
-check "6th failure: one alert" test "$(alerts)" -eq 1
-check "alert names the runner" grep -q 'macOS runner: the updater has failed 6 passes' "${L}/curl"
-check "alert gives the last reason" grep -q 'Last failure: git update failed' "${L}/curl"
+check_is "clock keeps its first epoch" "${first}" "$(cat "${S}/update-bad-since")"
+backdate 86000
+fails 1 NTFY_TOPIC=topic-abc
+check "just under 24 h: no alert" test "$(alerts)" -eq 0
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+check "over 24 h: one alert" test "$(alerts)" -eq 1
+check "MU-STALE text, word for word" grep -qF -- "-d ${STALE_TEXT}" "${L}/curl"
+check "MU-STALE: Priority 4" test "$(tail -n 1 "${L}/curl" | grep -c -- '-H Priority: 4 ')" -eq 1
+check "MU-STALE: Click link" grep -qF -- "-H Click: ${LINK} " "${L}/curl"
+check "MU-STALE: the link opens a runbook heading" link_ok "${LINK}"
+check_not "links: a wrong anchor fails the check" link_ok "${LINK}x"
+check "MU-STALE: ALERT page line logged" grep -q 'ALERT class=page pool=macos kind=updater-stale' <<<"${OUT}"
 check "alert marker written" test -e "${S}/update-alerted"
 check "topic via stdin" grep -q 'topic-abc' "${L}/curl.stdin"
 check_not "topic not in argv" grep -q 'topic-abc' "${L}/curl"
 check "exit 0" test "${RC}" -eq 0
 fails 1 NTFY_TOPIC=topic-abc
-check "7th failure: still one alert" test "$(alerts)" -eq 1
-check "count keeps rising" test "$(cat "${S}/update-fails")" = 7
+check "next failure: still one alert" test "$(alerts)" -eq 1
+check "next failure: non-send logged with its class" grep -q 'ALERT class=none pool=macos kind=updater-stale' <<<"${OUT}"
 again NTFY_TOPIC=topic-abc
-check "success after alert: recovery alert (two in all)" test "$(alerts)" -eq 2
-check "recovery text" grep -q 'macOS runner: the updater works again' "${L}/curl"
-check_not "count cleared" test -e "${S}/update-fails"
+check "success after the page: MU-OK (two in all)" test "$(alerts)" -eq 2
+check "MU-OK text" grep -qF -- "-d ${OK_TEXT}" "${L}/curl"
+check "MU-OK: Priority 2" test "$(tail -n 1 "${L}/curl" | grep -c -- '-H Priority: 2 ')" -eq 1
+check_not "MU-OK: no Click" grep -q 'Click:' <<<"$(tail -n 1 "${L}/curl")"
+check "MU-OK: ALERT quiet line logged" grep -q 'ALERT class=quiet pool=macos kind=updater-ok' <<<"${OUT}"
+check_not "clock cleared" test -e "${S}/update-bad-since"
 check_not "marker cleared" test -e "${S}/update-alerted"
 again NTFY_TOPIC=topic-abc
 check "next success is quiet" test "$(alerts)" -eq 2
-fails 6 NTFY_TOPIC=topic-abc
-check "a new run of failures alerts again" test "$(alerts)" -eq 3
+fails 1 NTFY_TOPIC=topic-abc
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+check "a new stale period pages again" test "$(alerts)" -eq 3
 
-echo "== success without an alert"
+echo "== success without a page"
 run_update
 fails 3 NTFY_TOPIC=topic-abc
 again NTFY_TOPIC=topic-abc
-check "no alert and no recovery" test "$(alerts)" -eq 0
-check_not "count cleared" test -e "${S}/update-fails"
+check "no page and no MU-OK" test "$(alerts)" -eq 0
+check_not "clock cleared" test -e "${S}/update-bad-since"
 
-echo "== a job-waiting pass is not a failure"
+echo "== an update that waits for a job counts toward MU-STALE"
+busy() { printf 'name=mimolette-macos-1\nid=7\nfails=0\nalert=\njob=1\n' >"${S}/slot"; }
 run_update
-fails 2 NTFY_TOPIC=topic-abc
 newrev
-printf 'name=mimolette-macos-1\nid=7\nfails=0\nalert=\njob=1\n' >"${S}/slot"
+busy
 again NTFY_TOPIC=topic-abc
-check "waiting leaves the count" test "$(cat "${S}/update-fails")" = 2
+check "waiting starts the clock" test -e "${S}/update-bad-since"
+check "waiting writes update-pending" test -e "${S}/update-pending"
+check "waiting: no alert yet" test "$(alerts)" -eq 0
+backdate 86500
 again NTFY_TOPIC=topic-abc
-check "waiting twice still leaves the count" test "$(cat "${S}/update-fails")" = 2
-check "waiting sends nothing" test "$(alerts)" -eq 0
+check "waiting 24 h: one MU-STALE" test "$(alerts)" -eq 1
+check "waiting 24 h: same text" grep -qF -- "-d ${STALE_TEXT}" "${L}/curl"
+again NTFY_TOPIC=topic-abc
+check "waiting more: still one" test "$(alerts)" -eq 1
+printf 'name=\nid=\nfails=0\nalert=\njob=0\n' >"${S}/slot"
+again NTFY_TOPIC=topic-abc
+check "install after the wait: MU-OK" test "$(alerts)" -eq 2
+check_not "install clears update-pending" test -e "${S}/update-pending"
+echo "  (waiting, then failures: one clock)"
 run_update
 newrev
-printf 'name=mimolette-macos-1\nid=7\nfails=0\nalert=\njob=1\n' >"${S}/slot"
-fails 5 NTFY_TOPIC=topic-abc
-newrev
-again NTFY_TOPIC=topic-abc STUB_PULL_FAIL=
-check "waiting between failures does not reach the threshold" test "$(alerts)" -eq 0
+busy
+again NTFY_TOPIC=topic-abc
+first="$(cat "${S}/update-bad-since")"
+fails 3 NTFY_TOPIC=topic-abc
+check_is "failures after a wait keep the clock" "${first}" "$(cat "${S}/update-bad-since")"
 
-echo "== install failure counts"
+echo "== install failures and unreadable revisions count"
 run_update
 newrev
-for _ in 1 2 3 4 5 6; do again NTFY_TOPIC=topic-abc STUB_INSTALL_FAIL=1; done
-check "6 install failures: one alert" test "$(alerts)" -eq 1
-check "alert gives the install reason" grep -q 'Last failure: install.sh failed' "${L}/curl"
-
-echo "== unreadable revision counts"
+again NTFY_TOPIC=topic-abc STUB_INSTALL_FAIL=1
+backdate 86500
+again NTFY_TOPIC=topic-abc STUB_INSTALL_FAIL=1
+check "install failing 24 h: one alert" test "$(alerts)" -eq 1
+check "install failure logged" grep -q 'install.sh failed' <<<"${OUT}"
 run_update
 : >"${L}/revs"
-for _ in 1 2 3 4 5 6; do again NTFY_TOPIC=topic-abc; done
-check "6 unreadable revisions: one alert" test "$(alerts)" -eq 1
-check "alert gives the revision reason" grep -q 'cannot read the scripts/swm-macos-runner revision' "${L}/curl"
+again NTFY_TOPIC=topic-abc
+backdate 86500
+again NTFY_TOPIC=topic-abc
+check "unreadable revision 24 h: one alert" test "$(alerts)" -eq 1
 
-echo "== threshold from the environment"
+echo "== limit from the environment"
 run_update
-fails 2 NTFY_TOPIC=topic-abc SWM_UPDATE_ALERT_AFTER=3
-check "below a threshold of 3: no alert" test "$(alerts)" -eq 0
-fails 1 NTFY_TOPIC=topic-abc SWM_UPDATE_ALERT_AFTER=3
-check "threshold of 3: alert on the 3rd" test "$(alerts)" -eq 1
+backdate 100
+fails 1 NTFY_TOPIC=topic-abc SWM_UPDATE_STALE_S=60
+check "SWM_UPDATE_STALE_S=60: alert after 100 s" test "$(alerts)" -eq 1
 run_update
-fails 6 NTFY_TOPIC=topic-abc SWM_UPDATE_ALERT_AFTER=bogus
-check "a bad threshold falls back to 6" test "$(alerts)" -eq 1
-check "bad threshold is logged" grep -q 'not a positive number' <<<"${OUT}"
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc SWM_UPDATE_STALE_S=bogus
+check "a bad limit falls back to 24 h" test "$(alerts)" -eq 1
+check "bad limit is logged" grep -q 'not a positive number' <<<"${OUT}"
 
 echo "== no topic"
 run_update
-fails 6
+backdate 86500
+fails 1
 check "no curl without NTFY_TOPIC" test "$(alerts)" -eq 0
 check "warning logged" grep -q 'NTFY_TOPIC is unset' <<<"${OUT}"
 check "exit 0" test "${RC}" -eq 0
 check_not "no marker without a delivered alert" test -e "${S}/update-alerted"
 
-echo "== pending-update backstop"
-busy() { printf 'name=mimolette-macos-1\nid=7\nfails=0\nalert=\njob=1\n' >"${S}/slot"; }
-pend_alerts() { if [[ -e "${L}/curl" ]]; then grep -c 'an update has been pending' "${L}/curl"; else echo 0; fi; }
-run_update
-newrev
-busy
-again NTFY_TOPIC=topic-abc
-first="$(cat "${S}/update-pending")"
-check "marker holds the epoch it was written" grep -qE '^[0-9]{10,}$' "${S}/update-pending"
-again NTFY_TOPIC=topic-abc
-check_is "a second waiting pass keeps the first epoch" "${first}" "$(cat "${S}/update-pending")"
-check_is "young marker: no alert" 0 "$(pend_alerts)"
-printf '%s\n' $(($(date +%s) - 21000)) >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc
-check_is "just under 6 h: no alert" 0 "$(pend_alerts)"
-printf '%s\n' $(($(date +%s) - 21700)) >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc
-check_is "over 6 h: one alert" 1 "$(pend_alerts)"
-check "alert text" grep -q 'macOS runner: an update has been pending for 6 h' "${L}/curl"
-check "alert marker written" test -e "${S}/update-pending-alerted"
-again NTFY_TOPIC=topic-abc
-again NTFY_TOPIC=topic-abc
-check_is "later waiting passes stay quiet" 1 "$(pend_alerts)"
-printf 'name=\nid=\nfails=0\nalert=\njob=0\n' >"${S}/slot"
-again NTFY_TOPIC=topic-abc
-check_not "install clears the pending marker" test -e "${S}/update-pending"
-check_not "install clears the alert marker" test -e "${S}/update-pending-alerted"
-printf '%s\n' "scripts/swm-macos-runner REV3" >"${L}/revs"
-busy
-again NTFY_TOPIC=topic-abc
-printf '%s\n' $(($(date +%s) - 21700)) >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc
-check_is "a new pending period alerts again" 2 "$(pend_alerts)"
-run_update
-newrev
-printf '%s\n' $(($(date +%s) - 21700)) >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc STUB_INSTALL_FAIL=1
-check_is "failed install with an old marker: alerts" 1 "$(pend_alerts)"
-run_update
-newrev
-busy
-printf '%s\n' $(($(date +%s) - 100)) >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc SWM_UPDATE_PENDING_ALERT_S=60
-check_is "limit from the environment" 1 "$(pend_alerts)"
-run_update
-newrev
-busy
-printf '%s\n' $(($(date +%s) - 21700)) >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc STUB_CURL_FAIL=1
-check_not "failed delivery: no alert marker" test -e "${S}/update-pending-alerted"
-again NTFY_TOPIC=topic-abc
-check "failed delivery: the next pass sends it" test -e "${S}/update-pending-alerted"
-run_update
-newrev
-busy
-printf 'x\n' >"${S}/update-pending"
-again NTFY_TOPIC=topic-abc
-check "an old empty-style marker gets an epoch" grep -qE '^[0-9]{10,}$' "${S}/update-pending"
-check_is "and does not alert at once" 0 "$(pend_alerts)"
-
 echo "== failed delivery is retried"
 run_update
-fails 6 NTFY_TOPIC=topic-abc STUB_CURL_FAIL=1
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc STUB_CURL_FAIL=1
 check "delivery failure logged" grep -q 'ntfy delivery failed' <<<"${OUT}"
 check_not "no marker after a failed delivery" test -e "${S}/update-alerted"
 fails 1 NTFY_TOPIC=topic-abc
 check "the next failure sends it" test -e "${S}/update-alerted"
+
+echo "== an undelivered MU-OK does not silence the next incident"
+run_update
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+again NTFY_TOPIC=topic-abc STUB_CURL_FAIL=1
+check "MU-OK refused: marker kept" test -e "${S}/update-alerted"
+check_not "MU-OK refused: clock cleared" test -e "${S}/update-bad-since"
+fails 1 NTFY_TOPIC=topic-abc
+check_not "new incident: the old marker is dropped" test -e "${S}/update-alerted"
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+check "new incident: pages again" test "$(grep -c 'no update has installed' "${L}/curl")" -eq 2
+
+echo "== state left by the v1 updater"
+run_update
+printf '7\n' >"${S}/update-fails"
+fails 1 NTFY_TOPIC=topic-abc
+check "old count: no page at once" test "$(alerts)" -eq 0
+check "old count: the clock starts now" grep -qE '^[0-9]{10,}$' "${S}/update-bad-since"
+again NTFY_TOPIC=topic-abc
+check_not "old count removed on a good pass" test -e "${S}/update-fails"
+run_update
+: >"${S}/update-alerted"
+printf '7\n' >"${S}/update-fails"
+fails 1 NTFY_TOPIC=topic-abc
+check "old failed-passes page, still failing: no second page" test "$(alerts)" -eq 0
+check "old failed-passes page: marker kept" test -e "${S}/update-alerted"
+again NTFY_TOPIC=topic-abc
+check "old failed-passes page: MU-OK owed" grep -qF -- "-d ${OK_TEXT}" "${L}/curl"
+run_update
+newrev
+busy
+: >"${S}/update-pending-alerted"
+backdate 86500
+again NTFY_TOPIC=topic-abc
+check "old pending page: no second page" test "$(alerts)" -eq 0
+printf 'name=\nid=\nfails=0\nalert=\njob=0\n' >"${S}/slot"
+again NTFY_TOPIC=topic-abc
+check "old pending page: MU-OK owed" grep -qF -- "-d ${OK_TEXT}" "${L}/curl"
+check_not "old pending marker removed" test -e "${S}/update-pending-alerted"
+run_update
+: >"${S}/update-pending-alerted"
+fails 1 NTFY_TOPIC=topic-abc
+check_not "old pending marker without update-pending: dropped at a new incident" test -e "${S}/update-pending-alerted"
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+check "and the new incident pages" test "$(alerts)" -eq 1
 
 exit "${fail}"

@@ -3,7 +3,7 @@
 set -uo pipefail
 unset CDPATH
 # The caller's environment must not reach real paths or change the rendered values.
-unset NTFY_TOPIC NTFY_BASE TART_HOME SWM_IMAGE SWM_GUEST_DIR SWM_ENV_FILE SWM_STATE_DIR SWM_FROM_UPDATER
+unset NTFY_TOPIC NTFY_BASE TART_HOME SWM_IMAGE SWM_GUEST_DIR SWM_ENV_FILE SWM_STATE_DIR SWM_FROM_UPDATER CMP_BIN
 fail=0
 _pass() { echo "  PASS: $1"; }
 _fail() { echo "  FAIL: $1" >&2; fail=1; }
@@ -32,6 +32,9 @@ STUB
 cat >"${WORK}/bin/launchctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"${STUB_LOG}/launchctl"
+# Whether the reload marker existed at this call (A8 ordering).
+if [[ -e "${SWM_STATE_DIR}/updater-reload" ]]; then m=y; else m=n; fi
+echo "$1 ${m}" >>"${STUB_LOG}/marker-at"
 if [[ "$1" == bootstrap && -n "${STUB_BOOTSTRAP_FAIL:-}" ]]; then exit 5; fi
 if [[ "$1" == bootstrap && "$*" == *-update.plist && -n "${STUB_BOOTSTRAP_FAIL_UPDATER:-}" ]]; then exit 5; fi
 # print: loaded for STUB_LOADED_PRINTS calls after bootout (a draining job), then gone (113).
@@ -92,11 +95,13 @@ echo REVX
 STUB
 chmod +x "${WORK}"/bin/*
 
-# run_install [NAME=value ...]: fresh HOME and log dir; sets H, L, OUT, RC. ENV_BODY is the env file text ("" for none).
+# run_install [NAME=value ...]: fresh HOME and log dir unless KEEP=1; sets H, L, OUT, RC. ENV_BODY is the env file text ("" for none).
 run_install() {
-  n=$((n + 1))
-  H="${WORK}/home${n}"
-  L="${WORK}/log${n}"
+  if [[ "${KEEP:-}" != 1 ]]; then
+    n=$((n + 1))
+    H="${WORK}/home${n}"
+    L="${WORK}/log${n}"
+  fi
   mkdir -p "${H}/.config/nos-runner" "${L}"
   if [[ -n "${ENV_BODY-NTFY_TOPIC=drill-topic_1.x}" ]]; then
     printf '%s\n' "${ENV_BODY-NTFY_TOPIC=drill-topic_1.x}" >"${H}/.config/nos-runner/env"
@@ -182,6 +187,27 @@ check "supervisor still bootstrapped" grep -q "^bootstrap gui/501 ${H}/${P}\$" "
 check_not "updater not booted out" grep -q "^bootout gui/501/com.smartwatermelon.swm-macos-runner-update" "${L}/launchctl"
 check_not "updater not bootstrapped" grep -q "^bootstrap gui/501 ${H}/${U}" "${L}/launchctl"
 check_not "the updater run leaves the mark to update.sh" test -e "${H}/state/installed"
+check "a new updater plist leaves the reload marker (A8)" test -e "${H}/state/updater-reload"
+check "the marker is logged" grep -q 'the supervisor reloads that job' <<<"${OUT}"
+check_not "no hand-run notice any more" grep -q 'run install.sh by hand' <<<"${OUT}"
+check "marker absent at the supervisor bootout, present at its bootstrap" grep -qx 'bootout n' "${L}/marker-at"
+check "marker present at the bootstrap" grep -qx 'bootstrap y' "${L}/marker-at"
+
+echo "== updater run, updater plist unchanged or changed"
+run_install
+check_not "hand run: no marker" test -e "${H}/state/updater-reload"
+KEEP=1 run_install SWM_FROM_UPDATER=1
+check "same plist: exit 0" test "${RC}" -eq 0
+check_not "same plist: no marker" test -e "${H}/state/updater-reload"
+KEEP=1 ENV_BODY=NTFY_TOPIC=other-topic run_install SWM_FROM_UPDATER=1
+check "changed plist (new topic): marker" test -e "${H}/state/updater-reload"
+: >"${L}/launchctl"
+KEEP=1 ENV_BODY=NTFY_TOPIC=other-topic run_install
+check "a hand run reloads the updater itself" grep -q "^bootstrap gui/501 ${H}/${U}\$" "${L}/launchctl"
+check_not "a hand run clears the marker" test -e "${H}/state/updater-reload"
+run_install SWM_FROM_UPDATER=1 STUB_BOOTSTRAP_FAIL=1
+check "marker written before a bootstrap that dies" test -e "${H}/state/updater-reload"
+check "that run fails" test "${RC}" -ne 0
 
 echo "== updater bootstrap failure"
 run_install STUB_BOOTSTRAP_FAIL_UPDATER=1
@@ -213,11 +239,12 @@ check "knobs: topic still in the plist" grep -q 'drill-topic_1.x' "${H}/${P}"
 check "updater plist gets the topic" grep -q '<string>drill-topic_1.x</string>' "${H}/${U}"
 check_not "knobs: not in the updater plist" grep -q 'SWM_CLONE_LIMIT_S' "${H}/${U}"
 ENV_BODY=$'NTFY_TOPIC=drill-topic_1.x\nSWM_CLONE_LIMIT_S=1\nSWM_UPDATE_PENDING_ALERT_S=60' run_install
-check "knobs: pending-alert knob installs" test "${RC}" -eq 0
-check "knobs: SWM_UPDATE_PENDING_ALERT_S in the updater plist" \
-  awk -v k=SWM_UPDATE_PENDING_ALERT_S -v v='<string>60</string>' "${PLIST_AWK}" "${H}/${U}"
-check "knobs: updater plist keeps the topic" grep -q '<string>drill-topic_1.x</string>' "${H}/${U}"
+check "knobs: the v1 pending-alert knob still installs" test "${RC}" -eq 0
+check_not "knobs: the v1 knob is not in the updater plist" grep -q 'SWM_UPDATE_PENDING_ALERT_S' "${H}/${U}"
+ENV_BODY=$'NTFY_TOPIC=drill-topic_1.x\nSWM_CLONE_LIMIT_S=1\nSWM_UPDATE_STALE_S=60' run_install
+check "knobs: SWM_UPDATE_STALE_S in the updater plist" awk -v k=SWM_UPDATE_STALE_S -v v='<string>60</string>' "${PLIST_AWK}" "${H}/${U}"
 check_not "knobs: other knobs still not in the updater plist" grep -q 'SWM_CLONE_LIMIT_S' "${H}/${U}"
+check "knobs: updater plist keeps the topic" grep -q '<string>drill-topic_1.x</string>' "${H}/${U}"
 ENV_BODY=$'SWM_CLONE_LIMIT_S=1' run_install
 check "knobs: knob alone (no topic) still installs" test "${RC}" -eq 0
 check "knobs: knob alone lands in the plist" grep -q '<key>SWM_CLONE_LIMIT_S</key>' "${H}/${P}"

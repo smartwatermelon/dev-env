@@ -13,19 +13,31 @@ log() {
   printf '%s swm-macos-runner: %s\n' "${ts}" "$*" >&2
 }
 
-# notify MSG: always returns 0; NOTIFY_OK=1 only when ntfy accepted MSG. Callers start MSG "macOS runner:".
+# alert_class PRIO: the class R7 logs: 4 is page, 2 is quiet.
+alert_class() {
+  case "$1" in
+    4) echo page ;;
+    2) echo quiet ;;
+    *) echo "priority-$1" ;;
+  esac
+}
+
+# notify PRIO KIND MSG [CLICK]: Priority 4 page, 2 quiet; CLICK: tap-through link. NOTIFY_OK=1 when ntfy took it; logs ALERT.
 notify() {
+  local prio="$1" kind="$2" msg="$3" click=()
   NOTIFY_OK=0
+  if [[ -n "${4:-}" ]]; then click=(-H "Click: $4"); fi
+  log "ALERT class=$(alert_class "${prio}") pool=macos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
-    log "warning: NTFY_TOPIC is unset; alert not sent: $1"
+    log "warning: NTFY_TOPIC is unset; alert not sent: ${msg}"
     return 0
   fi
   if [[ ! "${NTFY_TOPIC}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: $1"
+    log "warning: NTFY_TOPIC has characters outside A-Za-z0-9_.-; alert not sent: ${msg}"
     return 0
   fi
   # The URL goes to the client on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -d "$1" >/dev/null 2>&1; then
+  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" ${click[@]+"${click[@]}"} -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
     return 0
   fi
