@@ -115,20 +115,32 @@ The updater LaunchAgent runs every 600 s. It pulls the clone and runs `install.s
   `~/.local/state/nos-runner/planned-stop`, so the supervisor's SIGTERM keeps `NOS_RUNNER` and sends no alert.
   The marker is removed once the job is gone, and the supervisor ignores one older than its shutdown window.
   If `bootstrap` then fails, the watchdog sees the runner offline and fails over.
-- **Any other SIGTERM** (`launchctl bootout` by hand, a logout) fails over to `ubuntu-latest`, then recovers:
-  the supervisor's "set to ubuntu-latest … Reason: supervisor stopped" alert, then the watchdog's "recovered" alert.
+- **Any other SIGTERM** (`launchctl bootout` by hand, a logout) fails over to `ubuntu-latest`, then recovers.
+  No push goes out for the switch. The log shows `NOS_RUNNER set to ubuntu-latest (was …): supervisor stopped`.
   During a hold, the supervisor leaves the variable alone. Recovery can take up to about 160 minutes.
   To end it sooner, see "After a manual fix" in section 6.
-- **Updater plist change.** A job cannot reload itself. The updater logs
-  "updater plist changed; run install.sh by hand" and sends one alert. Run `install.sh` by hand (section 4, step 3).
-- **Failed updates alert.** A pass fails when the git fetch or fast-forward fails, the revision cannot be read, or `install.sh` fails.
-  The updater counts consecutive failed passes in `~/.local/state/nos-runner/update-fails`.
-  At 6 (one hour) it sends one `NOS runner: the updater has failed 6 passes in a row. Last failure: ...` alert and writes `update-alerted`; later failures stay quiet.
-  The first good pass after that sends `NOS runner: the updater works again.` and clears both files.
-  `NOS_UPDATE_ALERT_AFTER` overrides the threshold, but `install.sh` does not carry it into the plist: a hand edit of the plist lasts only until the next `install.sh`. A failed ntfy delivery is retried on the next failed or good pass.
-  The updater needs `NTFY_TOPIC` in its plist, which `install.sh` now writes from the env file.
-  The updater cannot reload its own plist, so one hand run of `install.sh` (section 4, step 3) is needed to turn the alert on.
-  Until then the updater logs `NTFY_TOPIC is unset` and sends nothing.
+- **Updater plist change.** A job cannot reload itself. When `install.sh` runs from the updater and the updater's
+  plist changed, it writes the new plist and leaves the marker
+  `~/.local/state/nos-runner/pending/load-com.nightowlstudio.nos-runner-update`.
+  On its next pass (about 30 s) the supervisor, a separate job, reloads the updater: `bootout`, a wait until the job
+  is gone, then `bootstrap`. It removes the marker only after `bootstrap` works, and it never reloads its own job.
+  A failed reload keeps the marker, logs `cannot reload com.nightowlstudio.nos-runner-update`, and counts as a failed pass.
+  After 1 hour of failed passes the supervisor sends its "new runners keep failing to start" page (section 8).
+  No push asks you to run `install.sh`. A hand run of `install.sh` (section 4, step 3) also loads the updater and removes the marker.
+- **Runner image missing (page L-IMAGE).** The supervisor found no image for the tag in `image.tag`.
+  Run `install.sh` on MIMOLETTE (section 4, step 3): it builds a missing image before anything else (about 3 minutes).
+- **Updater fails for 24 hours (page LU-STALE).** A pass fails when the git fetch or fast-forward fails,
+  the revision cannot be read, or `install.sh` fails. The first failed pass after a good one writes its time to
+  `~/.local/state/nos-runner/update-fail-since`. When no pass has been good for 24 hours, the updater sends one page:
+  "NOS Linux runners: the updater has failed for 24 hours, so the runners keep old code. Read the log: tail -n 50
+  ~/Library/Logs/nos-runner-update.log". It links to this section and writes `update-alerted`; later failures stay quiet.
+  The first good pass after that sends "NOS Linux runners: fixed. The updater works again." (quiet) and clears both files.
+  A good pass with no page sends nothing. A failed ntfy delivery is tried again on the next failed or good pass.
+  To find the cause, read the log; for `git update failed`, see the last line of section 9.
+  `NOS_UPDATE_STALE_S` overrides the 24 hours, but `install.sh` does not carry it into the plist: a hand edit of the
+  plist lasts only until the next `install.sh`.
+  The updater needs `NTFY_TOPIC` in its plist, which `install.sh` writes from the env file.
+  Without it the updater logs `NTFY_TOPIC is unset` and sends nothing.
 - On a quiet night the supervisor restarts each slot about hourly (`NOS_IDLE_MAX_S`). That is normal.
 - A pf rule change needs `install-pf.sh` again with sudo. The updater never touches root files.
 
@@ -138,7 +150,7 @@ Setting `NOS_RUNNER=ubuntu-latest` is not a lasting undo.
 The watchdog sees a healthy runner and moves the variable back to `mimolette` after healthy checks.
 
 **Hold.** Set the org variable `NOS_RUNNER` to `ubuntu-24.04`.
-CI runs on GitHub-hosted runners. The watchdog sends one `held` alert and leaves the variable alone.
+CI runs on GitHub-hosted runners. The watchdog leaves the variable alone and sends no push.
 Any value other than `mimolette`, `ubuntu-latest` or unset counts as a hold.
 The supervisor also leaves a hold alone: a self-check failure or a SIGTERM does not change it.
 
@@ -179,7 +191,7 @@ One Worker watches both pools. Each pool has its own cron, so each tick gets its
 | NOS | `*/10 * * * *` | `NOS_RUNNER` | unprefixed: `state`, `token`, `pendingReruns`, `skips`, `drill` | `APP_ID`, `INSTALLATION_ID`, `APP_KEY_PKCS8` |
 | smartwatermelon macOS | `5,15,25,35,45,55 * * * *` | `SWM_MACOS_RUNNER` | prefixed `swm-macos:` | `SWM_APP_ID`, `SWM_INSTALLATION_ID`, `SWM_APP_KEY_PKCS8` |
 
-`NTFY_TOPIC` and `NTFY_TOKEN` are shared. The macOS pool's alert texts start with `macOS runner:`.
+`NTFY_TOPIC` and `NTFY_TOKEN` are shared. Each alert text names its pool: "NOS Linux runners" or "SWM macOS runners".
 The two crons never fire in the same minute. `scheduled()` picks the pool from `event.cron` and matches it exactly.
 A tick with no cron (a manual run) is the NOS pool. A cron that no pool owns logs `unknown cron` and does nothing.
 
@@ -218,7 +230,8 @@ First deployed 2026-11-12. The macOS pool was added after that.
 
    A macOS pool with any of its three secrets missing stays silent: it logs `pool swm-macos not configured`,
    makes no KV write and sends no alert. So a partial set, or a deploy before the secrets, is safe but also does nothing.
-   Only the macOS pool is quiet this way. The NOS pool keeps its alert path, so a lost NOS secret still shows as `watchdog skipping`.
+   Only the macOS pool is quiet this way. The NOS pool keeps its alert path, so a lost NOS secret still pages
+   after about 1 hour of skipped checks (W-BLIND-KEY or W-BLIND-OTHER, section 8).
 4. Upload the Worker and both crons: `npm test && npx wrangler@4 deploy`.
    The output lists both crons under the triggers. They come from `wrangler.toml`.
    `workers_dev = false`, so the Worker has no public URL.
@@ -227,8 +240,8 @@ First deployed 2026-11-12. The macOS pool was added after that.
    - **NOS tick at a `:x0` minute.** After a deploy that changes the crons, check that a NOS tick at a `:00`, `:10`, ... minute still runs and updates `state`
      (watch `npx wrangler@4 tail` through one such minute, then check that `kv key get state --binding STATE --remote` shows the current `lastVar`).
      Cron dispatch matches `event.cron` exactly, and a mismatch would make the NOS pool fall silent.
-   - If `SWM_MACOS_RUNNER` is unset, about 20 minutes after the deploy the watchdog creates it as `mimolette-macos`
-     and sends `macOS runner: online ...`. That is expected. No workflow reads the variable until a pilot switches to it.
+   - If `SWM_MACOS_RUNNER` is unset, about 20 minutes after the deploy the watchdog creates it as `mimolette-macos`.
+     It sends no push for that. No workflow reads the variable until a pilot switches to it.
 6. To stop one pool (full stop), take its cron out of `wrangler.toml` and run `npx wrangler@4 triggers deploy`.
    The other pool keeps running.
    - NOS: remove `"*/10 * * * *"` from `crons`.
@@ -239,48 +252,104 @@ First deployed 2026-11-12. The macOS pool was added after that.
 
 ## 8. Alerts
 
-All alerts go to the ntfy topic. The topic also carries the smartwatermelon macOS runner's alerts, which start with `macOS runner:`
+All pushes go to the ntfy topic. The topic also carries the SWM macOS runners' pushes
 (`docs/runbooks/swm-macos-runner.md`, section 7, lists them).
-The list below is the NOS pool. The macOS pool sends the same kinds, with its own texts.
-The watchdog sends a **page** (ntfy priority 4) only when automatic recovery failed. All other alerts are **quiet** (priority 2).
-Each send logs `ALERT class=<page|quiet|none> pool=<nos|macos> kind=<kind>` in the Worker log.
+The rules are in `docs/superpowers/specs/2026-12-01-runner-alert-rules-v2.md`:
 
-- **down.** Quiet. The runner failed its checks. `NOS_RUNNER` is now `ubuntu-latest`. Runs stuck on `mimolette` are cancelled and re-run on GitHub.
-- **recovered.** Quiet. `NOS_RUNNER` is back on `mimolette` after healthy checks.
-- **online.** Quiet. `NOS_RUNNER` was unset and is now `mimolette`.
-- **held.** Quiet. `NOS_RUNNER` has a manual hold value. Sent once. The watchdog does nothing until you release the hold.
-- **watchdog skipping: …** Page. Three ticks in a row were skipped; the alert names the cause. The variable is left alone.
-  Check the watchdog App secrets and GitHub status.
-- **NOS runner down, and the watchdog could not set NOS_RUNNER …** Page, sent at once. The failover write failed, so jobs still wait
-  for `mimolette`. Set `NOS_RUNNER` to `ubuntu-latest` by hand (section 6) and check the watchdog App.
-  The watchdog retries the write every tick. This page counts as the outage's one page: no "watchdog skipping" page follows it.
-- **NOS runner still on ubuntu-latest after 4 hours.** Page, once per outage. The variable has read `ubuntu-latest`
-  (set by the watchdog or the supervisor) for 4 hours. Check the runner on MIMOLETTE (section 9 has the logs).
-  The timer stops when the watchdog sets `mimolette` again or a hold value is set.
-- **watchdog ok.** Quiet. Ticks run again after one of the two pages above that start with `watchdog skipping` or `NOS runner down, and`.
+- A **page** (ntfy priority 4, makes a sound) says what is broken and where to look.
+  Each page carries a link (ntfy `Click`): tap the notification to open the runbook section for that fault.
+- A **"fixed" notice** (priority 2, quiet) goes out only when the same sender paged for that incident.
+- No push goes out at a failover. Jobs move to GitHub-hosted runners and nothing pages until a limit below is reached.
+- Every push logs `ALERT class=<page|quiet> pool=nos kind=<kind>`. An event that sends nothing logs `ALERT class=none pool=nos kind=<kind>`.
 
-The supervisor also sends its own alerts:
+**Watchdog (the Cloudflare Worker), NOS Linux runners:**
 
-- It set `NOS_RUNNER` to `ubuntu-latest`, with the reason.
-- It cannot mint a GitHub App token, and later, that it can mint them again.
-- A VM is outside `192.168.64.0/24`, which the pf rules cover. Every VM is stopped, and no VM starts
-  until you fix the container network and delete `~/.local/state/nos-runner/subnet-bad`.
+- **W-BLOCKED**, at once: the runners are unhealthy and the watchdog's own switch to the hosted runner failed.
+  Link: the org's Actions variables page, `https://github.com/organizations/nightowlstudiollc/settings/variables/actions`
+  (this URL form is not yet checked in a browser).
+  "NOS Linux runners are down and the switch to GitHub-hosted runners failed, so jobs are stuck. On the page this
+  opens, set NOS_RUNNER to ubuntu-latest."
+- **W-LONG**, once per incident: `NOS_RUNNER` is still on the hosted runner 4 hours after the watchdog first read it there.
+  Link: section 9.
+  "NOS Linux runners have been off for 4 hours; jobs run on GitHub-hosted runners. Open the runner log on MIMOLETTE
+  to find the cause."
+- **W-FLAP**: the third switch of the pool to the hosted runner inside 24 hours, by any writer. Link: section 9.
+  "NOS Linux runners went down 3 times in 24 hours; jobs moved to GitHub-hosted runners each time. Open the runner
+  log on MIMOLETTE to find the repeating cause."
+- **W-BLIND-KEY**: 6 skipped checks in a row (about 1 hour), and the last one failed because GitHub refused the
+  watchdog's sign-in (HTTP 401 or 403). Link: section 1.
+  "The NOS Linux runners' watchdog has not worked for 1 hour: GitHub refused its key. It cannot move jobs if the
+  runners fail. Check its GitHub App and key."
+- **W-BLIND-OTHER**: the same, for any other cause (GitHub 5xx or 429, network, internal error). Link: this section.
+  "The NOS Linux runners' watchdog has not worked for 1 hour: GitHub or the network did not answer. It cannot move
+  jobs if the runners fail. Check githubstatus.com."
+  If GitHub is up, watch one tick with `npx wrangler@4 tail` (section 7) to see the error.
+- **W-OK**, quiet: the condition of a W-BLOCKED, W-LONG or W-BLIND page has cleared. W-FLAP has no "fixed" notice.
+  "NOS Linux runners: fixed. The problem in the last page has cleared."
+
+The SWM macOS runners get the same watchdog texts with "SWM macOS runners" and `SWM_MACOS_RUNNER` (`macos-latest`).
+
+**Supervisor (on MIMOLETTE).** It pages once per incident, after 1 hour of continuous failure:
+
+- The clock starts at the first failed pass of any cause: a self-check, the token, a failed start, or a failed
+  reload of the updater (section 5). A change of cause does not restart it.
+- Only a good pass (every check true, no failed start) ends the incident. A pass cut short by a signal,
+  or one where only GitHub answered 5xx or 429 to a runner request, neither starts nor ends it.
+- The page names the cause of the latest failed pass.
+- The clock lives in `~/.local/state/nos-runner/incident` (`since=`, `paged=`, `cause=`), so a supervisor restart keeps it.
+  Delete that file only to start the clock again.
+
+The pages:
+
+- **L-FIREWALL**: the pf guard's ok file is missing or older than 10 minutes. Link: section 9.
+  "NOS Linux runners: the firewall guard that keeps job VMs off the home network is not confirmed, so no runner
+  starts. Jobs move to GitHub-hosted runners. Read the guard log."
+- **L-CONTAINER**: Apple's container service does not answer. Link: section 10.
+  "NOS Linux runners: Apple's container service does not answer, so no runner starts. Jobs move to GitHub-hosted
+  runners. On MIMOLETTE run: container system start"
+- **L-NETWORK**: a job VM is outside the guarded network, or `container ls` has no IP column. Link: section 11.
+  "NOS Linux runners: a job VM got an address outside the guarded network, so starts are blocked until you clear it.
+  Jobs move to GitHub-hosted runners. Follow the runbook."
+- **L-IMAGE**: the runner image is missing. Link: section 5.
+  "NOS Linux runners: the runner image is missing, so no runner starts. Jobs move to GitHub-hosted runners. On
+  MIMOLETTE run: /bin/bash ~/.local/share/dev-env/scripts/nos-runner/install.sh"
+- **L-DISK**: under 20 GB free on the home disk, or `df` did not answer. Link: section 12.
+  "NOS Linux runners: MIMOLETTE's disk is below 20 GB free or did not answer, so no runner starts. Jobs move to
+  GitHub-hosted runners. Free disk space."
+- **L-KEY**: the supervisor cannot mint a GitHub App token. Link: section 2.
+  "NOS Linux runners: the supervisor cannot sign in to GitHub, so no runner starts. Jobs move to GitHub-hosted
+  runners. Check its key in the Keychain."
+- **L-START**: any other failure: starts keep failing, or the updater reload keeps failing. Link: section 9.
+  "NOS Linux runners: new runners keep failing to start. Jobs move to GitHub-hosted runners. Read the log: tail -n
+  100 ~/Library/Logs/nos-runner.log"
+- **L-OK**, quiet: the first good pass after a page. "NOS Linux runners: fixed. Runners start again."
+
+**Updater:** LU-STALE after 24 hours with no good pass, and LU-OK after it (section 5).
+
+**Logged, never sent:** the supervisor's switch of `NOS_RUNNER` (`kind=failover`), a failed write of it
+(`kind=variable-write`), a new wrong-network marker (`kind=subnet-marker`), and a changed updater plist
+(`kind=updater-plist`, from `install.sh`). The watchdog sends nothing at a failover, nor for a new
+variable or a hold.
+
+One long outage can send two pages: the supervisor's cause page at 1 hour and the watchdog's W-LONG at 4 hours.
 
 **Alert drill.** Test both alert paths without failing anything:
 
 - Supervisor, on MIMOLETTE: `/bin/bash ~/.local/libexec/nos-runner/supervisor.sh test-alert`.
-  It sends "NOS runner drill: supervisor alert path" and exits 0 only when ntfy accepted it.
+  It sends "NOS Linux runners drill: supervisor alert path (HH:MM). No action needed." at quiet priority (2)
+  and exits 0 only when ntfy accepted it.
+  Add `page` (`supervisor.sh test-alert page`) to send "NOS Linux runners drill (page): supervisor alert path (HH:MM).
+  Test of a page; no action needed." at page priority (4): after a deploy, check that the phone makes a sound.
   It reads the topic from `~/.config/nos-runner/env` and touches no VM, slot or variable.
 - Watchdog, from `workers/nos-runner-watchdog/`: `npx wrangler@4 kv key put drill 1 --binding STATE --remote`.
-  The next tick sends "NOS runner drill: watchdog alert path" at quiet priority (no sound), then deletes `drill`.
-  To test the page priority (the phone makes a sound), put the value `page` instead of `1`:
-  `npx wrangler@4 kv key put drill page --binding STATE --remote`. That sends "NOS runner drill: watchdog page path".
-  Read the result with `npx wrangler@4 kv key get drill-result --binding STATE --remote`: `ok`, `tries` (1 to 3) and `mode`.
+  The next tick sends "NOS Linux runners drill: watchdog alert path. No action needed.", then deletes `drill`.
+  Read the result with `npx wrangler@4 kv key get drill-result --binding STATE --remote`: `ok` and `tries` (1 to 3).
   KV reads can lag a write by about 2 minutes.
-- Watchdog, macOS pool: the same, with the prefixed keys:
+  The watchdog's page form is "NOS Linux runners drill: watchdog page path. No action needed.".
+  How to start it is not written here yet; see the Worker source.
+- Watchdog, SWM macOS runners: the same, with the prefixed keys:
   `npx wrangler@4 kv key put swm-macos:drill 1 --binding STATE --remote`.
-  The next macOS tick (up to about 10 minutes) sends "macOS runner: drill of the watchdog alert path. No action needed."
-  The value `page` sends "macOS runner: drill of the watchdog page path. No action needed." at page priority.
+  The next macOS tick (up to about 10 minutes) sends "SWM macOS runners drill: watchdog alert path. No action needed."
   Read `npx wrangler@4 kv key get swm-macos:drill-result --binding STATE --remote`.
   The NOS pool must send no new alert. A plain `drill` key belongs to NOS, and the macOS tick does not touch it.
 
@@ -310,12 +379,68 @@ Key lines to look for:
   for a job, so the supervisor deleted it and stops the VM. A fresh VM starts in its place. One slot restarts per pass.
   A `delete failed (HTTP 422)` line instead means the runner had just taken a job; the VM keeps running.
 - `container run failed`: a failed start. Three in a row fail over.
-- `NOS_RUNNER set to ubuntu-latest`: the supervisor failed over. The reason follows.
+- `NOS_RUNNER set to ubuntu-latest`: the supervisor failed over. The reason follows. No push goes out for it.
+- `incident opened (cause …)`: the first failed pass; the 1-hour clock starts (section 8).
+  `incident ended after N s; no page was delivered for it`: a good pass ended it before a page went out.
 - `stopping: switching NOS_RUNNER`: the supervisor got SIGTERM.
 - `held at <value>; not changed`: a manual hold is set, so the supervisor did not fail over the variable.
 - `could not be stopped; runner … deleted`: the container apiserver did not answer. The idle runner was removed
   from GitHub, and the next pass with a working `container ls` stops the VM.
 - `no IPv4 address in container ls yet`: a VM has no IP yet. Normal for a few seconds after a start.
 - `ntfy delivery failed`: an alert did not send. Check the topic and the network.
-- `updater plist changed`: run `install.sh` by hand.
+- `updater plist changed: reloading com.nightowlstudio.nos-runner-update`: the supervisor reloads the updater (section 5).
+  `cannot reload com.nightowlstudio.nos-runner-update`: that reload failed; the next pass tries again.
 - `git update failed; will retry` (update log): the fetch or the fast-forward failed, so the clone is behind. The updater retries. If it repeats, run `git -C ~/.local/share/dev-env fetch origin` and `git -C ~/.local/share/dev-env merge --ff-only origin/main` by hand to see the error.
+
+## 10. The container service does not answer
+
+Page L-CONTAINER. `container ls` failed, timed out (60 s) or printed no header on every pass for 1 hour.
+No NOS VM starts, and idle runners are removed from GitHub.
+
+On MIMOLETTE, in a GUI login session, run:
+
+```bash
+container system start
+```
+
+Then check that `container ls` prints its `ID IMAGE ...` header. The next supervisor pass (about 30 s) starts the slots.
+If this incident paged, "NOS Linux runners: fixed. Runners start again." follows.
+
+While the service is down, no NOS VM holds 192.168.64.0/24, so Tart (the SWM macOS runners) can take that subnet.
+The macOS guard then blocks every macOS start. This was seen on 2026-12-01; the link between the two is not proven.
+After the service is back, check the SWM macOS runners too (`docs/runbooks/swm-macos-runner.md`, section 11).
+
+What is verified, and what is not:
+
+- `container system start` restored the NOS Linux runners once: on 2026-12-01 at 11:05 PST, and slot 1 started at 11:05:50.
+- The same fault is in the supervisor log on 2026-11-16 and on 2026-11-30. On 2026-11-30 it started at 10:39 and lasted about 25 hours.
+- Not verified: why the service stops answering, and that `container system start` is enough every time.
+  If it does not help, there is no tested next step yet. Read the supervisor log (section 9).
+
+## 11. A job VM is on the wrong network
+
+Page L-NETWORK. A `mimolette-*` VM had an IPv4 address outside 192.168.64.0/24, the network the pf rules cover,
+or `container ls` had no IP column. The supervisor stopped every VM and wrote `~/.local/state/nos-runner/subnet-bad`,
+which names the VM and its address. No VM starts while that file exists. It does not clear itself.
+
+1. Read the marker: `cat ~/.local/state/nos-runner/subnet-bad`.
+2. Fix the container network, so that new VMs get a 192.168.64.x address.
+   No tested procedure for this step exists yet. One known way the subnets can collide: while the container service
+   is down, Tart can take 192.168.64.0/24 (section 10).
+3. Delete `~/.local/state/nos-runner/subnet-bad`.
+4. The next pass starts the slots. Check the supervisor log for `started mimolette-N-…`,
+   and check that the new VMs show a 192.168.64.x address in `container ls`.
+
+## 12. Disk low
+
+Page L-DISK. Free space on the home disk (`NOS_DISK_PATH`, default `$HOME`) was under 20 GB (`NOS_MIN_FREE_GB`),
+or `df` did not answer, on every pass for 1 hour. No VM starts while it lasts.
+
+Check the free space with `df -h ~`.
+
+The scripts have no cleanup command. Old runner image tags are never removed (section 5, "Image change"):
+each change under `scripts/nos-runner/image/` builds a new `nos-runner:<RUNNER_VERSION>-<hash>` tag, and the old ones stay.
+Removing old tags by hand is the only cleanup this runbook names; no command for it is tested here.
+Keep the tag named in `~/.local/libexec/nos-runner/image.tag`: the supervisor runs that one.
+
+When free space is 20 GB or more again, the next pass starts the slots.
