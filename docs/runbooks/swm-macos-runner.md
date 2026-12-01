@@ -34,7 +34,9 @@ launchd starts the supervisor in `gui/<uid>`, so Tart runs there too, never thro
   ```
 
 - Alerts reuse the NOS ntfy topic from `~/.config/nos-runner/env` (`NTFY_TOPIC=...`, mode 0600).
-  Every message starts with `macOS runner:`. The topic is a secret. Never commit it.
+  Every message for this pool starts with `SWM macOS runners`. The topic is a secret. Never commit it.
+- A page `the supervisor cannot sign in to GitHub` links here: the supervisor could not mint a token with this key for 1 hour.
+  Check the key with the command below.
 
 ## 2. Install the pf guard (sudo)
 
@@ -64,7 +66,8 @@ It then renders `~/Library/LaunchAgents/com.smartwatermelon.swm-macos-runner.pli
 - The plist sets `TART_HOME=/Volumes/extra-vieille/Caches/tart`, `RunAtLoad`, `KeepAlive` and `ExitTimeOut` 300.
   A stop takes at most about 230 s (stop 60, delete 120, runner DELETE 30, ntfy 20), so 300 leaves margin.
 - `install.sh` refuses a topic with characters outside `A-Za-z0-9_.-`. It warns, and sends no alerts, when there is no topic.
-- The updater (section 3a) installs a change under `scripts/swm-macos-runner/` by itself. Run `install.sh` by hand only when the change touches the updater's own plist.
+- The updater (section 3a) installs a change under `scripts/swm-macos-runner/` by itself. When the change touches the updater's own plist,
+  the supervisor reloads the updater's job (section 3a). No hand run is needed.
   The log is `~/Library/Logs/swm-macos-runner.log`.
 - Optional env-file lines `SWM_<NAME>_S=<seconds>` (for example `SWM_CLONE_LIMIT_S=1` for the hang drill) go into the supervisor plist on the next `install.sh` run.
   `install.sh` refuses any other `SWM_` line, and a knob set twice, before it installs anything.
@@ -77,7 +80,9 @@ Drill the alert path (touches no VM):
 /bin/bash ~/.local/libexec/swm-macos-runner/supervisor.sh test-alert
 ```
 
-That sends a quiet drill (ntfy priority 2). Add `page` to send it at ntfy priority 4 (page) instead of 2 (quiet). Whether the phone makes a sound depends on the ntfy app settings.
+That sends a quiet drill (ntfy priority 2): `SWM macOS runners drill: supervisor alert path (HH:MM). No action needed.`
+Add `page` to send it at ntfy priority 4 (page) instead: `... (HH:MM). Page-priority test: this one should make a sound.`
+Whether the phone makes a sound depends on the ntfy app settings. The drills carry no tap-through link.
 
 ## 3a. The updater
 
@@ -101,20 +106,27 @@ The updater job runs `update.sh` at load and every 600 s. It always exits 0.
   A 404 also keeps the wait: GitHub answers 404 for a missing permission too, so it does not prove the runner is idle.
   `SWM_UPDATE_IDLE_CHECK_S=0` turns the check off.
   It does not end runners in a pass whose `update_wait` gave up, so an update that keeps failing to install does not end every runner.
-- **A long-pending update alerts.** `update-pending` holds the epoch when it was first written. When it is older than `SWM_UPDATE_PENDING_ALERT_S` (21600 s, 6 h),
-  the updater sends one `macOS runner: an update has been pending for ...` alert and writes `update-pending-alerted`. That marker goes when `update-pending` goes.
-  `SWM_UPDATE_PENDING_ALERT_S` is the one env-file knob that `install.sh` also writes into the updater plist.
 - If `install.sh` fails, the version stays unmarked and the next run tries again.
-- The updater never reloads itself. When a change touches its own plist, run `install.sh` by hand.
-- **Failed updates alert.** A pass fails when the git fetch or fast-forward fails, the revision cannot be read, or `install.sh` fails.
-  A pass that only waits for a running job is not a failure and does not change the count.
-  The updater counts consecutive failed passes in `~/.local/state/swm-macos-runner/update-fails`.
-  At 6 (one hour) it sends one `macOS runner: the updater has failed 6 passes in a row. Last failure: ...` alert and writes `update-alerted`; later failures stay quiet.
-  The first good pass after that sends `macOS runner: the updater works again.` and clears both files.
-  `SWM_UPDATE_ALERT_AFTER` overrides the threshold, but `install.sh` does not carry it into the plist: a hand edit of the plist lasts only until the next `install.sh`. A failed ntfy delivery is retried on the next failed or good pass.
-  The updater needs `NTFY_TOPIC` in its plist, which `install.sh` now writes from the env file (the topic and `SWM_UPDATE_PENDING_ALERT_S`, not the supervisor knobs).
-  The updater cannot reload its own plist, so one hand run of `install.sh` is needed to turn the alert on.
+- **The supervisor reloads the updater.** The updater cannot boot out its own job: that would kill the `install.sh` it runs.
+  So when `install.sh`, run by the updater, finds that the updater's plist changed, it writes `~/.local/state/swm-macos-runner/updater-reload`.
+  The supervisor (a separate launchd job) looks for that file at the start of each pass, when no job VM runs.
+  It boots the updater's job out, waits until it is gone, bootstraps it again, and then deletes the file.
+  It never touches its own job. While the updater job is running (`state = running`), it waits for a later pass, so it never cuts an install short.
+  A reload that fails keeps the file, is logged as `could not bootstrap ...`, and fails the pass: no runner starts until it works.
+  After 1 hour of that, the supervisor pages `runners keep failing to start` (section 7).
+  A hand run of `install.sh` still reloads the updater itself and deletes the file.
+- **One page after 24 hours without a good update.** A good pass is one that ends up to date or installs the new version.
+  A pass that fails (git fetch or fast-forward, unreadable revision, `install.sh`) is not good. A pass that waits for a running job is not good either.
+  The first pass that is not good writes its epoch to `~/.local/state/swm-macos-runner/update-bad-since`.
+  When that is 24 hours old (`SWM_UPDATE_STALE_S`, 86400 s), the updater pages once and writes `update-alerted`:
+
+  > SWM macOS runners: no update has installed for 24 hours, so the runner keeps old code. Read the log: ~/Library/Logs/swm-macos-runner-update.log
+
+  The page links to this section. The first good pass after the page sends a quiet `SWM macOS runners: fixed. Updates install again.` and clears both files.
+  A good pass with no page sends nothing. A failed ntfy delivery is retried on the next pass.
+  `SWM_UPDATE_STALE_S` is not carried into the plist by `install.sh`. The updater needs `NTFY_TOPIC` in its plist, which `install.sh` writes from the env file.
   Until then the updater logs `NTFY_TOPIC is unset` and sends nothing.
+  Files from the older updater: `update-fails` is deleted on the next good pass; an `update-alerted` or `update-pending-alerted` left by an older page gets the "fixed" notice.
 - The log is `~/Library/Logs/swm-macos-runner-update.log`.
 
 Stop the updater (the supervisor keeps running):
@@ -137,7 +149,8 @@ tail -f ~/Library/Logs/swm-macos-runner.log
 ```
 
 `image ... is missing; building it` starts the build. The limit is 2700 s.
-A build that fails sends `macOS runner: image build failed: ...`. Fix the cause and wait: the next pass tries again.
+A build that fails is a failed pass (`pass failed (start, ...): image ... could not be built`). Fix the cause and wait: the next pass tries again.
+If it keeps failing for 1 hour, the supervisor pages `runners keep failing to start` (section 7).
 
 ## 5. The TCC Allow, and how a hang shows up
 
@@ -146,8 +159,9 @@ Until someone clicks **Allow**, a launchd job hangs with no log line. The prompt
 
 - Click **Allow** on the prompt when it shows.
   The grant is keyed to tart's code signature, so it should survive upgrades (not proven until a real upgrade).
-- A hang shows up as a start that does not finish in its time limit. The supervisor then sends
-  `macOS runner: tart is hung (...). The removable-volume TCC prompt may need Allow.`
+- A hang shows up as a Tart call that does not finish in its time limit (`pass failed (hung, ...)` in the log).
+  After 1 hour of failed passes the supervisor pages, with a link to this section:
+  `SWM macOS runners: Tart is stuck waiting for a permission click, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE's screen, click Allow.`
 - If the prompt is gone: System Settings, Privacy and Security, Files and Folders (or Full Disk Access), and turn `tart` on. Then restart the job:
 
   ```bash
@@ -162,7 +176,7 @@ Until someone clicks **Allow**, a launchd job hangs with no log line. The prompt
 gh variable set SWM_MACOS_RUNNER --org smartwatermelon --visibility all --body macos-26
 ```
 
-The watchdog sends one `held` alert and then leaves the variable alone. A hold is the only value it never changes.
+The watchdog sends no alert for a hold and leaves the variable alone. A hold is the only value it never changes.
 
 **Release.** Send jobs to this runner:
 
@@ -172,7 +186,7 @@ gh variable set SWM_MACOS_RUNNER --org smartwatermelon --visibility all --body m
 
 Or set it to `macos-latest`, and the watchdog moves it to `mimolette-macos` after healthy checks.
 Unsetting the variable no longer sends jobs to `macos-latest` for long: the watchdog creates it again as `mimolette-macos`
-(an `online` alert) about 20 minutes later. To keep jobs hosted, hold.
+about 20 minutes later, with no alert. To keep jobs hosted, hold.
 
 **After a manual fix.** After you repair the runner by hand, do not wait for the watchdog to recover. Do this:
 
@@ -184,7 +198,7 @@ Unsetting the variable no longer sends jobs to `macos-latest` for long: the watc
    gh variable set SWM_MACOS_RUNNER --org smartwatermelon --visibility all --body mimolette-macos
    ```
 
-3. Expect no "recovered" alert, because the watchdog sees a change it did not make and resets its miss and good counts.
+3. The watchdog sees a change it did not make and resets its miss and good counts.
    If the runner is unhealthy, the watchdog fails over again after 2 bad checks (about 20 minutes).
 
 **Full stop.** Hold first, so no job waits for a runner that is gone, and so the watchdog does not start a failover or move it back.
@@ -205,37 +219,60 @@ for this pool, see "To stop one pool" in `docs/runbooks/nos-runner.md`, section 
 
 ## 7. Alerts and logs
 
-All alerts go to the NOS ntfy topic and start with `macOS runner:`. A page is ntfy priority 4; a quiet message is priority 2.
-The supervisor pages once per incident: after a page it sends no more pages until a job runs to the end, and then it sends
-one quiet `recovered` message. A new kind of failure inside an open incident does not page again. Each send also logs a line
-that starts `ALERT class=`. `pf` and `tart-hung` page on the first failed pass. `disk`, `build` and failed starts page after 3
-failed passes in a row, of any kind. These are pages:
+All alerts go to the NOS ntfy topic. Every text for this pool starts with `SWM macOS runners`.
+A page is ntfy priority 4 and carries a tap-through link (ntfy `Click`) to the runbook section for its fault.
+A "fixed" notice is quiet (priority 2) and goes out only when the same sender paged for that incident. Each send logs a line
+that starts `ALERT class=`; a send held back because the incident already paged logs `ALERT class=none`.
 
-- `pf LAN block not confirmed: ...`. No VM runs until the guard's ok files confirm the block. Check `/var/log/nos-runner-pf.log`.
-- `disk check failed: ...`. Free space on the Tart volume is under 60 GB, or `df` did not answer.
-- `image build failed: ...`. See section 4.
-- `tart is hung (...)`. See section 5.
-- `N starts failed in a row; last: ...`. Three failed starts in a row. Read the log.
-- `the updater has failed 6 passes in a row` and `an update has been pending for ...`. Also pages.
+**The supervisor's 1-hour clock.** The supervisor sends no page at once, for any cause. The clock starts at the first failed pass, of any cause.
+A change of cause does not reset it. Only a runner that is up resets it: its job command has run for `SWM_UPDATE_IDLE_CHECK_S` (300 s)
+after the JIT handoff, or ended on its own (a job ran, or an idle or `SWM_JOB_MAX_S` end). A runner that exits at once does not count.
+When the failure has lasted 1 hour (`SWM_PAGE_AFTER_S`, 3600 s), it sends one page that names the cause of the latest failed pass.
+The clock is `since=` in `~/.local/state/swm-macos-runner/slot`, so a restart of the supervisor does not reset it.
+After three failed passes in a row the supervisor waits `SWM_BACKOFF_S` (600 s) between passes, but it wakes at the 1-hour mark to send the page.
+The first runner up after a page sends `SWM macOS runners: fixed. A runner is up again.`
 
-These are quiet: `recovered; runner ... ran a job again`, `the updater works again`, and the drill.
+Supervisor pages (cause in the log, then text and link):
 
-The watchdog Worker sends these, from the same ntfy topic. Each one starts with `macOS runner:`:
+- `firewall`: `SWM macOS runners: the firewall guard that keeps job VMs off the home network is not confirmed, so no runner starts. Jobs move to GitHub-hosted runners. Read the guard log.`
+  The guard's ok file is missing or older than 10 minutes, or the IPv6 ok file was not renewed after the VM started.
+  The guard log is `/var/log/nos-runner-pf.log` (section 2). Links here.
+- `network`: `SWM macOS runners: a job VM got an address outside the guarded network, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE run: container system start`
+  Links to section 11.
+- `disk`: `SWM macOS runners: the macOS VM disk is below 60 GB free or did not answer, so no runner starts. Jobs move to GitHub-hosted runners. Free disk space.`
+  Links to section 12.
+- `hung`: `SWM macOS runners: Tart is stuck waiting for a permission click, so no runner starts. Jobs move to GitHub-hosted runners. On MIMOLETTE's screen, click Allow.`
+  Links to section 5.
+- `key`: `SWM macOS runners: the supervisor cannot sign in to GitHub, so no runner starts. Jobs move to GitHub-hosted runners. Check its key in the Keychain.`
+  The supervisor could not mint a `swm-runner` token. Links to section 1.
+- `start`: `SWM macOS runners: runners keep failing to start. Jobs move to GitHub-hosted runners. Read the log: tail -f ~/Library/Logs/swm-macos-runner.log`
+  Any other cause: a failed image build (section 4), a runner from the last slot that GitHub will not delete (HTTP 422 while it shows busy),
+  no IP, a guest that is not ready, a runner that exits at once, or a failed reload of the updater (section 3a). Links here.
 
-- `down. SWM_MACOS_RUNNER set to macos-latest; stuck runs cancelled for re-run.` Two checks in a row found no healthy runner.
-- `recovered. SWM_MACOS_RUNNER set to mimolette-macos.` The runner is healthy again.
-- `online. SWM_MACOS_RUNNER was unset, now mimolette-macos.` The variable did not exist, and the watchdog created it.
-- `held. SWM_MACOS_RUNNER=<value>; the watchdog leaves it alone.` A hold. Sent once.
-- `watchdog skipping: <cause>`. Three ticks in a row were skipped. The variable is left alone.
-- `watchdog ok: ticks are running again.` after a skipping alert.
-- `drill of the watchdog alert path. No action needed.` A drill (`docs/runbooks/nos-runner.md`, section 8).
+The updater's page and its "fixed" notice are in section 3a.
 
-**An image rebuild sends a `down` and a `recovered` alert.** This is expected. The runner has one slot, and it is offline
+The watchdog Worker sends these for this pool, from the same ntfy topic. It sends no alert when it moves jobs to GitHub-hosted runners, or back.
+
+- `SWM macOS runners are down and the switch to GitHub-hosted runners failed, so jobs are stuck. On the page this opens, set SWM_MACOS_RUNNER to macos-latest.`
+  A page at once. It links to the smartwatermelon org's Actions variables page.
+- `SWM macOS runners have been off for 4 hours; jobs run on GitHub-hosted runners. Open the runner log on MIMOLETTE to find the cause.`
+  A page, once per incident. Links here. One long outage can send two pages: the supervisor's cause page at 1 hour and this one at 4 hours.
+- `SWM macOS runners went down 3 times in 24 hours; jobs moved to GitHub-hosted runners each time. Open the runner log on MIMOLETTE to find the repeating cause.`
+  A page on the third switch to GitHub-hosted runners inside 24 hours. Links here.
+- `The SWM macOS runners' watchdog has not worked for 1 hour: GitHub refused its key. It cannot move jobs if the runners fail. Check its GitHub App and key.`
+  A page. Links to section 10.
+- `The SWM macOS runners' watchdog has not worked for 1 hour: GitHub or the network did not answer. It cannot move jobs if the runners fail. Check githubstatus.com.`
+  A page. Links here.
+- `SWM macOS runners: fixed. The problem in the last page has cleared.` Quiet, after one of the pages above except the 3-times page.
+- `SWM macOS runners drill: watchdog alert path. No action needed.` and, as a page, `SWM macOS runners drill: watchdog page path. No action needed.`
+  Drills (`docs/runbooks/nos-runner.md`, section 8).
+
+**An image rebuild moves jobs to GitHub-hosted runners for a while.** This is expected. The runner has one slot, and it is offline
 while the image builds (about 15 minutes) or while an update waits (up to 900 s). Two checks 10 minutes apart can both find
-no runner, so the watchdog fails over to `macos-latest`, then moves back after the runner returns. Between the two alerts
-new jobs run on GitHub-hosted runners, and a queued job is cancelled and re-run there. A gap between jobs
-(teardown, clone, boot) is shorter than 10 minutes and does not trigger it. Treat a `down` that follows an
-`image ... is missing; building it` log line as this, not as a fault.
+no runner, so the watchdog fails over to `macos-latest`, then moves back after the runner returns. It sends no alert for either move.
+Between the two, new jobs run on GitHub-hosted runners, and a queued job is cancelled and re-run there. A gap between jobs
+(teardown, clone, boot) is shorter than 10 minutes and does not trigger it. Each rebuild counts as one switch,
+so three rebuilds in 24 hours send the "went down 3 times" page.
 
 **Lost-run re-runs.** A restart of the supervisor (an update, `kickstart`, a logout) stops the job on the runner.
 The watchdog finds such a run and re-runs its failed jobs once. It sends no alert: a re-run after a restart is routine
@@ -258,8 +295,10 @@ The log is `~/Library/Logs/swm-macos-runner.log`. Key lines:
 - `update pending and runner N idle ...` / `runner ... ended idle for the pending update`: an idle runner made way for an update.
 - `runner N idle for S s (limit L s); ending VM ...` / `runner ... ended idle after SWM_IDLE_MAX_S`: a runner waited `SWM_IDLE_MAX_S` (default 3600, `0` disables) after its JIT handoff with no job, so the supervisor deregistered it and starts a fresh VM. Not a failure. `idle past SWM_IDLE_MAX_S but runner N not deleted (HTTP 422 ...)` means it was running a job and keeps it; that line shows once per runner. The limit is checked every `SWM_UPDATE_IDLE_CHECK_S`, so `SWM_UPDATE_IDLE_CHECK_S=0` turns it off too.
 - `runner ... finished its job`: a job ended.
-- `pass failed (<kind>, try N): ...`: a failed pass and why.
-- `fails in a row; next pass in N s`: the supervisor is backing off.
+- `pass failed (<cause>, try N, failing for S s): ...`: a failed pass, its cause (`firewall`, `network`, `disk`, `hung`, `key`, `start`), and how long the incident has lasted.
+- `fails in a row; next pass in N s`: the supervisor is backing off. `page due in N s; next check then`: it wakes early to send the page.
+- `runner ... is up; failing since N min, clock reset`: a runner came up and ended the incident.
+- `reloaded com.smartwatermelon.swm-macos-runner-update because its plist changed` / `updater plist changed but ... is running; reload waits for a later pass`: section 3a.
 - `sweep: removing leftover VM ...`: it deleted a VM an earlier run left. Normal after a stop.
 - `stopping on SIGTERM`: someone stopped the job.
 
@@ -328,3 +367,53 @@ Andrew creates it in the GitHub UI (smartwatermelon org, Settings, Developer set
    `docs/runbooks/nos-runner.md` section 3 (convert the key) and section 7 (the three `SWM_*` secrets).
 
 Check the key by minting a token only through the Worker. Never read `swm-macos:token`: it holds a live installation token.
+
+## 11. A job VM is on the wrong network
+
+The pf rules that keep job VMs off the home network cover only `192.168.65.0/24`. When a new VM gets any other address,
+the supervisor deletes it before it hands over a runner, and the pass fails with the cause `network`. The log shows
+`VM mimolette-macos-... has IP '...', outside 192.168.65.0/24`. Every pass tries again, so the fault clears by itself once VMs get the right address.
+After 1 hour the supervisor pages, with a link to this section.
+
+Seen on 2026-12-01 at 11:03 PST: the VM got `192.168.64.3`. The Apple container service (the NOS Linux runners' VM system)
+had not answered since 2026-11-30, so no NOS VM held `192.168.64.0/24`, and Tart took that subnet.
+The fault cleared after `container system start`. That link is not proven: the cause is a guess from one event.
+
+The first thing to try, in a terminal on MIMOLETTE:
+
+```bash
+container system start
+```
+
+It cleared the fault once, on 2026-12-01. Then watch the log for `runner ... handed its JIT config`:
+
+```bash
+tail -f ~/Library/Logs/swm-macos-runner.log
+```
+
+If the VMs still get the wrong address, no other fix is known yet. Do not widen the pf rules to the other subnet: they exist to keep job VMs off the LAN.
+The NOS runbook (`docs/runbooks/nos-runner.md`) covers the container service.
+
+## 12. Disk low on the macOS VM disk
+
+Before each VM, the supervisor checks free space on the Tart volume, `/Volumes/extra-vieille/Caches/tart` (`TART_HOME`).
+It starts no VM when less than 60 GB is free (`SWM_MIN_FREE_GB`), or when `df` does not answer in 20 s (`SWM_DF_LIMIT_S`).
+The pass fails with the cause `disk`, and after 1 hour the supervisor pages, with a link to this section.
+
+See how much is free, and whether the volume answers:
+
+```bash
+df -h /Volumes/extra-vieille/Caches/tart
+```
+
+If `df` hangs or the path is missing, the volume is not mounted or not answering. Fix that first.
+
+To see the images and VMs on the volume:
+
+```bash
+TART_HOME=/Volumes/extra-vieille/Caches/tart tart list
+```
+
+The scripts have no cleanup command. They already remove what is theirs to remove: each pass deletes leftover `mimolette-macos-*` VMs,
+and a good image build deletes the older `swm-macos-runner-*` images. What is left is the current runner image, the base image Tart pulled,
+and anything else on the volume. Free space by hand. If you delete the current runner image, the next pass builds it again (about 15 minutes, section 4).
