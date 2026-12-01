@@ -20,7 +20,7 @@ SYS="${T}/sys"
 HOMEDIR="${T}/home/tester"
 LOG="${T}/calls.log"
 mkdir -p "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
-  "${SYS}/Applications/Bar.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
+  "${SYS}/Applications/Bar.app" "${SYS}/Applications/Phoneish.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
 
 pass=0
 fail=0
@@ -59,13 +59,19 @@ for u in awk grep cat ls perl sleep; do
 done
 # Generic stub: prints its name and arguments.
 for n in sw_vers system_profiler sysctl sysadminctl profiles systemextensionsctl networksetup fdesetup \
-  softwareupdate pmset lsof AssetCacheManagerUtil brew bioutil nvram sfltool dscl systemsetup sharing bputil sqlite3; do
+  softwareupdate pmset AssetCacheManagerUtil brew bioutil nvram sfltool dscl systemsetup sharing bputil sqlite3; do
   mkstub "${n}" <<'EOS'
 echo "stub-${0##*/} $*"
 EOS
 done
 mkstub ssh-keygen <<'EOS'
 printf '256 SHA256:ZZfpOne me@host (ED25519)\n3072 SHA256:ZZfpTwo other comment words (RSA)\n'
+EOS
+mkstub lsof <<'EOS'
+case "$*" in
+  *TCP*) printf 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nlaunchd 1 root 7u IPv6 0x1 0t0 TCP *:2222 (LISTEN)\nlaunchd 1 root 8u IPv4 0x2 0t0 TCP *:5900 (LISTEN)\nlaunchd 1 root 9u IPv4 0x3 0t0 TCP 127.0.0.1:445 (LISTEN)\nx 2 u 4u IPv4 0x4 0t0 TCP *:7000 (LISTEN)\n' ;;
+  *) echo "stub-lsof $*" ;;
+esac
 EOS
 mkstub id <<'EOS'
 case "$1" in -un) echo tester ;; *) echo 501 ;; esac
@@ -110,17 +116,21 @@ case "$4" in
 esac
 EOS
 mkstub spctl <<'EOS'
-case "$*" in *Bar.app) echo "Bar.app: rejected"; exit 3 ;; *) echo "assessments enabled" ;; esac
+case "$*" in *Bar.app) echo "Bar.app: rejected"; exit 3 ;;
+  *Phoneish.app) printf 'Phoneish.app: rejected\norigin=Apple iPhone OS Application Signing\n'; exit 3 ;; *) echo "assessments enabled" ;; esac
 EOS
 mkstub launchctl <<'EOS'
-case "$2" in
-  system/com.apple.smbd) echo 'Bad request.'; echo 'Could not find service "com.apple.smbd" in domain for system'; exit 113 ;;
+case "$1 $2" in
+  "print-disabled system") [ -z "${STUB_PD_FAIL:-}" ] || { echo "boom-pd"; exit 5; }; printf '\tdisabled services = {\n\t\t"com.openssh.sshd" => enabled\n\t\t"com.apple.screensharing" => disabled\n\t\t"com.openssh.sshd-x" => disabled\n\t}\n' ;;
+  *system/com.apple.smbd) echo 'Bad request.'; echo 'Could not find service "com.apple.smbd" in domain for system'; exit 113 ;;
   *) echo "state = running" ;;
 esac
 EOS
 mkstub defaults <<'EOS'
 case "$*" in
   *LoginHook) echo "The domain/default pair of (x, LoginHook) does not exist"; exit 1 ;;
+  *AirplayRecieverEnabled) echo "Error: Could not find key 'AirplayRecieverEnabled' in domain 'x'."; exit 1 ;;
+  *com.apple.nat) printf '{\n    NAT =     {\n        AirPort =         {\n            Enabled = 0;\n        };\n        Enabled = 1;\n    };\n}\n' ;;
   *) echo "stub-defaults $*" ;;
 esac
 EOS
@@ -192,7 +202,7 @@ system_profiler~SPHardwareDataType
 sysctl~-n~(hw\.model|kern\.boottime)
 scutil~(--get~ComputerName|--nc~list)
 sysadminctl~-(guestAccount|autologin|screenLock)~status
-defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginUser|GuestEnabled|LoginHook|LogoutHook)|com\.apple\.SoftwareUpdate|\.GlobalPreferences~LDMGlobalEnabled|SystemConfiguration/com\.apple\.nat)
+defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginUser|GuestEnabled|LoginHook|LogoutHook)|com\.apple\.SoftwareUpdate|com\.apple\.RemoteManagement|SystemConfiguration/com\.apple\.smb\.server~AllowGuestAccess|\.GlobalPreferences~LDMGlobalEnabled|SystemConfiguration/com\.apple\.nat)
 defaults~read~__T__/home/tester/Library/Preferences/(com\.apple\.screensaver~askForPassword(Delay)?|com\.apple\.controlcenter~AirplayRecieverEnabled)
 defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled
 sqlite3~-noinit~-safe~-readonly~-header~-separator~\|~-cmd~\.timeout 3000~--~file:__T__/(sys|home/tester)/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*
@@ -314,6 +324,22 @@ check "private key contents never printed" lacks "${B1}" "PRIVATE-KEY-BYTES"
 check "private key name is listed" has "${B1}" "id_test"
 check "both app dirs are assessed" bash -c "grep -qF 'Foo.app' '${B1}' && grep -qF 'Bar.app' '${B1}'"
 
+check "status: ssh override read, port 22 not matched by 2222" has "${B1}" "STATUS: com.openssh.sshd: launchd override enabled; TCP listener on port 22: no"
+check "status: a label prefix does not match a longer label" lacks "${B1}" "com.openssh.sshd: launchd override disabled"
+check "status: screen sharing disabled, listener on 5900" has "${B1}" "STATUS: com.apple.screensharing: launchd override disabled; TCP listener on port 5900: yes."
+check "status: smbd not in the override list, listener on 445" has "${B1}" "STATUS: com.apple.smbd: launchd override not set (the macOS default applies); TCP listener on port 445: yes."
+check "status: not running is explained, not read as off" has "${B1}" 'STATUS: launchd state "not running" means no session is active now'
+check "status: ARD port without a listener" hasre "${B1}" "^STATUS: TCP listener on port 3283 \\(Apple Remote Desktop\\): no"
+check "status: AirPlay port listener" hasre "${B1}" "^STATUS: TCP listener on port 7000 .*: yes\\.$"
+check "unproven AirPlay key: absent is NOT DETERMINED, not ABSENT" has "${B1}" "NOT DETERMINED: key or value is not set; the key may be wrong"
+check "ordinary absent key is still ABSENT" has "${B1}" "ABSENT: key or value is not set"
+check "Internet Sharing prints the nested dict whole" has "${B1}" "|         AirPort =         {"
+
+B1F="${T}/b1f.txt"
+STUB_PD_FAIL=1 run "${B1F}" --offline
+check "failed print-disabled: override is not determined" has "${B1F}" "STATUS: com.openssh.sshd: launchd override not determined (print-disabled gave no list)"
+check "failed print-disabled: never claims not set" lacks "${B1F}" "launchd override not set"
+
 echo "== non-root run, online"
 : >"${LOG}"
 B2="${T}/b2.txt"
@@ -322,6 +348,10 @@ check "exits 0 online" test "$?" = "0"
 check "every external call is on the exact-argv allowlist (online)" allowlisted "${LOG}"
 check "softwareupdate runs with --no-scan when online" has "${LOG}" "softwareupdate~-l~--no-scan"
 check "Gatekeeper denial is a FINDING" has "${B2}" "FINDING: Gatekeeper assessment denied (spctl exit 3)"
+check "iPhone app rejection is a NOTE, not a FINDING" has "${B2}" "NOTE: iPhone or iPad app: spctl rejects these on a Mac by design; not a finding"
+ios_block="$(grep -A5 -F "spctl --assess --no-cache -vv -- ${SYS}/Applications/Phoneish.app" "${B2}")"
+check "iPhone app block found" test -n "${ios_block}"
+check "iPhone app gets no Gatekeeper FINDING" test "$(printf '%s\n' "${ios_block}" | grep -c FINDING)" = "0"
 
 echo "== root mode (forced, plan only: nothing runs)"
 : >"${LOG}"

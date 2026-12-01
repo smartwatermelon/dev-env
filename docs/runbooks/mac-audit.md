@@ -63,6 +63,9 @@ When a probe does not succeed, it adds one verdict line:
 
 - `NOT READABLE: <reason>`. Variants: `NOT READABLE (needs root)`, `command not found`, `timed out after Ns`. The reason comes from redacted text.
 - `ABSENT: ...`: the file, defaults key or launchd service does not exist. The real messages were checked on ASIAGO: `launchctl print` gives `Could not find service "..." in domain for system` (exit 113), and `defaults` gives `Could not find key` or `Domain ... not found`.
+- `NOT DETERMINED: <absent reason>; <why>`: the probe found nothing, but its key or source is not proven on current macOS, so "absent" proves nothing. Used for Find My (`nvram`), AirPlay Receiver, Remote Management and the SMB guest key.
+- `STATUS: ...`: a line the script derives from earlier output. For ssh, Screen Sharing and SMB it gives the `launchctl print-disabled system` override (`enabled`, `disabled`, or not set) and whether a TCP listener holds the port (22, 5900, 445). These are on-demand services: launchd holds the socket and starts the daemon per connection, so `state = not running` does not mean off. Listener lines are also printed for port 3283 (Apple Remote Desktop) and 7000 (AirPlay Receiver; the port meaning is unverified on macOS 27).
+- `NOTE: iPhone or iPad app ...`: `spctl` exit 3 with `origin=Apple iPhone OS Application Signing`. `spctl` rejects these apps on a Mac by design, so this is not a finding.
 - `FINDING: ...`: an unsigned binary (`codesign -dv` gives `code object is not signed at all`, exit 1, checked on ASIAGO), or a Gatekeeper denial (`spctl` exit 3, per its man page).
 - `NO MATCH: ...`, `SKIPPED: ...`, `SKIPPED AS ROOT: run by hand without sudo`.
 - `CHECK BY HAND: ...`: no proven way to read it.
@@ -79,7 +82,7 @@ When a probe does not succeed, it adds one verdict line:
   - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept, and so is a lone `(` or `{`, which opens a plist array or dict (so `AutoInstallProductKeys = (` is not masked). An `sshd -T` `PerSourcePenalties` line is exempt from the key rule (`noauth:` is a counter).
   - Also masked as `[REDACTED]`, with the label, the key type and the line kept (the audit needs to know a key or signature exists, not whose):
     - The Mac's serial number, Hardware UUID, Provisioning UDID and ECID (`Unique Chip ID (ECID)` in `bputil -d`).
-    - Email addresses. ssh algorithm names ending `@openssh.com` or `@libssh.org` are not treated as email.
+    - Email addresses. ssh algorithm names ending `@openssh.com`, or ending `@libssh.org` followed by a comma, a space or the line end, are not treated as email.
     - The person's name on a personal codesign `Authority=` line (`Apple Development:`, `Apple Distribution:` and the like). The certificate kind and the team id in parentheses stay. `Developer ID Application:` and `Developer ID Installer:` lines name a vendor and are printed in full.
     - Public IP addresses, as `[REDACTED: public IP]`: IPv4 outside 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 0/8 and 224/3 (carrier-grade NAT 100.64/10 is masked), and IPv6 global unicast (`2xxx:` or `3xxx:`). ULA, link-local and loopback addresses stay. A four-part version string that stands alone (`1.2.3.4`) is masked too; one glued to letters (`v1.2.3.4`) is not.
     - Bare tokens by prefix, anywhere in a line: `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xapp-`, `AKIA` plus 16 characters, `sk-` plus 20 or more, and JWT-shaped `eyJ...` strings with two dots.
@@ -92,6 +95,15 @@ When a probe does not succeed, it adds one verdict line:
 ## Apple Watch unlock
 
 No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131): `defaults domains` has no Watch domain (`com.apple.applewatch` does not exist), and `bioutil` has no Watch switch. The bundle prints `CHECK BY HAND: System Settings, Touch ID & Password, Apple Watch`. Look there on each Mac and note the result next to the bundle.
+
+## Unverified probes
+
+Each of these prints `NOT DETERMINED` when it finds nothing, because the key or source is not proven on macOS 27:
+
+- Find My: `nvram fmm-mobileme-token-FMM`. On ASIAGO it was absent while `system_profiler` said "Activation Lock Status: Enabled". Use the host section's Activation Lock line.
+- AirPlay Receiver: `AirplayRecieverEnabled` in the user's `com.apple.controlcenter`. An absent key may mean the default. Port 7000 is shown as a hint only.
+- Remote Management: `com.apple.RemoteDesktop.PrivilegedHelper` may not be the service Remote Management uses; `/Library/Preferences/com.apple.RemoteManagement` is not proven either. Port 3283 is shown as a hint.
+- SMB guest access: `AllowGuestAccess` in `com.apple.smb.server`. The per-share `guest access` lines of `sharing -l` are the proven source.
 
 ## Probe table
 
@@ -117,8 +129,9 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | security-posture | `bputil -d` | no (needs root) |
 | security-posture | `nvram fmm-mobileme-token-FMM` (presence only) | yes (variable absent on ASIAGO; its presence meaning is unproven) |
 | sharing-remote | `systemsetup -getremotelogin`, `-getremoteappleevents`, `sharing -l` | no (needs root) |
-| sharing-remote | `launchctl print system/<service>` for sshd, screensharing, smbd, RemoteDesktop | no (denied here) |
-| sharing-remote | `dscl`/`dscacheutil` for `com.apple.access_ssh`, `defaults read ...com.apple.nat` (Enabled lines only) | yes (`dscl` no) |
+| sharing-remote | `launchctl print system/<service>` for sshd, screensharing, smbd, RemoteDesktop, each followed by a `STATUS` line | no (denied here); the overrides and listeners were seen on ASIAGO under sudo |
+| sharing-remote | `defaults read .../SystemConfiguration/com.apple.smb.server AllowGuestAccess`, `defaults read /Library/Preferences/com.apple.RemoteManagement` | no (new; key and file not proven on macOS 27, so absent prints `NOT DETERMINED`) |
+| sharing-remote | `dscl`/`dscacheutil` for `com.apple.access_ssh`, `defaults read ...com.apple.nat` (whole file: the `Enabled` lines sit in nested dicts) | yes (`dscl` no) |
 | sharing-remote | AirPlay Receiver (`AirplayRecieverEnabled`, Apple's spelling), Bluetooth Sharing (`PrefKeyServicesEnabled`) | read yes; meaning of the value unproven |
 | sharing-remote | `AssetCacheManagerUtil status` | no (denied here) |
 | sharing-remote | `lsof -nP -iTCP -sTCP:LISTEN`, `lsof -nP -iUDP` | partial: other users' processes need root |

@@ -252,7 +252,6 @@ apply_filter() {
     f_uid500) f_uid500 ;;
     f_codesign) f_codesign ;;
     f_launchd_state) f_launchd_state ;;
-    f_nat) f_nat ;;
     f_presence) f_presence ;;
     f_authkeys) f_authkeys ;;
     f_envkeys) f_envkeys ;;
@@ -263,7 +262,7 @@ apply_filter() {
 
 # verdict: one line when the probe did not succeed. Keyed on exit status first, then on the tool's own message.
 verdict() {
-  local base="$1" tmo="$2" first="$3"
+  local base="$1" tmo="$2" first="$3" ab=""
   if [ "${CAP_RC}" = "142" ]; then
     emit "NOT READABLE: timed out after ${tmo}s"
     N_NOTREAD=$((N_NOTREAD + 1))
@@ -275,17 +274,10 @@ verdict() {
       emit "FINDING: unsigned: the code object has no signature"
       return 0
       ;;
-    *"No such file or directory"* | *"File Doesn't Exist"*)
-      emit "ABSENT: the file does not exist"
-      return 0
-      ;;
-    *"Could not find service"*)
-      emit "ABSENT: launchd has no such service"
-      return 0
-      ;;
+    *"No such file or directory"* | *"File Doesn't Exist"*) ab="the file does not exist" ;;
+    *"Could not find service"*) ab="launchd has no such service" ;;
     *"Does Not Exist"* | *"does not exist"* | *"Could not find key"* | *"Domain "*" not found"* | *"data was not found"*)
-      emit "ABSENT: key or value is not set"
-      return 0
+      ab="key or value is not set"
       ;;
     *"no crontab for"*)
       emit "ABSENT: no crontab"
@@ -293,7 +285,19 @@ verdict() {
       ;;
     *) ;;
   esac
+  if [ -n "${ab}" ]; then
+    # UNSURE: set before a probe whose key or source is not proven on current macOS; absent then proves nothing.
+    if [ -n "${UNSURE}" ]; then emit "NOT DETERMINED: ${ab}; ${UNSURE}"; else emit "ABSENT: ${ab}"; fi
+    return 0
+  fi
   if [ "${base}" = "spctl" ] && [ "${CAP_RC}" = "3" ]; then
+    case "${CAP}" in
+      *"origin=Apple iPhone OS Application Signing"*)
+        emit "NOTE: iPhone or iPad app: spctl rejects these on a Mac by design; not a finding"
+        return 0
+        ;;
+      *) ;;
+    esac
     emit "FINDING: Gatekeeper assessment denied (spctl exit 3)"
   elif [ "${base}" = "grep" ] && [ "${CAP_RC}" = "1" ]; then
     emit "NO MATCH: grep found nothing"
@@ -343,6 +347,8 @@ probe() {
   return 0
 }
 HINT=""
+UNSURE=""
+DISABLED_SYS=""
 
 # p CMD...: ordinary probe.   pf FILTER CMD...: probe with an output filter.
 p() { probe "" "${TIMEOUT}" "$@"; }
@@ -390,7 +396,6 @@ rootnote() {
 f_uid500() { awk '/^name:/{n=$2} /^uid:/{u=$2} /^dir:/{ if (500 <= u+0 && u+0 < 65534) print n " uid=" u " home=" $2 }'; }
 f_codesign() { grep -E '^(Identifier|TeamIdentifier|Authority|Signature|Format|Timestamp|Info.plist)|not signed|code object|No such file|nvalid'; }
 f_launchd_state() { grep -E '^[[:space:]]*(state|pid|program|path|type|active count|runs|last exit code|disabled) ='; }
-f_nat() { grep -E 'Enabled|PrimaryInterface'; }
 f_presence() { awk 'NF && !/not found|Error/ { found = 1 } END { print (found ? "present (value not printed)" : "absent") }'; }
 # PATH is printed (a user-writable entry is a load-path risk); every other value is hidden.
 f_envkeys() {
@@ -565,6 +570,7 @@ sub "Background Task Management"
 pr sfltool dumpbtm
 sub "launchd disabled overrides"
 p launchctl print-disabled system
+[ "${CAP_RC}" = "0" ] && DISABLED_SYS="${CAP}"
 if [ -n "${INV_UID}" ]; then
   p launchctl print-disabled "gui/${INV_UID}"
 else
@@ -681,42 +687,83 @@ p pmset -g
 sub "Secure Boot / startup security"
 pr bputil -d
 sub "Find My Mac (presence of the activation record only; the value is never printed)"
+UNSURE="this NVRAM variable may not exist on this Mac or macOS version; compare Activation Lock Status in the host section"
 pf f_presence nvram fmm-mobileme-token-FMM
+UNSURE=""
 sub "Lockdown Mode"
 p defaults read "${SR}/Library/Preferences/.GlobalPreferences" LDMGlobalEnabled
 
 # ==============================================================================
 section sharing-remote
+# Listeners first: the on-demand services below are judged by their override and their listener, not by launchd state.
+sub "listening sockets with owning process"
+p lsof -nP -iTCP -sTCP:LISTEN
+LSOF_TCP=""
+[ "${CAP_RC}" = "0" ] && LSOF_TCP="${CAP}"
+p lsof -nP -iUDP
+# listener PORT: yes, no, or not determined, from the TCP LISTEN list above.
+listener() {
+  if [ -z "${LSOF_TCP}" ]; then
+    LISTEN="not determined (lsof gave no list)"
+    return 0
+  fi
+  LISTEN="$(printf '%s\n' "${LSOF_TCP}" | awk -v p=":$1" '$NF == "(LISTEN)" && substr($(NF - 1), length($(NF - 1)) - length(p) + 1) == p { f = 1 } END { print (f ? "yes" : "no") }')"
+  [ "${IS_ROOT}" = "1" ] || [ "${LISTEN}" = "yes" ] || LISTEN="${LISTEN} (without root, sockets of other users are hidden)"
+}
+# svc_status LABEL PORT: an on-demand service is on when enabled and launchd holds its socket, even with "state = not running".
+svc_status() {
+  local ov
+  ov="$(printf '%s\n' "${DISABLED_SYS}" | awk -v q="\"$1\"" 'index($0, q) { print $NF; exit }')"
+  case "${ov}" in
+    enabled | disabled) ;;
+    *) ov="not set (the macOS default applies)" ;;
+  esac
+  [ -n "${DISABLED_SYS}" ] || ov="not determined (print-disabled gave no list)"
+  listener "$2"
+  emit "STATUS: $1: launchd override ${ov}; TCP listener on port $2: ${LISTEN}."
+  emit "STATUS: launchd state \"not running\" means no session is active now; for an on-demand service it does not mean off."
+}
 sub "Remote Login (ssh)"
 pr systemsetup -getremotelogin
 p dscl . -read /Groups/com.apple.access_ssh
 p dscacheutil -q group -a name com.apple.access_ssh
 pf f_launchd_state launchctl print system/com.openssh.sshd
+svc_status com.openssh.sshd 22
 sub "Screen Sharing"
 pf f_launchd_state launchctl print system/com.apple.screensharing
+svc_status com.apple.screensharing 5900
 sub "File Sharing"
 pf f_launchd_state launchctl print system/com.apple.smbd
+svc_status com.apple.smbd 445
 pr sharing -l
+UNSURE="the key is not proven on this macOS version; see the guest access lines of sharing -l"
+p defaults read "${SR}/Library/Preferences/SystemConfiguration/com.apple.smb.server" AllowGuestAccess
 sub "Remote Management"
+UNSURE="Remote Management may use another service or file on this macOS version (unverified)"
 pf f_launchd_state launchctl print system/com.apple.RemoteDesktop.PrivilegedHelper
+p defaults read "${SR}/Library/Preferences/com.apple.RemoteManagement"
+UNSURE=""
+listener 3283
+emit "STATUS: TCP listener on port 3283 (Apple Remote Desktop): ${LISTEN}."
 sub "Remote Apple Events"
 pr systemsetup -getremoteappleevents
 sub "AirPlay Receiver"
+UNSURE="the key may be wrong or kept elsewhere on this macOS version; an absent key may mean the default, which is not verified"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   p defaults read "${SCAN_HOMES[${i}]}/Library/Preferences/com.apple.controlcenter" AirplayRecieverEnabled
   i=$((i + 1))
 done
-sub "Internet Sharing"
-pf f_nat defaults read "${SR}/Library/Preferences/SystemConfiguration/com.apple.nat"
+UNSURE=""
+listener 7000
+emit "STATUS: TCP listener on port 7000 (used by AirPlay Receiver; unverified on this macOS version): ${LISTEN}."
+sub "Internet Sharing (whole file: Enabled lines sit in nested dicts)"
+p defaults read "${SR}/Library/Preferences/SystemConfiguration/com.apple.nat"
 sub "Bluetooth Sharing"
 p defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
 rootnote
 sub "Content Caching"
 p AssetCacheManagerUtil status
-sub "listening sockets with owning process"
-p lsof -nP -iTCP -sTCP:LISTEN
-p lsof -nP -iUDP
 
 # ==============================================================================
 section sudo-ssh
