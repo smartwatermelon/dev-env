@@ -4,7 +4,7 @@ set -uo pipefail
 unset CDPATH
 # The caller's environment must not reach real paths or change the rendered values.
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_IMAGE NOS_SHUTDOWN_MAX_S NOS_STATE_DIR NOS_ENV_FILE NOS_CLONE NOS_FROM_UPDATER
-unset NTFY_TOPIC NTFY_BASE CONTAINER_BIN CURL_BIN
+unset NTFY_TOPIC NTFY_BASE CONTAINER_BIN CURL_BIN NOS_UPDATE_STALE_S NOS_UPDATE_ALERT_AFTER
 fail=0
 _pass() { echo "  PASS: $1"; }
 _fail() { echo "  FAIL: $1" >&2; fail=1; }
@@ -389,18 +389,18 @@ check "updater_never_reloads_itself: exit 0" test "${rc}" -eq 0
 check_not "updater_never_reloads_itself: no bootout of the updater" grep -qF -- "bootout gui/501/com.nightowlstudio.nos-runner-update" "${LC}"
 check_not "updater_never_reloads_itself: no bootstrap of the updater" grep -qF -- "bootstrap gui/501 ${upd}" "${LC}"
 check_not "updater_never_reloads_itself: new plist written" grep -q 'stale' "${upd}"
-check "updater_never_reloads_itself: logged" grep -q 'updater plist changed; run install.sh by hand' "${WORK}/err"
-check "updater_never_reloads_itself: one ntfy" test "$(grep -c . "${WORK}/log/curl" || true)" -eq 1
-check "updater_never_reloads_itself: topic via stdin" grep -q 'topic-abc' "${WORK}/log/curl.stdin"
-check_not "updater_never_reloads_itself: topic not in argv" grep -q 'topic-abc' "${WORK}/log/curl"
-check "updater_never_reloads_itself: page priority 4" grep -qF -- 'Priority: 4' "${WORK}/log/curl"
-check "updater_never_reloads_itself: ALERT log line" grep -q 'install: ALERT class=page pool=nos kind=updater-plist' "${WORK}/err"
+check "updater_plist_marker: left for the supervisor" test -e "${WORK}/home/.local/state/nos-runner/pending/load-com.nightowlstudio.nos-runner-update"
+check "updater_plist_marker: logged" grep -q 'the supervisor reloads the updater job on its next pass' "${WORK}/err"
+check "updater_plist_marker: ALERT class=none log line" grep -q 'install: ALERT class=none pool=nos kind=updater-plist$' "${WORK}/err"
+check_not "updater_plist_marker: no push (A8 removed the notice)" test -e "${WORK}/log/curl"
 rm -f "${LC}"
 NOS_FROM_UPDATER=1 run_install
 check_not "updater_never_reloads_itself: next run is quiet" test -s "${LC}"
+check "updater_plist_marker: an updater run keeps the marker" test -e "${WORK}/home/.local/state/nos-runner/pending/load-com.nightowlstudio.nos-runner-update"
 rm -f "${LC}"
 run_install
-check "updater_never_reloads_itself: a manual run then loads the new plist" grep -qF -- "bootstrap gui/501 ${upd}" "${LC}"
+check "updater_never_reloads_itself: a manual run still loads the new plist" grep -qF -- "bootstrap gui/501 ${upd}" "${LC}"
+check_not "updater_plist_marker: the manual run consumes the marker" test -e "${WORK}/home/.local/state/nos-runner/pending/load-com.nightowlstudio.nos-runner-update"
 rm -f "${LC}"
 run_install
 check_not "updater_never_reloads_itself: and only once" test -s "${LC}"
@@ -468,81 +468,122 @@ check "update_install_failure_keeps_old_rev" grep -qF -- rev2 "${WORK}/home/.loc
 echo "-- update.sh failure alerts"
 ns="${WORK}/home/.local/state/nos-runner"
 alerts() { if [[ -e "${WORK}/log/curl" ]]; then grep -c . "${WORK}/log/curl"; else echo 0; fi; }
+# age_fail SECS: move the first failed pass SECS seconds into the past (the 24-hour clock, without waiting).
+age_fail() { echo "$(($(date +%s) - $1))" >"${ns}/update-fail-since"; }
+LU_STALE="NOS Linux runners: the updater has failed for 24 hours, so the runners keep old code. Read the log: tail -n 50 ~/Library/Logs/nos-runner-update.log"
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
 export NTFY_TOPIC=topic-abc
-for _ in 1 2 3 4 5; do STUB_PULL_RC=1 run_update; done
-check "5 failures: count is 5" test "$(cat "${ns}/update-fails")" = 5
-check "5 failures: no alert" test "$(alerts)" -eq 0
+for _ in 1 2 3 4 5 6 7 8; do STUB_PULL_RC=1 run_update; done
+check "failures start the clock" grep -qE '^[0-9]+$' "${ns}/update-fail-since"
+check "8 failures inside 24 hours: no alert (the 6-pass page is gone)" test "$(alerts)" -eq 0
+age_fail $((86400 - 120))
 STUB_PULL_RC=1 run_update
-check "6th failure: one alert" test "$(alerts)" -eq 1
-check "6th failure: page priority 4" grep -qF -- 'Priority: 4' "${WORK}/log/curl"
-check "6th failure: says no automatic fix known" grep -qF -- 'No automatic fix known' "${WORK}/log/curl"
-check "6th failure: ALERT log line" grep -q 'update: ALERT class=page pool=nos kind=updater-failed$' "${WORK}/err"
-check "alert names the runner" grep -qF -- 'NOS runner: the updater has failed 6 passes' "${WORK}/log/curl"
-check "alert gives the last reason" grep -qF -- 'Last failure: git update failed' "${WORK}/log/curl"
+check "23 h 58 min: no alert" test "$(alerts)" -eq 0
+age_fail $((86400 + 60))
+STUB_PULL_RC=1 run_update
+check "24 hours: one alert" test "$(alerts)" -eq 1
+check "LU-STALE: page priority 4" grep -qF -- 'Priority: 4' "${WORK}/log/curl"
+check "LU-STALE: Click link" grep -qF -- 'Click: https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#5-updates' "${WORK}/log/curl"
+check "LU-STALE: text" grep -qF -- "${LU_STALE}" "${WORK}/log/curl"
+check "LU-STALE: ALERT log line" grep -q 'update: ALERT class=page pool=nos kind=LU-STALE$' "${WORK}/err"
 check "alert marker written" test -e "${ns}/update-alerted"
 check "alert topic via stdin" grep -q 'topic-abc' "${WORK}/log/curl.stdin"
 check_not "alert topic not in argv" grep -q 'topic-abc' "${WORK}/log/curl"
 STUB_PULL_RC=1 run_update
-check "7th failure: still one alert" test "$(alerts)" -eq 1
+check "next failure: still one alert" test "$(alerts)" -eq 1
 STUB_REV=rev1 run_update
-check "success after alert: recovery alert (two in all)" test "$(alerts)" -eq 2
-check "recovery text" grep -qF -- 'NOS runner: the updater works again' "${WORK}/log/curl"
-check "recovery is quiet: priority 2" test "$(sed -n 2p "${WORK}/log/curl" | grep -c 'Priority: 2')" -eq 1
-check "recovery ALERT log line" grep -q 'update: ALERT class=quiet pool=nos kind=updater-ok$' "${WORK}/err"
-check_not "count cleared" test -e "${ns}/update-fails"
+check "success after alert: LU-OK (two in all)" test "$(alerts)" -eq 2
+check "LU-OK text" grep -qF -- 'NOS Linux runners: fixed. The updater works again.' "${WORK}/log/curl"
+check "LU-OK is quiet: priority 2" test "$(sed -n 2p "${WORK}/log/curl" | grep -c 'Priority: 2')" -eq 1
+check "LU-OK has no Click link" test "$(sed -n 2p "${WORK}/log/curl" | grep -c 'Click:')" -eq 0
+check "LU-OK ALERT log line" grep -q 'update: ALERT class=quiet pool=nos kind=LU-OK$' "${WORK}/err"
+check_not "clock cleared" test -e "${ns}/update-fail-since"
 check_not "marker cleared" test -e "${ns}/update-alerted"
 STUB_REV=rev1 run_update
 check "next success is quiet" test "$(alerts)" -eq 2
-for _ in 1 2 3 4 5 6; do STUB_PULL_RC=1 run_update; done
-check "a new run of failures alerts again" test "$(alerts)" -eq 3
+STUB_PULL_RC=1 run_update
+age_fail $((86400 + 60))
+STUB_PULL_RC=1 run_update
+check "a new 24 hours of failures alerts again" test "$(alerts)" -eq 3
 
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
-for _ in 1 2 3; do STUB_PULL_RC=1 run_update; done
+STUB_PULL_RC=1 run_update
+age_fail $((86400 - 60))
 STUB_REV=rev1 run_update
-check "success without an alert: no alert" test "$(alerts)" -eq 0
-check_not "success without an alert: count cleared" test -e "${ns}/update-fails"
+check "good pass inside 24 hours: no alert" test "$(alerts)" -eq 0
+check_not "good pass inside 24 hours: clock cleared" test -e "${ns}/update-fail-since"
+STUB_PULL_RC=1 run_update
+check "a good pass restarts the clock" test "$(($(date +%s) - $(cat "${ns}/update-fail-since")))" -lt 60
 
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
-for _ in 1 2 3 4 5 6; do STUB_INSTALL_RC=1 STUB_REV=rev5 run_update; done
+STUB_INSTALL_RC=1 STUB_REV=rev5 run_update
+age_fail $((86400 + 60))
+STUB_INSTALL_RC=1 STUB_REV=rev5 run_update
 check "install failures count: one alert" test "$(alerts)" -eq 1
-check "install failure reason in the alert" grep -qF -- 'Last failure: install.sh failed' "${WORK}/log/curl"
+check "install failure reason logged" grep -qF -- 'install.sh failed; will retry' "${WORK}/err"
 
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
-for _ in 1 2 3 4 5 6; do STUB_REV='' run_update; done
+STUB_REV='' run_update
+age_fail $((86400 + 60))
+STUB_REV='' run_update
 check "unreadable revision counts: one alert" test "$(alerts)" -eq 1
-check "revision reason in the alert" grep -qF -- 'cannot read the scripts/nos-runner revision' "${WORK}/log/curl"
+check "revision reason logged" grep -qF -- 'cannot read the scripts/nos-runner revision' "${WORK}/err"
 
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
-for _ in 1 2; do STUB_PULL_RC=1 NOS_UPDATE_ALERT_AFTER=3 run_update; done
-check "threshold 3: no alert after 2" test "$(alerts)" -eq 0
-STUB_PULL_RC=1 NOS_UPDATE_ALERT_AFTER=3 run_update
-check "threshold 3: alert on the 3rd" test "$(alerts)" -eq 1
+STUB_PULL_RC=1 run_update
+age_fail 200
+STUB_PULL_RC=1 NOS_UPDATE_STALE_S=100 run_update
+check "NOS_UPDATE_STALE_S overrides the 24 hours" test "$(alerts)" -eq 1
 
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
-for _ in 1 2 3 4 5 6; do STUB_PULL_RC=1 NOS_UPDATE_ALERT_AFTER=bogus run_update; done
-check "bad threshold falls back to 6" test "$(alerts)" -eq 1
-check "bad threshold is logged" grep -qF -- 'not a positive number' "${WORK}/err"
+STUB_PULL_RC=1 run_update
+age_fail $((86400 + 60))
+STUB_PULL_RC=1 NOS_UPDATE_STALE_S=bogus run_update
+check "bad NOS_UPDATE_STALE_S falls back to 24 hours" test "$(alerts)" -eq 1
+check "bad NOS_UPDATE_STALE_S is logged" grep -qF -- 'not a positive number' "${WORK}/err"
 
 new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
-for _ in 1 2 3; do STUB_PULL_RC=1 NOS_UPDATE_ALERT_AFTER=2 STUB_CURL_FAIL=1 run_update; done
+echo garbage >"${ns}/update-fail-since"
+STUB_PULL_RC=1 run_update
+check "garbled clock: restarts, no alert" test "$(alerts)" -eq 0
+check "garbled clock: rewritten as a number" grep -qE '^[0-9]+$' "${ns}/update-fail-since"
+
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+echo 7 >"${ns}/update-fails"
+: >"${ns}/update-alerted"
+STUB_PULL_RC=1 run_update
+age_fail $((86400 + 60))
+STUB_PULL_RC=1 run_update
+check "old state: a page already sent for this streak, no LU-STALE" test "$(alerts)" -eq 0
+STUB_REV=rev1 run_update
+check "old state: LU-OK closes it" test "$(alerts)" -eq 1
+check_not "old state: the old count file is removed" test -e "${ns}/update-fails"
+
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+STUB_PULL_RC=1 run_update
+age_fail $((86400 + 60))
+STUB_PULL_RC=1 STUB_CURL_FAIL=1 run_update
 check "failed delivery is logged" grep -qF -- 'ntfy delivery failed' "${WORK}/err"
 check_not "no marker after a failed delivery" test -e "${ns}/update-alerted"
-STUB_PULL_RC=1 NOS_UPDATE_ALERT_AFTER=2 run_update
+STUB_PULL_RC=1 run_update
 check "the next failure sends it" test -e "${ns}/update-alerted"
 
 unset NTFY_TOPIC
@@ -550,7 +591,9 @@ new_home
 mkdir -p "${ns}"
 echo rev1 >"${ns}/installed-rev"
 rc=0
-for _ in 1 2 3 4 5 6; do STUB_PULL_RC=1 run_update || rc=$?; done
+STUB_PULL_RC=1 run_update || rc=$?
+age_fail $((86400 + 60))
+STUB_PULL_RC=1 run_update || rc=$?
 check "no topic: exit 0" test "${rc}" -eq 0
 check "no topic: no curl" test "$(alerts)" -eq 0
 check "no topic: warning logged" grep -qF -- 'NTFY_TOPIC is unset' "${WORK}/err"

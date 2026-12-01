@@ -1,6 +1,7 @@
 #!/bin/bash
 # Updater LaunchAgent job (every 600 s): update the clone, run install.sh when scripts/nos-runner/ changed. Always exits 0.
-# After NOS_UPDATE_ALERT_AFTER (default 6) failed passes in a row it sends one ntfy alert, and one more when a pass succeeds again.
+
+# After NOS_UPDATE_STALE_S (default 24 h) with no good pass it pages once (LU-STALE); the next good pass sends LU-OK.
 set -uo pipefail
 unset CDPATH
 
@@ -12,10 +13,10 @@ NTFY_BASE="${NTFY_BASE:-https://ntfy.sh}"
 CLONE="${NOS_CLONE:-${HOME}/.local/share/dev-env}"
 STATE_DIR="${NOS_STATE_DIR:-${HOME}/.local/state/nos-runner}"
 MARK="${STATE_DIR}/installed-rev"
-# Consecutive failed passes, and a marker that the failure alert went out (so later failures stay quiet).
-FAILS="${STATE_DIR}/update-fails"
+# Epoch of the first failed pass since the last good one, and a marker that LU-STALE went out (later failures stay quiet).
+FAIL_SINCE="${STATE_DIR}/update-fail-since"
 ALERTED="${STATE_DIR}/update-alerted"
-ALERT_AFTER="${NOS_UPDATE_ALERT_AFTER:-6}"
+STALE_AFTER="${NOS_UPDATE_STALE_S:-86400}"
 
 log() {
   local ts
@@ -23,9 +24,9 @@ log() {
   printf '%s update: %s\n' "${ts}" "$*" >&2
 }
 
-# notify PRIORITY KIND MSG: 4 pages, 2 is quiet. Returns 0; NOTIFY_OK=1 only when ntfy accepted MSG.
+# notify PRIORITY KIND MSG [CLICK]: 4 pages, 2 is quiet; CLICK is the ntfy tap-through link. NOTIFY_OK=1 when ntfy accepted.
 notify() {
-  local prio="$1" kind="$2" msg="$3" class=quiet
+  local prio="$1" kind="$2" msg="$3" click="${4:-}" class=quiet rc=0
   NOTIFY_OK=0
   if [[ "${prio}" -ge 4 ]]; then class=page; fi
   log "ALERT class=${class} pool=nos kind=${kind}"
@@ -38,7 +39,14 @@ notify() {
     return 0
   fi
   # The URL goes to curl on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
+  if [[ -n "${click}" ]]; then
+    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" |
+      "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -H "Click: ${click}" -d "${msg}" >/dev/null 2>&1 || rc=1
+  else
+    printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" |
+      "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1 || rc=1
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
     NOTIFY_OK=1
   else
     log "ntfy delivery failed"
@@ -46,29 +54,34 @@ notify() {
   return 0
 }
 
-# pass_failed REASON: count the failed pass; alert once when the count reaches the threshold.
+# pass_failed REASON: start the clock on the first failed pass; page once (LU-STALE) when no pass was good for STALE_AFTER s.
 pass_failed() {
-  local n alert_after="${ALERT_AFTER}"
+  local t since stale="${STALE_AFTER}"
   log "$1; will retry"
-  n="$(cat "${FAILS}" 2>/dev/null)" || n=0
-  [[ "${n}" =~ ^[0-9]+$ ]] || n=0
-  n=$((n + 1))
-  (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${n}" >"${FAILS}") || log "cannot write ${FAILS}"
-  if [[ ! "${alert_after}" =~ ^[0-9]+$ ]] || [[ "${alert_after}" -lt 1 ]]; then
-    log "NOS_UPDATE_ALERT_AFTER is not a positive number; using 6"
-    alert_after=6
+  t="$(date +%s)" || t=0
+  since="$(cat "${FAIL_SINCE}" 2>/dev/null)" || since=""
+  if [[ ! "${since}" =~ ^[0-9]+$ ]]; then
+    since="${t}"
+    (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${since}" >"${FAIL_SINCE}") || log "cannot write ${FAIL_SINCE}"
   fi
-  if [[ "${n}" -ge "${alert_after}" && ! -e "${ALERTED}" ]]; then
-    notify 4 updater-failed "NOS runner: the updater has failed ${n} passes in a row. No automatic fix known. Last failure: $1"
+  if [[ ! "${stale}" =~ ^[0-9]+$ ]] || [[ "${stale}" -lt 1 ]]; then
+    log "NOS_UPDATE_STALE_S is not a positive number; using 86400"
+    stale=86400
+  fi
+  if ((t - since >= stale)) && [[ ! -e "${ALERTED}" ]]; then
+    notify 4 LU-STALE "NOS Linux runners: the updater has failed for 24 hours, so the runners keep old code. Read the log: tail -n 50 ~/Library/Logs/nos-runner-update.log" \
+      "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#5-updates"
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then (umask 077 && : >"${ALERTED}") || log "cannot write ${ALERTED}"; fi
   fi
 }
 
-# pass_ok: a pass that ended up to date or installed. Clears the count; sends one recovery alert if a failure alert went out.
+# pass_ok: a pass that ended up to date or installed. Ends the clock; sends LU-OK only if LU-STALE went out.
+
+# update-fails is the count file from before the 24-hour clock; nothing reads it.
 pass_ok() {
-  "${RM_BIN}" -f "${FAILS}"
+  "${RM_BIN}" -f "${FAIL_SINCE}" "${STATE_DIR}/update-fails"
   if [[ -e "${ALERTED}" ]]; then
-    notify 2 updater-ok "NOS runner: the updater works again."
+    notify 2 LU-OK "NOS Linux runners: fixed. The updater works again."
     if [[ "${NOTIFY_OK}" -eq 1 ]]; then "${RM_BIN}" -f "${ALERTED}"; fi
   fi
 }
