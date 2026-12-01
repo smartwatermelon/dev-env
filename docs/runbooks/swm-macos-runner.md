@@ -124,7 +124,8 @@ The updater job runs `update.sh` at load and every 600 s. It always exits 0.
 
   The page links to this section. The first good pass after the page sends a quiet `SWM macOS runners: fixed. Updates install again.` and clears both files.
   A good pass with no page sends nothing. A failed ntfy delivery is retried on the next pass.
-  `SWM_UPDATE_STALE_S` is not carried into the plist by `install.sh`. The updater needs `NTFY_TOPIC` in its plist, which `install.sh` writes from the env file.
+  An env-file line `SWM_UPDATE_STALE_S=<seconds>` is the one knob `install.sh` writes into the updater plist (for a drill).
+  The updater needs `NTFY_TOPIC` in its plist, which `install.sh` writes from the env file.
   Until then the updater logs `NTFY_TOPIC is unset` and sends nothing.
   Files from the older updater: `update-fails` is deleted on the next good pass; an `update-alerted` or `update-pending-alerted` left by an older page gets the "fixed" notice.
 - The log is `~/Library/Logs/swm-macos-runner-update.log`.

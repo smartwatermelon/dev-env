@@ -352,6 +352,19 @@ check_not "no marker after a failed delivery" test -e "${S}/update-alerted"
 fails 1 NTFY_TOPIC=topic-abc
 check "the next failure sends it" test -e "${S}/update-alerted"
 
+echo "== an undelivered MU-OK does not silence the next incident"
+run_update
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+again NTFY_TOPIC=topic-abc STUB_CURL_FAIL=1
+check "MU-OK refused: marker kept" test -e "${S}/update-alerted"
+check_not "MU-OK refused: clock cleared" test -e "${S}/update-bad-since"
+fails 1 NTFY_TOPIC=topic-abc
+check_not "new incident: the old marker is dropped" test -e "${S}/update-alerted"
+backdate 86500
+fails 1 NTFY_TOPIC=topic-abc
+check "new incident: pages again" test "$(grep -c 'no update has installed' "${L}/curl")" -eq 2
+
 echo "== state left by the v1 updater"
 run_update
 printf '7\n' >"${S}/update-fails"
@@ -362,6 +375,10 @@ again NTFY_TOPIC=topic-abc
 check_not "old count removed on a good pass" test -e "${S}/update-fails"
 run_update
 : >"${S}/update-alerted"
+printf '7\n' >"${S}/update-fails"
+fails 1 NTFY_TOPIC=topic-abc
+check "old failed-passes page, still failing: no second page" test "$(alerts)" -eq 0
+check "old failed-passes page: marker kept" test -e "${S}/update-alerted"
 again NTFY_TOPIC=topic-abc
 check "old failed-passes page: MU-OK owed" grep -qF -- "-d ${OK_TEXT}" "${L}/curl"
 run_update

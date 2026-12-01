@@ -59,7 +59,7 @@ else
   echo "install: warning: no NTFY_TOPIC in ${ENV_FILE}; alerts will not be sent" >&2
 fi
 
-# The updater plist gets the topic (its alerts), none of the knobs below.
+# The updater plist gets the topic (its alerts) and, of the knobs below, only SWM_UPDATE_STALE_S.
 upd_env="${ntfy_env}"
 
 # SWM_<NAME>_S=<secs> env-file lines go into the plist; other SWM_ lines are refused.
@@ -74,6 +74,8 @@ if [[ -f "${ENV_FILE}" ]]; then
     knob_keys="${knob_keys}${BASH_REMATCH[1]} "
     knob_xml="$(printf '    <key>%s</key>\n    <string>%s</string>' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")"
     ntfy_env="${ntfy_env:+${ntfy_env}$'\n'}${knob_xml}"
+    # The one knob update.sh reads: how long without a good pass before its page.
+    if [[ "${BASH_REMATCH[1]}" == SWM_UPDATE_STALE_S ]]; then upd_env="${upd_env:+${upd_env}$'\n'}${knob_xml}"; fi
   done <"${ENV_FILE}"
 fi
 

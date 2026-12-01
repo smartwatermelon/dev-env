@@ -63,6 +63,11 @@ pass_bad() {
   t="$(date +%s)"
   since="$(cat "${BAD_SINCE}" 2>/dev/null)" || since=""
   if [[ ! "${since}" =~ ^[0-9]+$ ]]; then
+    # A new incident. ALERTED left with no v1 count is a fixed notice that never reached ntfy: drop it so this one can page.
+    if [[ -e "${ALERTED}" && ! -e "${OLD_FAILS}" ]]; then
+      log "the fixed notice for the last updater page never reached ntfy; dropped for this new incident"
+      "${RM_BIN}" -f "${ALERTED}"
+    fi
     since="${t}"
     (umask 077 && mkdir -p "${STATE_DIR}" && printf '%s\n' "${since}" >"${BAD_SINCE}") || log "cannot write ${BAD_SINCE}"
   fi

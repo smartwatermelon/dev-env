@@ -201,6 +201,7 @@ check "same plist: exit 0" test "${RC}" -eq 0
 check_not "same plist: no marker" test -e "${H}/state/updater-reload"
 KEEP=1 ENV_BODY=NTFY_TOPIC=other-topic run_install SWM_FROM_UPDATER=1
 check "changed plist (new topic): marker" test -e "${H}/state/updater-reload"
+: >"${L}/launchctl"
 KEEP=1 ENV_BODY=NTFY_TOPIC=other-topic run_install
 check "a hand run reloads the updater itself" grep -q "^bootstrap gui/501 ${H}/${U}\$" "${L}/launchctl"
 check_not "a hand run clears the marker" test -e "${H}/state/updater-reload"
@@ -239,7 +240,10 @@ check "updater plist gets the topic" grep -q '<string>drill-topic_1.x</string>' 
 check_not "knobs: not in the updater plist" grep -q 'SWM_CLONE_LIMIT_S' "${H}/${U}"
 ENV_BODY=$'NTFY_TOPIC=drill-topic_1.x\nSWM_CLONE_LIMIT_S=1\nSWM_UPDATE_PENDING_ALERT_S=60' run_install
 check "knobs: the v1 pending-alert knob still installs" test "${RC}" -eq 0
-check_not "knobs: no knob in the updater plist (v2 has no pending alert)" grep -q '<key>SWM_' "${H}/${U}"
+check_not "knobs: the v1 knob is not in the updater plist" grep -q 'SWM_UPDATE_PENDING_ALERT_S' "${H}/${U}"
+ENV_BODY=$'NTFY_TOPIC=drill-topic_1.x\nSWM_CLONE_LIMIT_S=1\nSWM_UPDATE_STALE_S=60' run_install
+check "knobs: SWM_UPDATE_STALE_S in the updater plist" awk -v k=SWM_UPDATE_STALE_S -v v='<string>60</string>' "${PLIST_AWK}" "${H}/${U}"
+check_not "knobs: other knobs still not in the updater plist" grep -q 'SWM_CLONE_LIMIT_S' "${H}/${U}"
 check "knobs: updater plist keeps the topic" grep -q '<string>drill-topic_1.x</string>' "${H}/${U}"
 ENV_BODY=$'SWM_CLONE_LIMIT_S=1' run_install
 check "knobs: knob alone (no topic) still installs" test "${RC}" -eq 0
