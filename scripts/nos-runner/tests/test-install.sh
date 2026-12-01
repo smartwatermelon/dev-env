@@ -85,6 +85,8 @@ echo "$*" >>"${STUB_LOG}/git"
 case " $* " in
 *" fetch "*) exit "${STUB_PULL_RC:-0}" ;;
 *" merge "*) exit "${STUB_MERGE_RC:-0}" ;;
+*" rev-parse HEAD"*) echo "${STUB_HEAD:-}" ;;
+*" rev-parse origin/main"*) echo "${STUB_REMOTE:-}" ;;
 *" log "*) echo "${STUB_REV-rev1}" ;;
 esac
 STUB
@@ -102,6 +104,13 @@ for a in "$@"; do
 done
 exec /bin/rm "$@"
 STUB
+# sleep stub for update.sh: logs; STUB_SLEEP_RELEASE=1 makes the other updater finish (its lock file goes away).
+cat >"${WORK}/bin/sleep-stub" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_LOG}/sleep"
+if [[ -n "${STUB_SLEEP_RELEASE:-}" ]]; then /bin/rm -f "${CLONE_LOCK}"; fi
+exit 0
+STUB
 chmod +x "${WORK}"/bin/*
 
 new_home() {
@@ -115,7 +124,8 @@ run_install() {
 }
 run_update() {
   HOME="${WORK}/home" STUB_LOG="${WORK}/log" STUB_WORK="${WORK}" GIT_BIN="${WORK}/bin/git" BASH_BIN="${WORK}/bin/bash-install" \
-    RM_BIN="${WORK}/bin/rm-stub" CURL_BIN="${WORK}/bin/curl" NOS_CLONE="${WORK}/clone" bash "${UPDATE}" >"${WORK}/out" 2>"${WORK}/err"
+    RM_BIN="${WORK}/bin/rm-stub" CURL_BIN="${WORK}/bin/curl" NOS_CLONE="${WORK}/clone" \
+    SLEEP_BIN="${WORK}/bin/sleep-stub" CLONE_LOCK="${WORK}/lock" CLONE_LOCK_WAIT_S=3 bash "${UPDATE}" >"${WORK}/out" 2>"${WORK}/err"
 }
 lib="${WORK}/home/.local/libexec/nos-runner"
 agents="${WORK}/home/Library/LaunchAgents"
@@ -598,5 +608,58 @@ check "no topic: exit 0" test "${rc}" -eq 0
 check "no topic: no curl" test "$(alerts)" -eq 0
 check "no topic: warning logged" grep -qF -- 'NTFY_TOPIC is unset' "${WORK}/err"
 check_not "no topic: no marker" test -e "${ns}/update-alerted"
+
+echo "-- update.sh clone lock (shared with the swm updater)"
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+rm -f "${WORK}/lock"
+STUB_REV=rev1 run_update
+check_not "single updater: no wait" test -e "${WORK}/log/sleep"
+check_not "single updater: lock released" test -e "${WORK}/lock"
+check_not "single updater: no failure logged" grep -q 'git update failed' "${WORK}/err"
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+printf '%s 99999\n' "$(date +%s)" >"${WORK}/lock"
+STUB_SLEEP_RELEASE=1 STUB_REV=rev1 run_update
+check "busy lock: the loser waits" test -s "${WORK}/log/sleep"
+check "busy lock: then fetches" grep -qF -- 'fetch --quiet --no-write-fetch-head origin' "${WORK}/log/git"
+check "busy lock: then fast-forwards" grep -qF -- 'merge --quiet --ff-only origin/main' "${WORK}/log/git"
+check_not "busy lock: no 'git update failed'" grep -q 'git update failed' "${WORK}/err"
+check_not "busy lock: lock released after" test -e "${WORK}/lock"
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+printf '%s 99999\n' "$(date +%s)" >"${WORK}/lock"
+rc=0
+STUB_REV=rev2 run_update || rc=$?
+check "stuck lock: exit 0" test "${rc}" -eq 0
+check "stuck lock: waits CLONE_LOCK_WAIT_S times" test "$(grep -c . "${WORK}/log/sleep")" -eq 3
+check "stuck lock: failure logged once" test "$(grep -c 'git update failed' "${WORK}/err")" -eq 1
+check_not "stuck lock: no fetch" grep -qF -- ' fetch ' "${WORK}/log/git"
+check_not "stuck lock: no install" test -e "${WORK}/log/install-run"
+check "stuck lock: other updater's lock left alone" test -e "${WORK}/lock"
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+printf '%s 99999\n' "$(date +%s)" >"${WORK}/lock"
+STUB_HEAD=abc STUB_REMOTE=abc STUB_REV=rev1 run_update
+check_not "stuck lock, clone at origin/main: success" grep -q 'git update failed' "${WORK}/err"
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+printf '%s 99999\n' "$(($(date +%s) - 400))" >"${WORK}/lock"
+STUB_REV=rev1 run_update
+check_not "stale lock: broken, no wait" test -e "${WORK}/log/sleep"
+check "stale lock: fetches" grep -qF -- ' fetch ' "${WORK}/log/git"
+check_not "stale lock: no failure" grep -q 'git update failed' "${WORK}/err"
+new_home
+mkdir -p "${ns}"
+echo rev1 >"${ns}/installed-rev"
+: >"${WORK}/lock"
+STUB_REV=rev1 run_update
+check "empty lock: failed this pass" grep -q 'git update failed' "${WORK}/err"
+check_not "empty lock: cleared for the next pass" test -e "${WORK}/lock"
 
 exit "${fail}"

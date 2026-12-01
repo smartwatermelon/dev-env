@@ -390,7 +390,7 @@ Key lines to look for:
 - `ntfy delivery failed`: an alert did not send. Check the topic and the network.
 - `updater plist changed: reloading com.nightowlstudio.nos-runner-update`: the supervisor reloads the updater (section 5).
   `cannot reload com.nightowlstudio.nos-runner-update`: that reload failed; the next pass tries again.
-- `git update failed; will retry` (update log): the fetch or the fast-forward failed, so the clone is behind. The updater retries. If it repeats, run `git -C ~/.local/share/dev-env fetch origin` and `git -C ~/.local/share/dev-env merge --ff-only origin/main` by hand to see the error.
+- `git update failed; will retry` (update log): the fetch or the fast-forward failed, so the clone is behind. The updater retries. Both updaters take the lock file `~/.local/state/dev-env-clone.lock` for their git step and wait up to 60 s for each other; `git update failed: the clone lock stayed busy for 60 s` means the other updater held it that long (a lock over 300 s old is broken). If it repeats, run `git -C ~/.local/share/dev-env fetch origin` and `git -C ~/.local/share/dev-env merge --ff-only origin/main` by hand to see the error.
 
 ## 10. The container service does not answer
 

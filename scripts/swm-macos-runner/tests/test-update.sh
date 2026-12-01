@@ -39,6 +39,10 @@ for ((i = 0; i < ${#args[@]}; i += 1)); do
   case "${args[i]}" in
     fetch) if [[ -n "${STUB_PULL_FAIL:-}" ]]; then exit 1; fi; exit 0 ;;
     merge) if [[ -n "${STUB_MERGE_FAIL:-}" ]]; then exit 1; fi; exit 0 ;;
+    rev-parse)
+      case "${args[$((${#args[@]} - 1))]}" in HEAD) echo "${STUB_HEAD:-}" ;; *) echo "${STUB_REMOTE:-}" ;; esac
+      exit 0
+      ;;
     log)
       while read -r p r; do
         for a in "${args[@]}"; do
@@ -76,6 +80,13 @@ cat >>"${STUB_LOG}/curl.stdin"
 if [[ -n "${STUB_CURL_FAIL:-}" ]]; then exit 22; fi
 exit 0
 STUB
+# sleep stub: logs; STUB_SLEEP_RELEASE=1 makes the other updater finish (its lock file goes away) during the first wait.
+cat >"${WORK}/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_LOG}/sleep"
+if [[ -n "${STUB_SLEEP_RELEASE:-}" ]]; then /bin/rm -f "${CLONE_LOCK}"; fi
+exit 0
+STUB
 chmod +x "${WORK}"/bin/*
 
 # run_update [NAME=value ...]: fresh dirs unless KEEP=1; sets S (state), L (log), OUT, RC.
@@ -91,7 +102,8 @@ run_update() {
     printf 'name=\nid=\nfails=0\nalert=\njob=0\n' >"${S}/slot"
   fi
   OUT="$(env HOME="${WORK}/home" SWM_STATE_DIR="${S}" SWM_CLONE="${WORK}/clone" STUB_LOG="${L}" STUB_REVS="${L}/revs" \
-    GIT_BIN="${WORK}/bin/git" RM_BIN="${WORK}/bin/rm" STUB_WORK="${WORK}" BASH_BIN="${WORK}/bin/bashstub" CURL_BIN="${WORK}/bin/curl" "$@" bash "${UPDATE}" 2>&1)"
+    GIT_BIN="${WORK}/bin/git" RM_BIN="${WORK}/bin/rm" STUB_WORK="${WORK}" BASH_BIN="${WORK}/bin/bashstub" CURL_BIN="${WORK}/bin/curl" \
+    SLEEP_BIN="${WORK}/bin/sleep" CLONE_LOCK="${WORK}/lock${n}" CLONE_LOCK_WAIT_S=3 "$@" bash "${UPDATE}" 2>&1)"
   RC=$?
 }
 # again [NAME=value ...]: run again in the same dirs.
@@ -399,5 +411,47 @@ check_not "old pending marker without update-pending: dropped at a new incident"
 backdate 86500
 fails 1 NTFY_TOPIC=topic-abc
 check "and the new incident pages" test "$(alerts)" -eq 1
+
+echo "== clone lock (shared with the NOS updater)"
+run_update
+check_not "single updater: no wait" test -e "${L}/sleep"
+check_not "single updater: lock released" test -e "${WORK}/lock${n}"
+check_not "single updater: no failure logged" grep -q 'git update failed' <<<"${OUT}"
+run_update
+newrev
+printf '%s 99999\n' "$(date +%s)" >"${WORK}/lock${n}"
+again STUB_SLEEP_RELEASE=1
+check "busy lock: the loser waits" test -s "${L}/sleep"
+check "busy lock: then fetches" grep -q -- "fetch --quiet --no-write-fetch-head origin" "${L}/git"
+check "busy lock: then fast-forwards" grep -q -- "merge --quiet --ff-only origin/main" "${L}/git"
+check_not "busy lock: no 'git update failed'" grep -q 'git update failed' <<<"${OUT}"
+check "busy lock: installs" test -s "${L}/install"
+check_not "busy lock: lock released after" test -e "${WORK}/lock${n}"
+run_update
+newrev
+printf '%s 99999\n' "$(date +%s)" >"${WORK}/lock${n}"
+: >"${L}/git"
+again
+check "stuck lock: exit 0" test "${RC}" -eq 0
+check "stuck lock: waits CLONE_LOCK_WAIT_S times" test "$(grep -c . "${L}/sleep")" -eq 3
+check_is "stuck lock: failure logged once" "$(grep -c 'git update failed' <<<"${OUT}")" 1
+check_not "stuck lock: no fetch" grep -q -- " fetch " "${L}/git"
+check_not "stuck lock: no install" test -e "${L}/install"
+check "stuck lock: other updater's lock left alone" test -e "${WORK}/lock${n}"
+run_update
+printf '%s 99999\n' "$(date +%s)" >"${WORK}/lock${n}"
+again STUB_HEAD=abc STUB_REMOTE=abc
+check_not "stuck lock, clone at origin/main: success" grep -q 'git update failed' <<<"${OUT}"
+run_update
+printf '%s 99999\n' "$(($(date +%s) - 400))" >"${WORK}/lock${n}"
+again
+check_not "stale lock: broken, no wait" test -e "${L}/sleep"
+check "stale lock: fetches" grep -q -- " fetch " "${L}/git"
+check_not "stale lock: no failure" grep -q 'git update failed' <<<"${OUT}"
+run_update
+: >"${WORK}/lock${n}"
+again
+check "empty lock: failed this pass" grep -q 'git update failed' <<<"${OUT}"
+check_not "empty lock: cleared for the next pass" test -e "${WORK}/lock${n}"
 
 exit "${fail}"
