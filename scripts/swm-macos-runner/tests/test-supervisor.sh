@@ -833,8 +833,145 @@ for keep in "${IMG}" other-vm swm-macos-runner-2.0.0-bbbbbbbbbbbb mimolette-1-17
 done
 check_not "outside: the orphan mimolette-macos-2222222222 deleted" grep -qx mimolette-macos-2222222222 "${S}/vms"
 
+echo "-- alert policy v2: each cause pages once after 1 hour, with its text and link, at Priority 4"
+RB=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-macos-runner.md
+P="SWM macOS runners:"
+J="Jobs move to GitHub-hosted runners."
 LOWDF=$((59 * GB))
+# page_case NAME TEXT ANCHOR SETUP ENV...: a failure at 0 s and at 3601 s; expect one page with TEXT and ANCHOR.
+page_case() {
+  local name="$1" text="$2" anchor="$3" setup="$4"
+  shift 4
+  reset
+  setup_for "${setup}"
+  at 0 "$@"
+  check_is "${name}: no page at 0 s" 0 "$(pushes)"
+  setup_for "${setup}"
+  at 3601 "$@"
+  check_is "${name}: one page past 1 hour" 1 "$(pushes)"
+  check_is "${name}: Priority 4" 4 "$(prios)"
+  check_is "${name}: text" "${text}" "$(cat "${S}/ntfy.log")"
+  check_is "${name}: Click link" "${RB}#${anchor}" "$(cat "${S}/ntfy.click")"
+  setup_for "${setup}"
+  at 3700 "$@"
+  check_is "${name}: one page per incident" 1 "$(pushes)"
+}
+# setup_for NAME: the state a page case needs before each pass (":" for none).
+setup_for() {
+  case "$1" in
+    stale_pf) stale_pf ;;
+    no_image) no_image ;;
+    old_id) old_id ;;
+    *) ;;
+  esac
+}
 stale_pf() { touch -t 200001010000 "${S}/pf.ok"; }
+no_image() { printf 'other-vm\n' >"${S}/vms"; }
+old_id() {
+  mkdir -p "${S}/state"
+  sed -i.bak 's/^id=.*/id=999/' "${S}/state/slot" 2>/dev/null || printf 'name=\nid=999\nfails=0\nalert=\njob=0\n' >"${S}/state/slot"
+}
+page_case "M-FIREWALL" "${P} the firewall guard that keeps job VMs off the home network is not confirmed, so no runner starts. ${J} Read the guard log." \
+  7-alerts-and-logs stale_pf
+page_case "M-NETWORK" "${P} a job VM got an address outside the guarded network, so no runner starts. ${J} On MIMOLETTE run: container system start" \
+  11-a-job-vm-is-on-the-wrong-network : STUB_IP=192.168.64.3
+page_case "M-DISK" "${P} the macOS VM disk is below 60 GB free or did not answer, so no runner starts. ${J} Free disk space." \
+  12-disk-low-on-the-macos-vm-disk : STUB_DF_AVAIL_KB="${LOWDF}"
+page_case "M-HUNG" "${P} Tart is stuck waiting for a permission click, so no runner starts. ${J} On MIMOLETTE's screen, click Allow." \
+  5-the-tcc-allow-and-how-a-hang-shows-up : STUB_CLONE_HANG=1
+page_case "M-KEY" "${P} the supervisor cannot sign in to GitHub, so no runner starts. ${J} Check its key in the Keychain." \
+  1-credentials : STUB_TOKEN_FAIL=1
+page_case "M-KEY in the sweep" "${P} the supervisor cannot sign in to GitHub, so no runner starts. ${J} Check its key in the Keychain." \
+  1-credentials old_id STUB_TOKEN_FAIL=1
+check_is "M-KEY in the sweep: no clone while the old runner stays registered" 0 "$(clones)"
+page_case "M-START" "${P} runners keep failing to start. ${J} Read the log: tail -f ~/Library/Logs/swm-macos-runner.log" \
+  7-alerts-and-logs : STUB_NO_IP=1
+page_case "M-START (image build)" "${P} runners keep failing to start. ${J} Read the log: tail -f ~/Library/Logs/swm-macos-runner.log" \
+  7-alerts-and-logs no_image STUB_BUILD_FAIL=1
+check "pages: ALERT page line logged" grep -q 'ALERT class=page pool=macos kind=start' "${S}/sup.err"
+
+echo "-- replay 2026-12-01 (1): 422 three times, wrong network, good start, inside 25 min -> zero pushes"
+reset
+mkdir -p "${S}/state"
+printf 'name=\nid=227\nfails=0\nalert=\njob=0\n' >"${S}/state/slot"
+at 0 STUB_DELETE_BUSY=1
+at 60 STUB_DELETE_BUSY=1
+at 120 STUB_DELETE_BUSY=1
+check_is "replay 1: the 422 sweep is the start cause" start "$(slot cause)"
+check_is "replay 1: no clone while runner 227 is registered" 0 "$(clones)"
+at 720 STUB_IP=192.168.64.3
+check_is "replay 1: then the network cause" network "$(slot cause)"
+at 1260
+check_is "replay 1: good start" 1 "$(jits)"
+check_is "replay 1: zero pushes" 0 "$(pushes)"
+check_is "replay 1: clock reset" 0 "$(slot since)"
+check_is "replay 1: fails reset" 0 "$(slot fails)"
+
+echo "-- replay 2026-12-01 (2): wrong network for 61 minutes -> one M-NETWORK page, then one M-OK"
+reset
+at 0 STUB_IP=192.168.64.3
+since0="$(slot since)"
+at 600 STUB_IP=192.168.64.3
+at 1800 STUB_IP=192.168.64.3
+at 3000 STUB_IP=192.168.64.3
+check_is "replay 2: nothing in the first 50 min" 0 "$(pushes)"
+check_is "replay 2: the clock kept its start" "${since0}" "$(slot since)"
+at 3660 STUB_IP=192.168.64.3
+at 3720 STUB_IP=192.168.64.3
+check_is "replay 2: exactly one push after 61 min" 1 "$(pushes)"
+check "replay 2: M-NETWORK text" grep -qxF "${P} a job VM got an address outside the guarded network, so no runner starts. ${J} On MIMOLETTE run: container system start" "${S}/ntfy.log"
+check_is "replay 2: Click link" "${RB}#11-a-job-vm-is-on-the-wrong-network" "$(cat "${S}/ntfy.click")"
+check_is "replay 2: Priority 4" 4 "$(prios)"
+at 3780
+at 3840
+check_is "replay 2: then exactly one M-OK at Priority 2" "4 2" "$(prios)"
+check_is "replay 2: M-OK text" "${P} fixed. A runner is up again." "$(sed -n 2p "${S}/ntfy.log")"
+check_is "replay 2: M-OK has no Click" "" "$(sed -n 2p "${S}/ntfy.click")"
+check "replay 2: ALERT quiet line logged" grep -q 'ALERT class=quiet pool=macos kind=ok' "${S}/sup.err"
+check_is "replay 2: alert= cleared" "" "$(slot alert)"
+
+echo "-- replay 2026-12-01 (3): a supervisor restart mid-hour does not restart the clock"
+reset
+at 0 STUB_IP=192.168.64.3
+since0="$(slot since)"
+bg_run STUB_DATE_OFFSET=1800 STUB_IP=192.168.64.3 SWM_INTERVAL_S=30
+wait_lines 'pass failed' "${S}/sup.err" 2
+end_pid TERM
+check "restart: run stopped on SIGTERM" test "${exited}${rc}" = 00
+check_is "restart: since= survives the restart" "${since0}" "$(slot since)"
+check_is "restart: fails counted across processes" 2 "$(slot fails)"
+check_is "restart: no page at 30 min" 0 "$(pushes)"
+at 3601 STUB_IP=192.168.64.3
+check_is "restart: the page comes 1 hour after the first fail" 1 "$(pushes)"
+
+echo "-- the page is sent on time while the backoff sleeps"
+reset
+mkdir -p "${S}/state"
+printf 'name=\nid=\nfails=3\nalert=\njob=0\nsince=%s\ncause=firewall\n' "$(($(date +%s) - 3595))" >"${S}/state/slot"
+stale_pf
+SECONDS=0
+bg_run SWM_BACKOFF_S=30
+wait_for "${S}/ntfy.log"
+took="${SECONDS}"
+check "on time: page within 15 s, not after the 30 s backoff" test "${took}" -lt 15
+check "on time: the sleep was cut to the deadline" grep -q 'page due in [0-9]* s' "${S}/sup.err"
+check_is "on time: one pass only" 1 "$(count 'swm-macos-runner: pass failed' "${S}/sup.err")"
+check_is "on time: M-FIREWALL" 1 "$(alerts 'firewall guard')"
+end_pid TERM
+
+echo "-- overdue page that ntfy refuses: normal pause, no spin, retried later"
+reset
+mkdir -p "${S}/state"
+printf 'name=\nid=\nfails=3\nalert=\njob=0\nsince=%s\ncause=disk\n' "$(($(date +%s) - 4000))" >"${S}/state/slot"
+bg_run STUB_NTFY_FAIL=1 STUB_DF_AVAIL_KB="${LOWDF}" SWM_BACKOFF_S=30
+wait_for "${S}/ntfy.log"
+sleep 2
+check_is "refused overdue: one try, then the backoff" 1 "$(pushes)"
+check_is "refused overdue: alert= stays empty" "" "$(slot alert)"
+end_pid TERM
+STUB_DF_AVAIL_KB="${LOWDF}" sup once
+check_is "refused overdue: the next pass sends it" 2 "$(pushes)"
+check_is "refused overdue: alert=disk once delivered" disk "$(slot alert)"
 
 echo "-- a cause change does not reset the clock; the page names the latest cause"
 reset
@@ -963,9 +1100,14 @@ NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" STUB_NTFY_FAIL=1 sup test-alert
 rc=$?
 check "test-alert: exit non-zero when ntfy fails" test "${rc}" -ne 0
 
-echo "-- every push names the pool; never writes a variable"
+echo "-- every push names the pool; every page link opens a runbook heading (A6); never writes a variable"
 check "alerts: some were sent" test "$(count . "${STUB_NTFY_ALL}")" -gt 5
 check_is "alerts: all start 'SWM macOS runners'" "$(count . "${STUB_NTFY_ALL}")" "$(count '^SWM macOS runners' "${STUB_NTFY_ALL}")"
+links="$(cut -f1 "${STUB_NTFY_ALL}.click" | grep . | sort -u)"
+check_is "links: five distinct page links seen" 5 "$(grep -c . <<<"${links}")"
+while IFS= read -r l; do check "link opens a heading: ${l##*#}" link_ok "${l}"; done <<<"${links}"
+check_not "links: a wrong anchor fails the check" link_ok "${RB}#7-alerts-and-log"
+check_not "links: a wrong file fails the check" link_ok "${RB%.md}-x.md#7-alerts-and-logs"
 check_is "launchctl: never names the supervisor's own job" 0 "$(count 'com\.smartwatermelon\.swm-macos-runner( |$)' "${STUB_LC_ALL}")"
 check "launchctl: the reload tests did call it" test "$(count . "${STUB_LC_ALL}")" -gt 3
 check_is "variables: no /actions/variables request in any case" 0 "$(count '/actions/variables' "${STUB_REQ_ALL}")"
