@@ -27,6 +27,7 @@ import {
   subrequests,
 } from "./world.js";
 import worker, { CAP } from "../src/index.js";
+import { POOLS } from "../src/pools.js";
 
 test("healthy_tick_makes_no_writes", async () => {
   const s = setup(world(), { state: st() });
@@ -40,7 +41,8 @@ test("healthy_tick_makes_no_writes", async () => {
   assert.equal(stateOf(s.store).lastVar, "mimolette");
 });
 
-test("down_tick_sets_var_cancels_and_alerts_once", async () => {
+// A1: the failover switches the variable and sweeps stuck runs, and sends nothing.
+test("down_tick_sets_var_cancels_and_sends_nothing", async () => {
   const routes = world({
     runners: [],
     repos: {
@@ -78,12 +80,10 @@ test("down_tick_sets_var_cancels_and_alerts_once", async () => {
       attempts: 0,
     })),
   );
-  const alerts = s.f.calls.filter((c) => c.key === NTFY);
-  assert.equal(alerts.length, 1);
-  assert.match(alerts[0].init.body, /down/i);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
   assert.equal(stateOf(s.store).lastVar, "ubuntu-latest");
 
-  // Next tick, still down: no second alert and no second var write.
+  // Next tick, still down: no alert and no second var write.
   routes[`GET ${VAR}`] = { json: { value: "ubuntu-latest" } };
   for (const id of [11, 12, 13])
     routes[`GET ${repoUrl("a")}/${id}`] = {
@@ -253,7 +253,7 @@ test("subrequests_per_tick_at_most_40", async () => {
   assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
   assert.equal(CAP, 40);
   assert.equal(s.f.calls.filter((c) => c.key === `PATCH ${VAR}`).length, 1);
-  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
   assert.equal(stateOf(s.store).lastVar, "ubuntu-latest");
 });
 
@@ -310,7 +310,7 @@ test("required_scan_truncates_to_keep_var_write_under_cap", async () => {
   assert.deepEqual(s.f.unexpected, []);
   assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
   assert.equal(s.f.calls.filter((c) => c.key === `PATCH ${VAR}`).length, 1);
-  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
   assert.equal(stateOf(s.store).lastVar, "ubuntu-latest");
 });
 
@@ -345,7 +345,10 @@ test("sweep_cancels_queued_mimolette_runs_while_ubuntu", async () => {
   assert.equal(s.f.calls.filter((c) => c.key === `PATCH ${VAR}`).length, 0);
 });
 
-test("held_notify_includes_value", async () => {
+// v2 removed "held" (rule 2): logged with class none, never sent.
+test("held_sends_nothing", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (m) => lines.push(String(m)));
   const routes = world({
     varValue: "hold-for-maintenance",
     repos: { a: [{ id: 1, age: 50 }] },
@@ -353,9 +356,8 @@ test("held_notify_includes_value", async () => {
   const s = setup(routes, { state: st() });
   await s.tick();
   assert.deepEqual(s.f.unexpected, []);
-  const alerts = s.f.calls.filter((c) => c.key === NTFY);
-  assert.equal(alerts.length, 1);
-  assert.match(alerts[0].init.body, /hold-for-maintenance/);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  assert.ok(lines.includes("ALERT class=none pool=nos kind=held"));
   assert.equal(
     s.f.calls.filter(
       (c) => c.key.endsWith("/cancel") || c.key === `PATCH ${VAR}`,
@@ -364,7 +366,8 @@ test("held_notify_includes_value", async () => {
   );
 });
 
-test("var_404_tick_sets_online", async () => {
+// v2 removed "online": the variable is created and nothing is sent.
+test("var_404_tick_sets_online_quietly", async () => {
   const routes = world({
     varValue: null,
     extra: {
@@ -377,10 +380,11 @@ test("var_404_tick_sets_online", async () => {
   assert.deepEqual(s.f.unexpected, []);
   const post = s.f.calls.find((c) => c.key === `POST ${ORG}/actions/variables`);
   assert.equal(JSON.parse(post.init.body).value, "mimolette");
-  assert.match(s.f.calls.find((c) => c.key === NTFY).init.body, /online/i);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
 });
 
-test("var_write_failure_sends_no_alert_and_keeps_state", async () => {
+// W-BLOCKED (A3): a failed failover write pages at once; state is still not saved, so the next tick retries.
+test("var_write_failure_pages_once_and_keeps_state", async () => {
   const routes = world({
     runners: [],
     extra: { [`PATCH ${VAR}`]: { status: 500 } },
@@ -388,8 +392,238 @@ test("var_write_failure_sends_no_alert_and_keeps_state", async () => {
   const state = st({ misses: 1 });
   const s = setup(routes, { state });
   await s.tick();
-  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.equal(alerts[0].init.body, POOLS.nos.messages.blocked);
+  assert.equal(
+    alerts[0].init.headers.Click,
+    "https://github.com/organizations/nightowlstudiollc/settings/variables/actions",
+  );
   assert.equal(s.store.map.get("state"), state);
+  assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
+    count: 1,
+    notified: true,
+  });
+  // R4 and G1: more failed writes, past the skip bound, send no second page.
+  for (let i = 0; i < 4; i += 1) await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(JSON.parse(s.store.map.get("skips")).count, 5);
+  // The write works again: one quiet W-OK, nothing for the failover itself.
+  routes[`PATCH ${VAR}`] = { status: 204 };
+  s.f.calls.length = 0;
+  await s.tick();
+  const after = s.f.calls.filter((c) => c.key === NTFY);
+  assert.deepEqual(
+    after.map((c) => [c.init.headers.Priority, c.init.body]),
+    [["2", POOLS.nos.messages.fixed]],
+  );
+  assert.equal(s.store.map.has("skips"), false);
+});
+
+test("var_write_failure_unsent_page_is_retried", async () => {
+  const routes = world({
+    runners: [],
+    extra: { [`PATCH ${VAR}`]: { status: 500 }, [NTFY]: { status: 522 } },
+  });
+  const s = setup(routes, { state: st({ misses: 1 }) });
+  await s.tick();
+  assert.equal(JSON.parse(s.store.map.get("skips")).notified, false);
+  routes[NTFY] = { status: 200 };
+  s.f.calls.length = 0;
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(JSON.parse(s.store.map.get("skips")).notified, true);
+});
+
+// G1 the other way: a sent W-BLIND page already opened the incident, so a failed write does not page again.
+test("var_write_failure_after_skip_page_is_silent", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (m) => lines.push(String(m)));
+  const routes = world({
+    runners: [],
+    extra: { [`PATCH ${VAR}`]: { status: 500 } },
+  });
+  const s = setup(routes, {
+    state: st({ misses: 1 }),
+    skips: JSON.stringify({ count: 4, notified: true }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
+    count: 5,
+    notified: true,
+  });
+  assert.ok(lines.includes("ALERT class=none pool=nos kind=blocked"));
+});
+
+// Only a failover write is W-BLOCKED. A failed failback write keeps the skip path: no page until 6 skipped ticks.
+test("failback_write_failure_keeps_skip_bound", async () => {
+  const routes = world({
+    varValue: "ubuntu-latest",
+    extra: { [`PATCH ${VAR}`]: { status: 500 } },
+  });
+  const s = setup(routes, {
+    state: st({ lastVar: "ubuntu-latest", goods: 1, fallbackSince: NOW }),
+  });
+  for (let i = 0; i < 5; i += 1) await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  await s.tick();
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.body, POOLS.nos.messages.blindOther);
+  assert.equal(
+    alerts[0].init.headers.Click,
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#8-alerts",
+  );
+  assert.equal(alerts[0].init.headers.Priority, "4");
+});
+
+test("var_write_failure_within_cap", async () => {
+  const repos = Object.fromEntries(
+    Array.from({ length: 10 }, (_, r) => [
+      `r${r}`,
+      Array.from({ length: 5 }, (_, k) => ({ id: r * 10 + k + 1, age: 30 })),
+    ]),
+  );
+  const s = setup(
+    world({
+      runners: [],
+      repos,
+      inProgress: Object.fromEntries(Object.keys(repos).map((r) => [r, []])),
+      extra: { [`PATCH ${VAR}`]: { status: 500 }, [NTFY]: { status: 522 } },
+    }),
+    { state: st({ misses: 1 }) },
+  );
+  await s.tick();
+  assert.deepEqual(s.f.unexpected, []);
+  assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 3);
+  assert.ok(s.store.map.has("skips"));
+});
+
+// W-LONG through a tick: 4 hours on the fallback pages once at priority 4.
+const H4 = 4 * 3600000;
+test("fallback_4h_pages_once", async () => {
+  const routes = world({ varValue: "ubuntu-latest", runners: [] });
+  const s = setup(routes, {
+    state: st({ lastVar: "ubuntu-latest", fallbackSince: NOW - H4 + 60000 }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  await s.tick(NOW + 60000);
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].init.headers.Priority, "4");
+  assert.equal(alerts[0].init.body, POOLS.nos.messages.long);
+  assert.equal(
+    alerts[0].init.headers.Click,
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#9-logs",
+  );
+  assert.equal(stateOf(s.store).fallbackPaged, true);
+  await s.tick(NOW + 600000);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+});
+
+test("fallback_unsent_page_is_retried", async () => {
+  const routes = world({
+    varValue: "ubuntu-latest",
+    runners: [],
+    extra: { [NTFY]: { status: 522 } },
+  });
+  const s = setup(routes, {
+    state: st({ lastVar: "ubuntu-latest", fallbackSince: NOW - H4 }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 3);
+  assert.equal(stateOf(s.store).fallbackPaged, false);
+  assert.equal(stateOf(s.store).fallbackSince, NOW - H4);
+  routes[NTFY] = { status: 200 };
+  s.f.calls.length = 0;
+  await s.tick(NOW + 600000);
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(stateOf(s.store).fallbackPaged, true);
+});
+
+// "Recovered" with no page in the incident sends nothing.
+test("recovered_without_page_sends_nothing", async () => {
+  const s = setup(world({ varValue: "ubuntu-latest" }), {
+    state: st({ lastVar: "ubuntu-latest", goods: 1, fallbackSince: NOW }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 0);
+  assert.equal(stateOf(s.store).lastVar, "mimolette");
+  assert.equal(stateOf(s.store).fallbackSince, null);
+});
+
+test("recovered_after_long_page_sends_one_fixed", async () => {
+  const s = setup(world({ varValue: "ubuntu-latest" }), {
+    state: st({
+      lastVar: "ubuntu-latest",
+      goods: 1,
+      fallbackSince: NOW - H4,
+      fallbackPaged: true,
+    }),
+  });
+  await s.tick();
+  const alerts = s.f.calls.filter((c) => c.key === NTFY);
+  assert.deepEqual(
+    alerts.map((c) => [c.init.headers.Priority, c.init.body]),
+    [["2", POOLS.nos.messages.fixed]],
+  );
+  assert.equal(alerts[0].init.headers.Click, undefined);
+});
+
+// One W-OK even when a W-LONG page and a W-BLIND page close on the same tick.
+test("two_closed_pages_send_one_fixed", async () => {
+  const s = setup(world({ varValue: "ubuntu-latest" }), {
+    state: st({
+      lastVar: "ubuntu-latest",
+      goods: 1,
+      fallbackSince: NOW - H4,
+      fallbackPaged: true,
+    }),
+    skips: JSON.stringify({ count: 7, notified: true }),
+  });
+  await s.tick();
+  assert.equal(s.f.calls.filter((c) => c.key === NTFY).length, 1);
+  assert.equal(s.store.map.has("skips"), false);
+});
+
+test("fallback_unsent_page_within_cap", async () => {
+  const repos = Object.fromEntries(
+    Array.from({ length: 10 }, (_, r) => [
+      `r${r}`,
+      Array.from({ length: 5 }, (_, k) => ({ id: r * 10 + k + 1, age: 30 })),
+    ]),
+  );
+  const s = setup(
+    world({
+      varValue: "ubuntu-latest",
+      runners: [],
+      repos,
+      inProgress: Object.fromEntries(Object.keys(repos).map((r) => [r, []])),
+      extra: { [NTFY]: { status: 522 } },
+    }),
+    { state: st({ lastVar: "ubuntu-latest", fallbackSince: NOW - H4 }) },
+  );
+  await s.tick();
+  assert.deepEqual(s.f.unexpected, []);
+  assert.ok(subrequests(s) <= CAP, `subrequests ${subrequests(s)}`);
+  assert.equal(stateOf(s.store).fallbackPaged, false);
+});
+
+// The timer rides in the state put that every tick already makes: no new KV write.
+test("fallback_timer_adds_no_kv_write", async () => {
+  const s = setup(world({ varValue: "ubuntu-latest", runners: [] }), {
+    state: st({ lastVar: "ubuntu-latest" }),
+  });
+  await s.tick();
+  assert.deepEqual(
+    s.store.puts.map((p) => p.key),
+    ["state"],
+  );
+  assert.equal(stateOf(s.store).fallbackSince, NOW);
 });
 
 test("cached_token_skips_signing", async () => {

@@ -21,9 +21,9 @@ export function fakeFetch(routes = {}) {
       unexpected.push(key);
       throw new Error(`unexpected fetch ${key}`);
     }
-    const { status = 200, json } = route;
+    const { status = 200, json, headers } = route;
     const body = json === undefined ? null : JSON.stringify(json);
-    return new Response(status === 204 ? null : body, { status });
+    return new Response(status === 204 ? null : body, { status, headers });
   };
   return { fn, calls, unexpected, routes };
 }

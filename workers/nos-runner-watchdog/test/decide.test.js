@@ -6,6 +6,9 @@ import {
   QUEUE_LIMIT_MINUTES,
   RECOVERY_BACKOFF_CAP,
   STABLE_TICKS,
+  FALLBACK_PAGE_MS,
+  FLAP_SWITCHES,
+  FLAP_WINDOW_MS,
 } from "../src/decide.js";
 
 const fresh = {
@@ -329,4 +332,272 @@ test("manual flip to mimolette with no runners needs a second miss to fail over"
   const r2 = decide(prevOf(r), bad("mimolette"));
   assert.equal(r2.setVar, "ubuntu-latest");
   assert.equal(r2.notify, "down");
+});
+
+// W-LONG (was X2): a pool still on the fallback 4 hours after it first read it pages once.
+const T0 = Date.parse("2026-11-30T00:00:00Z");
+const HOUR = 3600000;
+const at = (obs, now) => ({ ...obs, now });
+const onFallback = (over = {}) => ({
+  ...fresh,
+  lastVar: "ubuntu-latest",
+  ...over,
+});
+
+test("fallback_page_limit_is_4_hours", () => {
+  assert.equal(FALLBACK_PAGE_MS, 4 * HOUR);
+});
+
+test("fallback_timer_starts_at_own_failover", () => {
+  const r = decide(
+    { ...fresh, lastVar: "mimolette", misses: 1 },
+    at(bad(), T0),
+  );
+  assert.equal(r.setVar, "ubuntu-latest");
+  assert.equal(r.notify, "down");
+  assert.equal(r.next.fallbackSince, T0);
+  assert.equal(r.next.fallbackPaged, false);
+});
+
+test("fallback_timer_starts_at_supervisor_failover", () => {
+  const r = decide(
+    { ...fresh, lastVar: "mimolette" },
+    at(bad("ubuntu-latest"), T0),
+  );
+  assert.equal(r.setVar, null);
+  assert.equal(r.next.fallbackSince, T0);
+});
+
+test("fallback_timer_kept_across_ticks", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0 }),
+    at(bad("ubuntu-latest"), T0 + HOUR),
+  );
+  assert.equal(r.next.fallbackSince, T0);
+  assert.equal(r.notify, null);
+});
+
+test("fallback_page_not_at_3h59", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0 }),
+    at(bad("ubuntu-latest"), T0 + FALLBACK_PAGE_MS - 60000),
+  );
+  assert.equal(r.notify, null);
+  assert.equal(r.next.fallbackPaged, false);
+});
+
+test("fallback_page_at_4h_once", () => {
+  const r1 = decide(
+    onFallback({ fallbackSince: T0 }),
+    at(bad("ubuntu-latest"), T0 + FALLBACK_PAGE_MS),
+  );
+  assert.equal(r1.page, "long");
+  assert.equal(r1.setVar, null);
+  assert.equal(r1.next.fallbackPaged, true);
+  const r2 = decide(prevOf(r1), at(bad("ubuntu-latest"), T0 + 5 * HOUR));
+  assert.equal(r2.notify, null);
+  assert.equal(r2.next.fallbackPaged, true);
+  assert.equal(r2.next.fallbackSince, T0);
+});
+
+test("fallback_page_while_runners_healthy_but_waiting", () => {
+  // One good tick on the fallback is not yet a failback; the timer still pages.
+  const r = decide(
+    onFallback({ fallbackSince: T0 }),
+    at(good("ubuntu-latest"), T0 + 4 * HOUR),
+  );
+  assert.equal(r.setVar, null);
+  assert.equal(r.page, "long");
+});
+
+test("fallback_timer_cleared_on_failback", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0, fallbackPaged: true, goods: 1 }),
+    at(good("ubuntu-latest"), T0 + 5 * HOUR),
+  );
+  assert.equal(r.setVar, "mimolette");
+  assert.equal(r.notify, "recovered");
+  assert.equal(r.next.fallbackSince, null);
+  assert.equal(r.next.fallbackPaged, false);
+});
+
+test("fallback_new_incident_pages_again", () => {
+  const back = decide(
+    onFallback({ fallbackSince: T0, fallbackPaged: true, goods: 1 }),
+    at(good("ubuntu-latest"), T0 + 5 * HOUR),
+  );
+  const down = decide(prevOf(back, { misses: 1 }), at(bad(), T0 + 6 * HOUR));
+  assert.equal(down.next.fallbackSince, T0 + 6 * HOUR);
+  assert.equal(down.next.fallbackPaged, false);
+  const late = decide(prevOf(down), at(bad("ubuntu-latest"), T0 + 10 * HOUR));
+  assert.equal(late.page, "long");
+});
+
+// Chosen: state saved before this change has no fallbackSince; the timer starts at the first tick that reads it.
+test("fallback_legacy_state_starts_timer_now", () => {
+  const r1 = decide(onFallback(), at(bad("ubuntu-latest"), T0));
+  assert.equal(r1.notify, null);
+  assert.equal(r1.next.fallbackSince, T0);
+  const r2 = decide(prevOf(r1), at(bad("ubuntu-latest"), T0 + 4 * HOUR));
+  assert.equal(r2.page, "long");
+});
+
+test("fallback_unset_var_counts_as_fallback", () => {
+  const r = decide({ ...fresh }, at(bad(null), T0));
+  assert.equal(r.next.lastVar, "ubuntu-latest");
+  assert.equal(r.next.fallbackSince, T0);
+  const late = decide(prevOf(r), at(bad(null), T0 + 4 * HOUR));
+  assert.equal(late.page, "long");
+});
+
+// A held value is a human's choice, so it never pages; it clears the timer.
+test("fallback_held_clears_timer", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0 }),
+    at(bad("macos-26"), T0 + 5 * HOUR),
+  );
+  assert.equal(r.notify, "held");
+  assert.equal(r.next.fallbackSince, null);
+  assert.equal(r.next.fallbackPaged, false);
+});
+
+test("fallback_self_hosted_has_no_timer", () => {
+  const r = decide({ ...fresh, lastVar: "mimolette" }, at(good(), T0));
+  assert.equal(r.next.fallbackSince, null);
+  assert.equal(r.next.fallbackPaged, false);
+});
+
+test("fallback_without_now_never_pages", () => {
+  const r = decide(onFallback({ fallbackSince: T0 }), bad("ubuntu-latest"));
+  assert.equal(r.notify, null);
+  assert.equal(r.next.fallbackSince, T0);
+});
+
+// W-OK after W-LONG: any return to the self-hosted label closes the page; no page, no notice.
+test("fixed_after_long_page_on_own_failback", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0, fallbackPaged: true, goods: 1 }),
+    at(good("ubuntu-latest"), T0 + 5 * HOUR),
+  );
+  assert.equal(r.notify, "recovered");
+  assert.equal(r.fixed, true);
+});
+
+test("fixed_after_long_page_on_hand_failback", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0, fallbackPaged: true }),
+    at(bad("mimolette"), T0 + 5 * HOUR),
+  );
+  assert.equal(r.fixed, true);
+});
+
+test("no_fixed_without_long_page", () => {
+  const r = decide(
+    onFallback({ fallbackSince: T0, goods: 1 }),
+    at(good("ubuntu-latest"), T0 + HOUR),
+  );
+  assert.equal(r.notify, "recovered");
+  assert.equal(r.fixed, false);
+});
+
+test("no_fixed_for_legacy_state_without_flag", () => {
+  const r = decide(onFallback({ goods: 1 }), at(good("ubuntu-latest"), T0));
+  assert.equal(r.fixed, false);
+  assert.equal(r.page, null);
+});
+
+// W-FLAP: switches to the fallback by any writer, inside 24 hours.
+test("flap_constants", () => {
+  assert.equal(FLAP_SWITCHES, 3);
+  assert.equal(FLAP_WINDOW_MS, 24 * HOUR);
+});
+
+test("flap_counts_own_and_external_switches", () => {
+  const own = decide(
+    { ...fresh, lastVar: "mimolette", misses: 1 },
+    at(bad(), T0),
+  );
+  assert.deepEqual(own.next.switches, [T0]);
+  const ext = decide(
+    { ...fresh, lastVar: "mimolette", switches: [T0] },
+    at(bad("ubuntu-latest"), T0 + HOUR),
+  );
+  assert.deepEqual(ext.next.switches, [T0, T0 + HOUR]);
+  assert.equal(ext.page, null);
+});
+
+test("flap_ignores_held_to_fallback_and_steady_fallback", () => {
+  const held = decide(
+    { ...fresh, lastVar: "macos-26", switches: [T0] },
+    at(bad("ubuntu-latest"), T0 + HOUR),
+  );
+  assert.deepEqual(held.next.switches, [T0]);
+  const steady = decide(
+    onFallback({ fallbackSince: T0, switches: [T0] }),
+    at(bad("ubuntu-latest"), T0 + HOUR),
+  );
+  assert.deepEqual(steady.next.switches, [T0]);
+});
+
+test("flap_pages_on_third_switch_in_24h", () => {
+  const r = decide(
+    { ...fresh, lastVar: "mimolette", misses: 1, switches: [T0, T0 + HOUR] },
+    at(bad(), T0 + 2 * HOUR),
+  );
+  assert.equal(r.page, "flap");
+  assert.equal(r.next.flapPagedAt, T0 + 2 * HOUR);
+});
+
+test("flap_old_switches_age_out", () => {
+  const r = decide(
+    { ...fresh, lastVar: "mimolette", misses: 1, switches: [T0, T0 + HOUR] },
+    at(bad(), T0 + 24 * HOUR),
+  );
+  assert.equal(r.page, null);
+  assert.deepEqual(r.next.switches, [T0 + HOUR, T0 + 24 * HOUR]);
+});
+
+test("flap_one_page_per_24h", () => {
+  const prev = {
+    ...fresh,
+    lastVar: "mimolette",
+    misses: 1,
+    switches: [T0, T0 + HOUR, T0 + 2 * HOUR],
+    flapPagedAt: T0 + 2 * HOUR,
+  };
+  const fourth = decide(prev, at(bad(), T0 + 3 * HOUR));
+  assert.equal(fourth.page, null);
+  assert.equal(fourth.next.flapPagedAt, T0 + 2 * HOUR);
+  const later = decide(
+    {
+      ...prev,
+      switches: [T0 + 20 * HOUR, T0 + 21 * HOUR],
+    },
+    at(bad(), T0 + 26 * HOUR),
+  );
+  assert.equal(later.page, "flap");
+});
+
+test("flap_legacy_state_has_no_switches", () => {
+  const r = decide(
+    { ...fresh, lastVar: "mimolette", misses: 1, flaps: 5 },
+    at(bad(), T0),
+  );
+  assert.deepEqual(r.next.switches, [T0]);
+  assert.equal(r.page, null);
+  assert.equal(r.next.flapPagedAt, null);
+});
+
+test("flap_waits_a_tick_behind_long", () => {
+  // Both due at once: W-LONG goes now, W-FLAP on the next tick.
+  const r = decide(
+    onFallback({
+      fallbackSince: T0,
+      switches: [T0 + 21 * HOUR, T0 + 22 * HOUR, T0 + 23 * HOUR],
+    }),
+    at(bad("ubuntu-latest"), T0 + 23 * HOUR),
+  );
+  assert.equal(r.page, "long");
+  const next = decide(prevOf(r), at(bad("ubuntu-latest"), T0 + 23.2 * HOUR));
+  assert.equal(next.page, "flap");
 });

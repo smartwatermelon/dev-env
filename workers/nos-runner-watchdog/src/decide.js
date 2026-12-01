@@ -2,6 +2,11 @@ export const HUNG_TICKS = 3;
 export const QUEUE_LIMIT_MINUTES = 20;
 export const RECOVERY_BACKOFF_CAP = 3;
 export const STABLE_TICKS = 6;
+// W-LONG: a pool still on the fallback this long after it first read it pages once.
+export const FALLBACK_PAGE_MS = 4 * 3600000;
+// W-FLAP: the FLAP_SWITCHES-th switch to the fallback inside FLAP_WINDOW_MS pages, at most once per window.
+export const FLAP_SWITCHES = 3;
+export const FLAP_WINDOW_MS = 24 * 3600000;
 
 const FALLBACK = "ubuntu-latest";
 const SELF_HOSTED = "mimolette";
@@ -9,21 +14,26 @@ const SELF_HOSTED = "mimolette";
 /**
  * @typedef {{lastVar: string|null, misses: number, goods: number,
  *   busyNames?: string[], sameBusyTicks?: number, flaps?: number,
- *   healthyStreak?: number}} State
+ *   healthyStreak?: number, fallbackSince?: number|null,
+ *   fallbackPaged?: boolean, switches?: number[],
+ *   flapPagedAt?: number|null}} State
  */
 
 /**
- * Observed: runners lists online runners only.
+ * Observed: online runners only; now (ms) drives the W-LONG and W-FLAP timers.
  * @typedef {{varValue: string|null, runners: {name: string, busy: boolean}[],
- *   oldestQueuedMinutes: number|null}} Observed
+ *   oldestQueuedMinutes: number|null, now?: number}} Observed
  */
 
 /** @typedef {{lastVar: string, misses: number, goods: number,
  *   busyNames: string[], sameBusyTicks: number, flaps: number,
- *   healthyStreak: number}} Next */
+ *   healthyStreak: number, fallbackSince: number|null,
+ *   fallbackPaged: boolean, switches: number[],
+ *   flapPagedAt: number|null}} Next */
 
-/** @typedef {{next: Next, setVar: string|null, notify: 'down'|'recovered'|'online'|'held'|null,
- *   rerunStuck: boolean}} Decision */
+/** notify is the transition (logged only); page is the page to send; fixed closes a W-LONG page.
+ * @typedef {{next: Next, setVar: string|null, notify: 'down'|'recovered'|'online'|'held'|null,
+ *   page: 'long'|'flap'|null, fixed: boolean, rerunStuck: boolean}} Decision */
 
 /**
  * Pure decision for one watchdog tick.
@@ -71,9 +81,14 @@ export function decide(
         sameBusyTicks: 0,
         flaps,
         healthyStreak: 0,
+        fallbackSince: null,
+        fallbackPaged: false,
+        ...flapState(prev, observed.now, false, false),
       },
       setVar: null,
       notify: prev.lastVar !== current ? "held" : null,
+      page: null,
+      fixed: false,
       rerunStuck: false,
     };
   }
@@ -118,19 +133,83 @@ export function decide(
     misses = 0;
     goods = 0;
   }
+  const lastVar = setVar ?? current;
+  const timer = fallbackTimer(
+    prev,
+    lastVar,
+    fallback,
+    observed.now,
+    setVar !== null,
+  );
+  // Any writer: the Worker's own failover, or the variable seen moved from the self-hosted label to the fallback.
+  const switched =
+    setVar === fallback ||
+    (prev.lastVar === selfHosted && current === fallback && setVar === null);
+  const flap = flapState(prev, observed.now, switched, !timer.page);
+  let page = null;
+  if (timer.page) page = "long";
+  else if (flap.page) page = "flap";
+  // W-OK: the pool is back on the self-hosted label after a W-LONG page, by the Worker or by hand.
+  const fixed =
+    prev.lastVar === fallback &&
+    prev.fallbackPaged === true &&
+    lastVar === selfHosted;
 
   return {
     next: {
-      lastVar: setVar ?? current,
+      lastVar,
       misses,
       goods,
       busyNames,
       sameBusyTicks,
       flaps,
       healthyStreak,
+      fallbackSince: timer.fallbackSince,
+      fallbackPaged: timer.fallbackPaged,
+      switches: flap.switches,
+      flapPagedAt: flap.flapPagedAt,
     },
     setVar,
     notify,
+    page,
+    fixed,
     rerunStuck,
   };
+}
+
+// Switch times inside the window. Old state has none, so counting starts at deploy. allow false defers the page a tick.
+function flapState(prev, now, switched, allow) {
+  const known = Number.isFinite(now);
+  const kept = (Array.isArray(prev.switches) ? prev.switches : []).filter(
+    (t) => Number.isFinite(t) && (!known || now - t < FLAP_WINDOW_MS),
+  );
+  const switches = switched && known ? [...kept, now] : kept;
+  const last = Number.isFinite(prev.flapPagedAt) ? prev.flapPagedAt : null;
+  const recent = last !== null && known && now - last < FLAP_WINDOW_MS;
+  const page = allow && known && !recent && switches.length >= FLAP_SWITCHES;
+  return {
+    switches,
+    flapPagedAt: page ? now : recent ? last : null,
+    page,
+  };
+}
+
+// Starts when the pool first reads the fallback, by any writer; a state without fallbackSince starts it now.
+function fallbackTimer(prev, lastVar, fallback, now, wrote) {
+  if (lastVar !== fallback) {
+    return { fallbackSince: null, fallbackPaged: false, page: false };
+  }
+  // A failover written this tick is always a new incident.
+  const carried = !wrote && prev.lastVar === fallback;
+  const since =
+    carried && Number.isFinite(prev.fallbackSince)
+      ? prev.fallbackSince
+      : (now ?? null);
+  const paged = carried && prev.fallbackPaged === true;
+  const page =
+    !paged &&
+    Number.isFinite(now) &&
+    since !== null &&
+    now - since >= FALLBACK_PAGE_MS;
+  return { fallbackSince: since, fallbackPaged: paged || page, page };
 }

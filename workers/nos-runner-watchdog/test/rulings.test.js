@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { job, minutesAgo, runner } from "./fakes.js";
+import { job, minutesAgo, runner, NOW } from "./fakes.js";
 import {
   NTFY,
   VAR,
@@ -15,6 +15,7 @@ import {
   subrequests,
 } from "./world.js";
 import { MAX_JOB_PROBES } from "../src/github.js";
+import { POOLS } from "../src/pools.js";
 
 const downWorld = () =>
   world({
@@ -47,16 +48,26 @@ test("pending_written_before_cancel", async () => {
   );
 });
 
+// A W-LONG page tick: the state put goes before the page.
+const longWorld = () =>
+  world({ varValue: "ubuntu-latest", runners: [], repos: { a: [] } });
+const longState = () =>
+  st({ lastVar: "ubuntu-latest", fallbackSince: NOW - 4 * 3600000 });
+
 test("state_put_before_ntfy", async () => {
-  const s = setup(downWorld(), { state: st({ misses: 1 }) });
+  const d = setup(downWorld(), { state: st({ misses: 1 }) });
+  await d.tick();
+  const patch = d.seq.indexOf(`PATCH ${VAR}`);
+  assert.ok(patch >= 0 && patch < d.seq.indexOf("kv put state"));
+
+  const s = setup(longWorld(), { state: longState() });
   await s.tick();
-  const patch = s.seq.indexOf(`PATCH ${VAR}`);
   const state = s.seq.indexOf("kv put state");
   const ntfy = s.seq.indexOf(NTFY);
-  assert.ok(patch >= 0 && patch < state && state < ntfy, s.seq.join("\n"));
+  assert.ok(state >= 0 && state < ntfy, s.seq.join("\n"));
 
   // A failed state put sends no alert, so the retry next tick alerts only once.
-  const s2 = setup(downWorld(), { state: st({ misses: 1 }) });
+  const s2 = setup(longWorld(), { state: longState() });
   const put2 = s2.store.put;
   s2.store.put = (k, v, o) => {
     if (k === "state") return Promise.reject(new Error("kv down"));
@@ -300,37 +311,39 @@ const RUNNERS_KEY = (routes) =>
 const alerts = (s) =>
   s.f.calls.filter((c) => c.key === NTFY).map((c) => c.init.body);
 
-test("three_skips_alert_once", async () => {
+// A4: 6 skipped ticks in a row (about 1 hour) page once.
+test("six_skips_page_once", async () => {
   const routes = world();
   routes[RUNNERS_KEY(routes)] = { status: 502 };
   const state = st();
   const s = setup(routes, { state });
   for (let i = 0; i < 5; i += 1) await s.tick();
+  assert.deepEqual(alerts(s), []);
+  for (let i = 0; i < 3; i += 1) await s.tick();
   assert.deepEqual(s.f.unexpected, []);
   const sent = alerts(s);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0], /^watchdog skipping: github 5xx \(runners\)$/);
+  assert.deepEqual(sent, [POOLS.nos.messages.blindOther]);
   assert.ok(!sent[0].includes("ghs_") && !sent[0].includes("https://"));
   assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
-    count: 5,
+    count: 8,
     notified: true,
   });
   assert.equal(s.store.map.get("state"), state);
 });
 
-test("recovery_after_skips_alerts_ok_once", async () => {
+test("recovery_after_skip_page_sends_fixed_once", async () => {
   const routes = world();
   const key = RUNNERS_KEY(routes);
   const good = routes[key];
   routes[key] = { status: 500 };
   const s = setup(routes, { state: st() });
-  for (let i = 0; i < 3; i += 1) await s.tick();
+  for (let i = 0; i < 6; i += 1) await s.tick();
   routes[key] = good;
   s.f.calls.length = 0;
   await s.tick();
   await s.tick();
   assert.deepEqual(s.f.unexpected, []);
-  assert.deepEqual(alerts(s), ["watchdog ok: ticks are running again."]);
+  assert.deepEqual(alerts(s), [POOLS.nos.messages.fixed]);
   assert.equal(s.store.map.has("skips"), false);
 });
 
@@ -340,8 +353,7 @@ test("short_skip_run_recovers_silently", async () => {
   const good = routes[key];
   routes[key] = { status: 503 };
   const s = setup(routes, { state: st() });
-  await s.tick();
-  await s.tick();
+  for (let i = 0; i < 5; i += 1) await s.tick();
   routes[key] = good;
   await s.tick();
   assert.deepEqual(alerts(s), []);

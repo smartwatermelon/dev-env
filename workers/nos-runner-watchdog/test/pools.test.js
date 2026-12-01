@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { POOLS, poolForCron, appEnv } from "../src/pools.js";
+import {
+  POOLS,
+  ALERT_CLASS,
+  PRIORITY,
+  RUNBOOK_BASE,
+  poolForCron,
+  appEnv,
+} from "../src/pools.js";
 
 test("pool_missing_cron_is_nos", () => {
   assert.equal(poolForCron(undefined), POOLS.nos);
@@ -24,52 +31,60 @@ test("pool_crons_unique", () => {
   assert.equal(new Set(crons).size, crons.length);
 });
 
-test("pool_nos_messages_unchanged", () => {
-  const m = POOLS.nos.messages;
-  assert.equal(
-    m.down(),
-    "NOS runner down: NOS_RUNNER set to ubuntu-latest; stuck runs cancelled for re-run.",
-  );
-  assert.equal(
-    m.recovered(),
-    "NOS runner recovered: NOS_RUNNER set to mimolette.",
-  );
-  assert.equal(
-    m.online(),
-    "NOS runner online: NOS_RUNNER was unset, now mimolette.",
-  );
-  assert.equal(
-    m.held("x"),
-    "NOS runner held: NOS_RUNNER=x; the watchdog leaves it alone.",
-  );
-  assert.equal(m.skip("network"), "watchdog skipping: network");
-  assert.equal(m.ok, "watchdog ok: ticks are running again.");
-  assert.equal(
-    m.drill,
-    "NOS runner drill: watchdog alert path. No action needed.",
-  );
+// Alert rules v2 (2026-12-01): the approved texts, word for word.
+test("pool_nos_texts_pinned", () => {
+  assert.deepEqual(POOLS.nos.messages, {
+    blocked:
+      "NOS Linux runners are down and the switch to GitHub-hosted runners failed, so jobs are stuck. On the page this opens, set NOS_RUNNER to ubuntu-latest.",
+    long: "NOS Linux runners have been off for 4 hours; jobs run on GitHub-hosted runners. Open the runner log on MIMOLETTE to find the cause.",
+    flap: "NOS Linux runners went down 3 times in 24 hours; jobs moved to GitHub-hosted runners each time. Open the runner log on MIMOLETTE to find the repeating cause.",
+    blindKey:
+      "The NOS Linux runners' watchdog has not worked for 1 hour: GitHub refused its key. It cannot move jobs if the runners fail. Check its GitHub App and key.",
+    blindOther:
+      "The NOS Linux runners' watchdog has not worked for 1 hour: GitHub or the network did not answer. It cannot move jobs if the runners fail. Check githubstatus.com.",
+    fixed:
+      "NOS Linux runners: fixed. The problem in the last page has cleared.",
+    drill: "NOS Linux runners drill: watchdog alert path. No action needed.",
+    drillPage: "NOS Linux runners drill: watchdog page path. No action needed.",
+  });
 });
 
-test("pool_macos_messages_prefixed", () => {
-  const m = POOLS.swmMacos.messages;
-  const texts = [
-    m.down(),
-    m.recovered(),
-    m.online(),
-    m.held("macos-26"),
-    m.skip("network"),
-    m.ok,
-    m.drill,
-  ];
-  for (const t of texts) assert.ok(t.startsWith("macOS runner:"), t);
-  assert.equal(
-    m.held("macos-26"),
-    "macOS runner: held. SWM_MACOS_RUNNER=macos-26; the watchdog leaves it alone.",
-  );
-  assert.equal(
-    m.down(),
-    "macOS runner: down. SWM_MACOS_RUNNER set to macos-latest; stuck runs cancelled for re-run.",
-  );
+test("pool_macos_texts_pinned", () => {
+  assert.deepEqual(POOLS.swmMacos.messages, {
+    blocked:
+      "SWM macOS runners are down and the switch to GitHub-hosted runners failed, so jobs are stuck. On the page this opens, set SWM_MACOS_RUNNER to macos-latest.",
+    long: "SWM macOS runners have been off for 4 hours; jobs run on GitHub-hosted runners. Open the runner log on MIMOLETTE to find the cause.",
+    flap: "SWM macOS runners went down 3 times in 24 hours; jobs moved to GitHub-hosted runners each time. Open the runner log on MIMOLETTE to find the repeating cause.",
+    blindKey:
+      "The SWM macOS runners' watchdog has not worked for 1 hour: GitHub refused its key. It cannot move jobs if the runners fail. Check its GitHub App and key.",
+    blindOther:
+      "The SWM macOS runners' watchdog has not worked for 1 hour: GitHub or the network did not answer. It cannot move jobs if the runners fail. Check githubstatus.com.",
+    fixed:
+      "SWM macOS runners: fixed. The problem in the last page has cleared.",
+    drill: "SWM macOS runners drill: watchdog alert path. No action needed.",
+    drillPage: "SWM macOS runners drill: watchdog page path. No action needed.",
+  });
+});
+
+test("pool_links_pinned", () => {
+  const doc =
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/";
+  assert.deepEqual(POOLS.nos.links, {
+    blocked:
+      "https://github.com/organizations/nightowlstudiollc/settings/variables/actions",
+    long: `${doc}nos-runner.md#9-logs`,
+    flap: `${doc}nos-runner.md#9-logs`,
+    blindKey: `${doc}nos-runner.md#1-the-two-github-apps`,
+    blindOther: `${doc}nos-runner.md#8-alerts`,
+  });
+  assert.deepEqual(POOLS.swmMacos.links, {
+    blocked:
+      "https://github.com/organizations/smartwatermelon/settings/variables/actions",
+    long: `${doc}swm-macos-runner.md#7-alerts-and-logs`,
+    flap: `${doc}swm-macos-runner.md#7-alerts-and-logs`,
+    blindKey: `${doc}swm-macos-runner.md#10-the-watchdog-app`,
+    blindOther: `${doc}swm-macos-runner.md#7-alerts-and-logs`,
+  });
 });
 
 test("app_env_nos_reads_old_secret_names", () => {
@@ -106,4 +121,83 @@ test("pool_wrangler_crons_match", () => {
   const crons = [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
   const want = Object.values(POOLS).map((p) => p.cron);
   assert.deepEqual([...crons].sort(), [...want].sort());
+});
+
+// v2: page = 4, quiet = 2; removed kinds (class none) are logged and never sent.
+test("alert_class_table_matches_policy", () => {
+  assert.deepEqual(PRIORITY, { page: 4, quiet: 2 });
+  assert.deepEqual(ALERT_CLASS, {
+    down: "none",
+    recovered: "none",
+    online: "none",
+    held: "none",
+    fixed: "quiet",
+    drill: "quiet",
+    blocked: "page",
+    long: "page",
+    flap: "page",
+    blindKey: "page",
+    blindOther: "page",
+    drillPage: "page",
+  });
+});
+
+test("alert_every_sent_kind_has_a_text", () => {
+  const sent = Object.keys(ALERT_CLASS).filter(
+    (k) => ALERT_CLASS[k] !== "none",
+  );
+  for (const pool of Object.values(POOLS)) {
+    assert.deepEqual(Object.keys(pool.messages).sort(), sent.sort(), pool.id);
+  }
+});
+
+// A6: every page but the drill carries a link; quiet notices carry none.
+test("alert_every_page_has_a_link", () => {
+  for (const pool of Object.values(POOLS)) {
+    for (const [kind, cls] of Object.entries(ALERT_CLASS)) {
+      const want = cls === "page" && kind !== "drillPage";
+      assert.equal(Boolean(pool.links[kind]), want, `${pool.id} ${kind}`);
+    }
+  }
+});
+
+// GitHub's heading anchor: lower case, punctuation dropped, spaces to hyphens.
+const anchorOf = (h) =>
+  h
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+    .replace(/ /g, "-");
+
+// A6: each runbook link names a file in this repo and an anchor of one of its headings.
+test("alert_runbook_links_resolve", () => {
+  let checked = 0;
+  for (const pool of Object.values(POOLS)) {
+    for (const [kind, url] of Object.entries(pool.links)) {
+      if (!url.startsWith(RUNBOOK_BASE)) continue;
+      const [file, anchor] = url.slice(RUNBOOK_BASE.length).split("#");
+      const text = readFileSync(
+        new URL(`../../../docs/runbooks/${file}`, import.meta.url),
+        "utf8",
+      );
+      const anchors = [...text.matchAll(/^#{1,6} +(.+?) *$/gm)].map((m) =>
+        anchorOf(m[1]),
+      );
+      assert.ok(anchors.includes(anchor), `${pool.id} ${kind}: ${url}`);
+      checked += 1;
+    }
+  }
+  assert.equal(checked, 8);
+});
+
+test("alert_anchor_rule", () => {
+  assert.equal(
+    anchorOf("5. The TCC Allow, and how a hang shows up"),
+    "5-the-tcc-allow-and-how-a-hang-shows-up",
+  );
+  assert.equal(anchorOf("3a. The updater"), "3a-the-updater");
+});
+
+test("alert_pool_log_names", () => {
+  assert.equal(POOLS.nos.alertName, "nos");
+  assert.equal(POOLS.swmMacos.alertName, "macos");
 });
