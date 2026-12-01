@@ -64,6 +64,9 @@ for n in sw_vers system_profiler sysctl sysadminctl profiles systemextensionsctl
 echo "stub-${0##*/} $*"
 EOS
 done
+mkstub ssh-keygen <<'EOS'
+printf '256 SHA256:ZZfpOne me@host (ED25519)\n3072 SHA256:ZZfpTwo other comment words (RSA)\n'
+EOS
 mkstub id <<'EOS'
 case "$1" in -un) echo tester ;; *) echo 501 ;; esac
 EOS
@@ -96,14 +99,14 @@ case "$2" in
   "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
   "Print :ProgramArguments:0") echo /usr/bin/stubprog ;;
   "Print :ProgramArguments") printf 'Array {\n    /usr/bin/stubprog\n    --flag\n    ARGSECRET\n}\n' ;;
-  "Print :EnvironmentVariables") printf 'Dict {\n    API_TOKEN = ENVSECRET\n    PLAIN = ENVPLAIN\n}\n' ;;
+  "Print :EnvironmentVariables") printf 'Dict {\n    API_TOKEN = ENVSECRET\n    PLAIN = ENVPLAIN\n    PATH = /usr/bin:/ZZpathdir/bin\n}\n' ;;
   *) echo val ;;
 esac
 EOS
 mkstub codesign <<'EOS'
 case "$4" in
   *Foo.app) echo "$4: code object is not signed at all"; exit 1 ;;
-  *) printf 'Identifier=x\nAuthority=Developer ID Application: Stub Person (ABC123)\nAuthority=Apple Development: Jane Q Tester (DEV9ZZ)\nAuthority=Apple Root CA\nTeamIdentifier=ABC123\n' ;;
+  *) printf 'Identifier=x\nAuthority=Developer ID Application: Stub Vendor Inc (ABC123)\nAuthority=Apple Development: Jane Q Tester (DEV9ZZ)\nAuthority=Apple Root CA\nTeamIdentifier=ABC123\n' ;;
 esac
 EOS
 mkstub spctl <<'EOS'
@@ -143,7 +146,7 @@ echo boom; exit 3
 EOS
 # kmutil is left out on purpose: a missing tool.
 
-printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-rsa AAAAB3SECRETBODY2 other@host\nssh-ed25519 AAAAC3SECRETBODY3\n' >"${HOMEDIR}/.ssh/authorized_keys"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-rsa AAAAB3SECRETBODY2 other@host\nssh-ed25519 AAAAC3SECRETBODY3\nssh-ed25519 AAAAC3SECRETBODY4 me@host\n' >"${HOMEDIR}/.ssh/authorized_keys"
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE-KEY-BYTES\n' >"${HOMEDIR}/.ssh/id_test"
 printf 'auth sufficient pam_tid.so\n' >"${SYS}/etc/pam.d/sudo"
 printf -- 'Port 22\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODY1\nPEMBODY2\n-----END OPENSSH PRIVATE KEY-----\nAfterPem yes\n' >"${SYS}/etc/ssh/sshd_config"
@@ -214,6 +217,7 @@ pmset~-g
 nvram~fmm-mobileme-token-FMM
 AssetCacheManagerUtil~status
 lsof~-nP~-i(TCP~-sTCP:LISTEN|UDP)
+ssh-keygen~-l~-f~__T__/home/tester/\.ssh/authorized_keys
 bioutil~-(r|rs|c)
 softwareupdate~-l~--no-scan
 brew~services~list
@@ -282,12 +286,17 @@ check "line after a PEM block is kept" has "${B1}" "| AfterPem yes"
 check "plist arguments after index 0 never read or printed" lacks "${B1}" "ARGSECRET"
 check "plist environment values never printed" bash -c "! grep -qE 'ENVSECRET|ENVPLAIN' '${B1}'"
 check "plist environment keys shown" hasre "${B1}" "^\|  *API_TOKEN \(value not printed\)$"
-check "codesign Authority keeps the kind and team id, drops the name" has "${B1}" "| Authority=Developer ID Application: [REDACTED] (ABC123)"
+check "plist environment PATH value shown (load-path risk)" has "${B1}" "PATH = /usr/bin:/ZZpathdir/bin"
+check "codesign Developer ID Authority keeps the vendor name (not a person)" has "${B1}" "| Authority=Developer ID Application: Stub Vendor Inc (ABC123)"
 check "codesign Apple Development Authority keeps team id" has "${B1}" "| Authority=Apple Development: [REDACTED] (DEV9ZZ)"
 check "codesign Authority without a name is unchanged" has "${B1}" "| Authority=Apple Root CA"
-check "signer name never printed" bash -c "! grep -qE 'Stub Person|Jane Q' '${B1}'"
-check "authorized_keys type shown, comment masked" has "${B1}" "type=ssh-ed25519 comment=[REDACTED] options=no"
-check "authorized_keys options flagged, comment masked" has "${B1}" "type=ssh-rsa comment=[REDACTED] options=yes (not printed)"
+check "Apple Development signer name never printed" lacks "${B1}" "Jane Q"
+check "authorized_keys type shown, comment hashed" hasre "${B1}" "^\\| type=ssh-ed25519 comment=hash:[0-9a-f]{8} options=no$"
+check "authorized_keys options flagged, comment hashed" hasre "${B1}" "^\\| type=ssh-rsa comment=hash:[0-9a-f]{8} options=yes \\(not printed\\)$"
+ak_hashes="$(grep -oE 'comment=hash:[0-9a-f]{8}' "${B1}" | sort | uniq -c | awk '{ print $1 }' | sort | tr '\n' ' ')"
+check "authorized_keys: same comment, same hash; different comment, different hash (${ak_hashes})" test "${ak_hashes}" = "1 2 "
+check "ssh-keygen fingerprint shown with bits and type" has "${B1}" "| 256 SHA256:ZZfpOne (ED25519)"
+check "ssh-keygen comment dropped" bash -c "! grep -qE 'other comment words|SHA256:ZZfpOne me' '${B1}'"
 check "authorized_keys key without comment still listed" has "${B1}" "type=ssh-ed25519 comment=- options=no"
 check "authorized_keys email never printed" bash -c "! grep -qE 'me@host|other@host' '${B1}'"
 check "email in a crontab line masked" lacks "${B1}" "jane.doe@example.com"
@@ -400,7 +409,28 @@ rcase 'askForPassword = 1;' 'REDACTED' 'askForPassword = 1;'
 rcase 'password: *' 'REDACTED' 'password: *'
 rcase 'Authority=Apple Root CA' 'REDACTED' 'Authority=Apple Root CA'
 rcase 'Authority=Apple Development: Jo Bloggs (T3AM1D)' 'Bloggs' 'Apple Development: [REDACTED] (T3AM1D)'
-rcase 'Authority=Developer ID Application: Jo Bloggs (T3AM1D)' 'Bloggs' 'Developer ID Application: [REDACTED] (T3AM1D)'
+rcase 'Authority=Developer ID Application: Vendor Co (T3AM1D)' 'REDACTED' 'Developer ID Application: Vendor Co (T3AM1D)'
+rcase 'Authority=Developer ID Installer: Vendor Co (T3AM1D)' 'REDACTED' 'Developer ID Installer: Vendor Co (T3AM1D)'
+rcase 'Authority=Apple Distribution: Jo Bloggs (T3AM1D)' 'Bloggs' 'Apple Distribution: [REDACTED] (T3AM1D)'
+rcase 'Unique Chip ID                          (ECID): 0xZZEC1D' 'ZZEC1D' '(ECID): [REDACTED]'
+rcase 'KexAlgorithms a-1,curve25519-sha256@libssh.org,b-2' 'REDACTED' 'curve25519-sha256@libssh.org,b-2'
+rcase 'mail jo@libssh.org.example.com x' 'jo@' 'mail [REDACTED] x'
+rcase 'PerSourcePenalties crash:90.0 authfail:5.0 noauth:1.0 max:600' 'REDACTED' 'noauth:1.0 max:600'
+rcase 'x noauth: ZZNA1' 'ZZNA1' 'noauth: [REDACTED]'
+rcase '    AutoInstallProductKeys =     (' 'REDACTED' 'AutoInstallProductKeys =     ('
+rcase '    DDMPersistedErrorKey =     {' 'REDACTED' 'DDMPersistedErrorKey =     {'
+rcase 'ApiKey = (ZZAK1' 'ZZAK1' 'ApiKey = [REDACTED]'
+rcase 'peer 8.8.4.4:500 x' '8.8.4.4' 'peer [REDACTED: public IP]:500 x'
+rcase 'cgnat 100.64.1.2 x' '100.64.1.2' 'cgnat [REDACTED: public IP] x'
+rcase 'lan 192.168.1.20 10.0.0.1 172.16.5.5 127.0.0.1 169.254.1.1 0.0.0.0' 'REDACTED' 'lan 192.168.1.20 10.0.0.1 172.16.5.5 127.0.0.1 169.254.1.1 0.0.0.0'
+rcase 'mask 255.255.255.0 mc 224.0.0.251' 'REDACTED' 'mask 255.255.255.0 mc 224.0.0.251'
+rcase 'tok v1.2.3.4 a1.2.3.4b 1.2.3.4.5 999.1.1.1' 'REDACTED' 'tok v1.2.3.4 a1.2.3.4b 1.2.3.4.5 999.1.1.1'
+rcase 'TCP [2001:db8:1:2::5]:5060 (LISTEN)' '2001:db8' 'TCP [[REDACTED: public IP]]:5060 (LISTEN)'
+rcase 'v6 2a01:4f8:0:1::2 end' '2a01:4f8' 'v6 [REDACTED: public IP] end'
+rcase 'UDP [fe80:e::1c2:3]:55227->[fd12:3456::1]:61709 [::1]:8021' 'REDACTED' 'UDP [fe80:e::1c2:3]:55227->[fd12:3456::1]:61709 [::1]:8021'
+rcase 'at 19:57:27 on 2026-11-30T21:51:00Z mac 2a:3b:4c:5d:6e:7f' 'REDACTED' 'at 19:57:27 on 2026-11-30T21:51:00Z mac 2a:3b:4c:5d:6e:7f'
+rcase 'TCP *:22 (LISTEN) Timestamp=Nov 17, 2026 at 3:12:30 AM' 'REDACTED' 'TCP *:22 (LISTEN) Timestamp=Nov 17, 2026 at 3:12:30 AM'
+rcase 'hex 2abc:def0123:x' 'REDACTED' 'hex 2abc:def0123:x'
 rcase 'Serial Number (system): ZQ12' 'ZQ12' 'Serial Number (system): [REDACTED]'
 rcase 'Hardware UUID: AB-CD' 'AB-CD' 'Hardware UUID: [REDACTED]'
 rcase 'Provisioning UDID: EF-01' 'EF-01' 'Provisioning UDID: [REDACTED]'

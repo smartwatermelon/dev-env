@@ -74,13 +74,14 @@ When a probe does not succeed, it adds one verdict line:
 - Runs the `brew` probe as root. That would run user-owned Ruby as root.
 - Writes the Gatekeeper cache (`spctl --no-cache`) or rescans the update catalog (`softwareupdate --no-scan`). `--` goes before paths for `codesign`, `spctl`, `ls`, `cat`, `grep` and `sqlite3`. `PlistBuddy` rejects `--` (it reads it as a file name), so it gets an absolute path from a glob instead.
 - Prints secrets:
-  - `authorized_keys` shows the key type and comment only. `~/.ssh` is listed by name only.
-  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, and `EnvironmentVariables` keys only.
-  - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept.
+  - `authorized_keys` shows the key type, whether the line has options, and `comment=hash:<8 hex digits>`: a djb2 hash of the comment, stable across runs, so keys can be told apart without printing the comment. `ssh-keygen -l -f` adds each key's bits, fingerprint and type; its comment is dropped. `~/.ssh` is listed by name only.
+  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, except for an interpreter or wrapper (see "Launch items"). `EnvironmentVariables` shows keys only, except `PATH`, whose value is printed because a user-writable entry is a load-path risk.
+  - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept, and so is a lone `(` or `{`, which opens a plist array or dict (so `AutoInstallProductKeys = (` is not masked). An `sshd -T` `PerSourcePenalties` line is exempt from the key rule (`noauth:` is a counter).
   - Also masked as `[REDACTED]`, with the label, the key type and the line kept (the audit needs to know a key or signature exists, not whose):
-    - The Mac's serial number, Hardware UUID and Provisioning UDID.
-    - Email addresses, including `authorized_keys` comments (the line shows `type=... comment=[REDACTED]`).
-    - The person's name on codesign `Authority=` lines. The certificate kind and the team id in parentheses stay.
+    - The Mac's serial number, Hardware UUID, Provisioning UDID and ECID (`Unique Chip ID (ECID)` in `bputil -d`).
+    - Email addresses. ssh algorithm names ending `@openssh.com` or `@libssh.org` are not treated as email.
+    - The person's name on a personal codesign `Authority=` line (`Apple Development:`, `Apple Distribution:` and the like). The certificate kind and the team id in parentheses stay. `Developer ID Application:` and `Developer ID Installer:` lines name a vendor and are printed in full.
+    - Public IP addresses, as `[REDACTED: public IP]`: IPv4 outside 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 0/8 and 224/3 (carrier-grade NAT 100.64/10 is masked), and IPv6 global unicast (`2xxx:` or `3xxx:`). ULA, link-local and loopback addresses stay. A four-part version string that stands alone (`1.2.3.4`) is masked too; one glued to letters (`v1.2.3.4`) is not.
     - Bare tokens by prefix, anywhere in a line: `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xapp-`, `AKIA` plus 16 characters, `sk-` plus 20 or more, and JWT-shaped `eyJ...` strings with two dots.
   - A plan-only run (`MAC_AUDIT_PLAN_ONLY=1`) says so in the header: no probe ran, so there is no probe output.
   - Root mode also unsets `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `RUBYOPT`, `DYLD_INSERT_LIBRARIES` and `DYLD_LIBRARY_PATH`.
@@ -122,7 +123,8 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | sharing-remote | `AssetCacheManagerUtil status` | no (denied here) |
 | sharing-remote | `lsof -nP -iTCP -sTCP:LISTEN`, `lsof -nP -iUDP` | partial: other users' processes need root |
 | sudo-ssh | `cat /etc/sudoers`, each `/etc/sudoers.d/*` | no (needs root) |
-| sudo-ssh | `ls -la /etc/sudoers.d`, `cat /etc/pam.d/sudo`, `sudo_local`, `grep -n pam_tid`, `cat /etc/ssh/sshd_config` and drop-ins, authorized_keys (type/comment only), `ls -la ~/.ssh` | yes |
+| sudo-ssh | `ls -la /etc/sudoers.d`, `cat /etc/pam.d/sudo`, `sudo_local`, `grep -n pam_tid`, `cat /etc/ssh/sshd_config` and drop-ins, authorized_keys (type, options flag, comment hash), `ls -la ~/.ssh` | yes |
+| sudo-ssh | `ssh-keygen -l -f <authorized_keys>` (bits, fingerprint, type; comment dropped) | no (new; read-only per `man ssh-keygen`: `-l` shows the fingerprint of a public key file) |
 | sudo-ssh | `sshd -T` | no (needs root) |
 | biometrics-unlock | `bioutil -c` | yes (count of enrolled templates; 0 on ASIAGO for uid 501) |
 | biometrics-unlock | `bioutil -r`, `bioutil -rs` | no (denied here) |

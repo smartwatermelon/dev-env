@@ -160,19 +160,27 @@ f_redact() {
         rem = substr(rem, RSTART + RLENGTH)
       }
       s = s rem
-      # Identifiers: serial, hardware UUID, provisioning UDID keep their label.
-      if (match(tolower(s), /(serial number|hardware uuid|provisioning udid|platform uuid|ioplatformserialnumber|ioplatformuuid)[^:=]*[:=]/)) {
+      # Identifiers: serial, hardware UUID, provisioning UDID, ECID keep their label.
+      if (match(tolower(s), /(serial number|hardware uuid|provisioning udid|platform uuid|ioplatformserialnumber|ioplatformuuid|unique chip id|[(]ecid[)])[^:=]*[:=]/)) {
         s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"
       }
-      # Signer: keep the certificate kind and the team id, drop the person.
+      # Signer: a personal certificate (not Developer ID, which names a vendor) loses the name; kind and team id stay.
       if (match(s, /^[ ]*Authority=/) && (i = index(s, ": "))) {
-        rest = substr(s, i + 2)
-        tid = match(rest, /\([A-Za-z0-9]+\)[ ]*$/) ? " " substr(rest, RSTART) : ""
-        s = substr(s, 1, i + 1) "[REDACTED]" tid
+        kind = substr(s, RSTART + RLENGTH, i - RSTART - RLENGTH)
+        if (kind !~ /^Developer ID /) {
+          rest = substr(s, i + 2)
+          tid = match(rest, /\([A-Za-z0-9]+\)[ ]*$/) ? " " substr(rest, RSTART) : ""
+          s = substr(s, 1, i + 1) "[REDACTED]" tid
+        }
       }
+      # ssh algorithm names carry @openssh.com or @libssh.org; they are not email addresses.
       gsub(/@openssh\.com/, "\001", s)
+      gsub(/@libssh\.org,/, "\002,", s)
+      gsub(/@libssh\.org /, "\002 ", s)
+      gsub(/@libssh\.org$/, "\002", s)
       gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z][A-Za-z]+/, "[REDACTED]", s)
       gsub(/\001/, "@openssh.com", s)
+      gsub(/\002/, "@libssh.org", s)
       l = tolower(s)
       if (match(l, /authorization[ ]*:/)) { s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"; l = tolower(s) }
       while (match(l, "--[a-z0-9_-]*" w "[a-z0-9_-]*(=|[ ]+)[^ []")) {
@@ -181,12 +189,54 @@ f_redact() {
         s = substr(s, 1, p - 1) "[REDACTED]" substr(s, p + n)
         l = tolower(s)
       }
-      if (match(l, "(^|[^a-z0-9])[a-z0-9_.-]*" w "s?[\"]?[ ]*[=:]")) {
+      # sshd -T PerSourcePenalties holds "noauth:N" counters, not credentials.
+      if (l !~ /^[ ]*persourcepenalties / && match(l, "(^|[^a-z0-9])[a-z0-9_.-]*" w "s?[\"]?[ ]*[=:]")) {
         v = substr(s, RSTART + RLENGTH)
-        if (tolower(v) !~ /^[ ]*"?(0|1|yes|no|true|false|on|off|\*)?"?;?[ ]*$/) s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"
+        # A lone "(" or "{" opens a plist array or dict; its items follow on later lines.
+        if (tolower(v) !~ /^[ ]*"?(0|1|yes|no|true|false|on|off|\*|\(|\{)?"?;?[ ]*$/) s = substr(s, 1, RSTART + RLENGTH - 1) " [REDACTED]"
       }
+      s = pubv4(s)
+      s = pubv6(s)
       print s }
-    function vlen(t) { return match(t, /^[^ ]+/) ? RLENGTH : 0 }'
+    function vlen(t) { return match(t, /^[^ ]+/) ? RLENGTH : 0 }
+    # Public IPv4: not RFC 1918, loopback, link-local, 0/8, multicast or reserved. Dotted quads inside longer tokens are kept.
+    function pubv4(t,   out, ip, pre, post, n, o, k, ok, a, b) {
+      out = ""
+      while (match(t, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        ip = substr(t, RSTART, RLENGTH)
+        pre = (1 < RSTART) ? substr(t, RSTART - 1, 1) : ""
+        post = substr(t, RSTART + RLENGTH, 1)
+        ok = 1
+        if (pre !~ /[A-Za-z0-9._-]/ && post !~ /[A-Za-z0-9.-]/) {
+          n = split(ip, o, ".")
+          for (k = 1; k <= n; k++) if (255 < o[k] + 0 || 3 < length(o[k])) ok = 2
+          a = o[1] + 0
+          b = o[2] + 0
+          if (ok == 1 && !(a == 10 || a == 127 || a == 0 || 224 <= a || (a == 172 && 16 <= b && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254))) ok = 0
+        }
+        out = out substr(t, 1, RSTART - 1) (ok ? ip : "[REDACTED: public IP]")
+        t = substr(t, RSTART + RLENGTH)
+      }
+      return out t
+    }
+    # Public IPv6: global unicast 2000::/3 (first group of four hex digits starting 2 or 3). ULA, link-local, loopback kept.
+    function pubv6(t,   out, c, pre, post, n, g, k, ok) {
+      out = ""
+      while (match(t, /[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:]*/)) {
+        c = substr(t, RSTART, RLENGTH)
+        pre = (1 < RSTART) ? substr(t, RSTART - 1, 1) : ""
+        post = substr(t, RSTART + RLENGTH, 1)
+        n = split(c, g, ":")
+        ok = 1
+        if (pre !~ /[A-Za-z0-9._-]/ && post !~ /[A-Za-z0-9._-]/ && g[1] ~ /^[23][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) {
+          ok = 0
+          for (k = 1; k <= n; k++) if (4 < length(g[k])) ok = 1
+        }
+        out = out substr(t, 1, RSTART - 1) (ok ? c : "[REDACTED: public IP]")
+        t = substr(t, RSTART + RLENGTH)
+      }
+      return out t
+    }'
 }
 
 shown_cmd() {
@@ -206,6 +256,7 @@ apply_filter() {
     f_presence) f_presence ;;
     f_authkeys) f_authkeys ;;
     f_envkeys) f_envkeys ;;
+    f_fingerprint) f_fingerprint ;;
     *) cat ;;
   esac
 }
@@ -284,7 +335,7 @@ probe() {
   [ "${CAP_RC}" = "0" ] && return 0
   first="${out}"
   case "${filter}" in
-    "" | f_presence | f_authkeys | f_envkeys) ;;
+    "" | f_presence | f_authkeys | f_envkeys | f_fingerprint) ;;
     *) first="$(printf '%s\n' "${CAP}" | f_redact)" ;;
   esac
   first="${first%%"${NL}"*}"
@@ -341,18 +392,28 @@ f_codesign() { grep -E '^(Identifier|TeamIdentifier|Authority|Signature|Format|T
 f_launchd_state() { grep -E '^[[:space:]]*(state|pid|program|path|type|active count|runs|last exit code|disabled) ='; }
 f_nat() { grep -E 'Enabled|PrimaryInterface'; }
 f_presence() { awk 'NF && !/not found|Error/ { found = 1 } END { print (found ? "present (value not printed)" : "absent") }'; }
-f_envkeys() { awk '{ i = index($0, " = "); if (i) print substr($0, 1, i - 1) " (value not printed)"; else print }'; }
+# PATH is printed (a user-writable entry is a load-path risk); every other value is hidden.
+f_envkeys() {
+  awk '{ i = index($0, " = "); k = substr($0, 1, i - 1)
+    if (i && k !~ /^[ ]*PATH$/) print k " (value not printed)"; else print }'
+}
+# The comment becomes a stable djb2 hash (8 hex digits), so keys can be told apart without printing the comment.
 f_authkeys() {
-  awk '
+  LC_ALL=C awk '
+    BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
     /^[ \t]*#/ || NF == 0 { next }
     { t = 0
       for (i = 1; i <= NF; i++) if ($i ~ /^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[a-z0-9]+|sk-[a-z0-9@.-]+)$/) { t = i; break }
       if (t == 0) { print "unparsed line (not printed)"; next }
       c = ""
       for (i = t + 2; i <= NF; i++) c = c (c == "" ? "" : " ") $i
-      printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : "[REDACTED]"), (1 < t ? "yes (not printed)" : "no")
+      h = 5381
+      for (i = 1; i <= length(c); i++) h = (h * 33 + ord[substr(c, i, 1)]) % 4294967296
+      printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : sprintf("hash:%08x", h)), (1 < t ? "yes (not printed)" : "no")
     }'
 }
+# ssh-keygen -l: bits, fingerprint and key type only; the comment (field 3 up to the last) is dropped.
+f_fingerprint() { awk 'NF { if ($2 ~ /^(SHA256|MD5):/) print $1 " " $2 " " $NF; else print "unparsed line (not printed)" }'; }
 
 # --- users --------------------------------------------------------------------
 valid_name() { case "$1" in '' | [!a-z_]* | *[!a-z0-9_-]*) return 1 ;; *) return 0 ;; esac; }
@@ -678,10 +739,11 @@ for f in "${SR}"/etc/ssh/sshd_config.d/*; do
   p cat -- "${f}"
 done
 pr "${SSHD_BIN}" -T
-sub "authorized_keys: key type and comment only; key bodies are never printed"
+sub "authorized_keys: key type, comment hash and fingerprint; key bodies and comments are never printed"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   pf f_authkeys cat -- "${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
+  pf f_fingerprint ssh-keygen -l -f "${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
   i=$((i + 1))
 done
 sub "names in ~/.ssh (listing only; private key contents are never read)"
