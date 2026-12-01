@@ -22,11 +22,11 @@ alert_class() {
   esac
 }
 
-# notify PRIO KIND MSG: PRIO is the ntfy Priority (4 page, 2 quiet).
-# NOTIFY_OK=1 only when ntfy took it. Logs one ALERT line.
+# notify PRIO KIND MSG [CLICK]: Priority 4 page, 2 quiet; CLICK: tap-through link. NOTIFY_OK=1 when ntfy took it; logs ALERT.
 notify() {
-  local prio="$1" kind="$2" msg="$3"
+  local prio="$1" kind="$2" msg="$3" click=()
   NOTIFY_OK=0
+  if [[ -n "${4:-}" ]]; then click=(-H "Click: $4"); fi
   log "ALERT class=$(alert_class "${prio}") pool=macos kind=${kind}"
   if [[ -z "${NTFY_TOPIC:-}" ]]; then
     log "warning: NTFY_TOPIC is unset; alert not sent: ${msg}"
@@ -37,7 +37,7 @@ notify() {
     return 0
   fi
   # The URL goes to the client on stdin so the topic never shows in ps.
-  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" -d "${msg}" >/dev/null 2>&1; then
+  if printf 'url = "%s/%s"\n' "${NTFY_BASE}" "${NTFY_TOPIC}" | "${CURL_BIN}" -fsS --max-time 20 -K - -H "Priority: ${prio}" ${click[@]+"${click[@]}"} -d "${msg}" >/dev/null 2>&1; then
     NOTIFY_OK=1
     return 0
   fi

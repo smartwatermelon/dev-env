@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# supervisor.sh under /bin/bash with stub tart, curl, security, openssl, df, rm, kill and build: one slot, JIT on stdin, sweep, alerts.
+# supervisor.sh under /bin/bash, stub tart, curl, security, openssl, df, rm, kill, build, launchctl, id, date: slot, sweep, alerts.
 set -uo pipefail
 unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN NOS_API_STATUS_FILE GITHUB_API_URL TART_HOME NTFY_BASE NTFY_TOPIC JQ_BIN
-unset GH_APP_KEY_SERVICE GH_APP_KEY_ACCOUNT TART_BIN CURL_BIN DF_BIN RM_BIN KILL_BIN
+unset GH_APP_KEY_SERVICE GH_APP_KEY_ACCOUNT TART_BIN CURL_BIN DF_BIN RM_BIN KILL_BIN LAUNCHCTL_BIN ID_BIN
 for v in $(env | sed -n 's/^\(SWM_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "${v}"; done
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
+# shellcheck source=links.sh
+. "${HERE}/links.sh"
 WORK="${TMPDIR:-/tmp}/swm-sup-test-$$"
 BIN="${WORK}/bin"
 S="${WORK}/s"
@@ -115,11 +117,13 @@ data=""
 url=""
 hdr=0
 prio=""
+click=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -X) method="$2"; shift 2 ;;
     -d | --data) data="$2"; shift 2 ;;
-    -H) [[ "$2" == @- ]] && hdr=1; [[ "$2" != "Priority: "* ]] || prio="${2#Priority: }"; shift 2 ;;
+    -H) [[ "$2" == @- ]] && hdr=1; [[ "$2" != "Priority: "* ]] || prio="${2#Priority: }"
+      [[ "$2" != "Click: "* ]] || click="${2#Click: }"; shift 2 ;;
     -K) url="$(sed -n 's/^url = "\(.*\)"$/\1/p')"; shift 2 ;;
     -w | --max-time) shift 2 ;;
     -*) shift ;;
@@ -133,6 +137,8 @@ case "${url}" in
     printf '%s\n' "${data}" >>"${STUB_NTFY_ALL}"
     printf '%s\n' "${prio}" >>"${S}/ntfy.prio"
     printf '%s\n' "${prio}" >>"${STUB_NTFY_ALL}.prio"
+    printf '%s\n' "${click}" >>"${S}/ntfy.click"
+    printf '%s\t%s\n' "${click}" "${data}" >>"${STUB_NTFY_ALL}.click"
     [[ -z "${STUB_NTFY_FAIL:-}" ]] || exit 22
     exit 0 ;;
 esac
@@ -194,6 +200,31 @@ echo "build" >>"${STUB_S}/order.log"
 echo "${SWM_IMAGE}" >>"${STUB_S}/vms"
 STUB
 
+# launchctl stub: logs; the job is loaded while lc-loaded exists; STUB_LC_RUNNING shows it running; bootstrap can fail.
+cat >"${BIN}/launchctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${STUB_S}/launchctl.argv"
+printf '%s\n' "$*" >>"${STUB_LC_ALL}"
+case "$1" in
+  print)
+    [[ -e "${STUB_S}/lc-loaded" ]] || exit 113
+    if [[ -n "${STUB_LC_RUNNING:-}" ]]; then printf '\tstate = running\n'; else printf '\tstate = not running\n'; fi ;;
+  bootout) /bin/rm -f "${STUB_S}/lc-loaded" ;;
+  bootstrap)
+    [[ -z "${STUB_LC_BOOTSTRAP_FAIL:-}" ]] || exit 5
+    : >"${STUB_S}/lc-loaded" ;;
+esac
+exit 0
+STUB
+cat >"${BIN}/id" <<'STUB'
+#!/usr/bin/env bash
+echo 501
+STUB
+# date stub: +%s is the real epoch plus STUB_DATE_OFFSET (time passing); any other form is the real date.
+cat >"${BIN}/date" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == +%s ]]; then echo $(($(/bin/date +%s) + ${STUB_DATE_OFFSET:-0})); else exec /bin/date "$@"; fi
+STUB
 cat >"${BIN}/security" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${STUB_S}/security.argv"
@@ -208,8 +239,9 @@ STUB
 chmod +x "${BIN}"/*
 
 export PATH="${BIN}:${PATH}"
-export STUB_S="${S}" STUB_NTFY_ALL="${WORK}/ntfy-all.log" STUB_REQ_ALL="${WORK}/requests-all.log"
+export STUB_S="${S}" STUB_NTFY_ALL="${WORK}/ntfy-all.log" STUB_REQ_ALL="${WORK}/requests-all.log" STUB_LC_ALL="${WORK}/launchctl-all.log"
 export TART_BIN="${BIN}/tart" CURL_BIN="${BIN}/curl" DF_BIN="${BIN}/df" RM_BIN="${BIN}/rm" KILL_BIN="${BIN}/kill"
+export LAUNCHCTL_BIN="${BIN}/launchctl" ID_BIN="${BIN}/id" SWM_UPD_PLIST="${WORK}/upd.plist" SWM_RELOAD_WAIT_S=2
 export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" SWM_BUILD_BIN="${BIN}/build"
 export SWM_STATE_DIR="${S}/state" SWM_PF_OK_FILE="${S}/pf.ok" SWM_PF_OK_FILE_V6="${S}/pf6.ok" TART_HOME="${S}/tart"
 export SWM_IMAGE="${IMG}" NTFY_TOPIC=stubtopic NTFY_BASE=http://ntfy.stub GITHUB_API_URL=https://api.stub
@@ -234,6 +266,21 @@ mints() { count 'access_tokens' "${S}/requests.log"; }
 alerts() { count "$1" "${S}/ntfy.log"; }
 # prios: the Priority header of each ntfy push so far, space separated.
 prios() { tr '\n' ' ' <"${S}/ntfy.prio" 2>/dev/null | sed 's/ $//'; }
+pushes() { count . "${S}/ntfy.log"; }
+# at OFFSET ENV=VAL...: one `supervisor.sh once` with the clock OFFSET seconds ahead.
+at() {
+  local off="$1"
+  shift
+  env STUB_DATE_OFFSET="${off}" "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err"
+}
+# wait_lines PATTERN FILE N: poll up to 10 s until FILE has N lines matching PATTERN.
+wait_lines() {
+  local i=0
+  while [[ "$(count "$1" "$2")" -lt "$3" && "${i}" -lt 100 ]]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
 vm_name() { sed -n 's/^clone [^ ]* \(mimolette-macos-[0-9]*\)$/\1/p' "${S}/tart.argv" | tail -n 1; }
 
 # bg_run [ENV=VAL...]: start `supervisor.sh run` in the background; sets pid.
@@ -335,7 +382,7 @@ sup once
 check_not "bad id: no request URL contains ../x" grep -qF -- '../x' "${S}/requests.log"
 check "bad id: log names the bad id" grep -qF -- '../x' "${S}/sup.err"
 
-echo "-- pf ok stale -> no mint, one pf alert"
+echo "-- pf ok stale -> no mint, firewall cause, no page inside the hour"
 reset
 touch -t 200001010000 "${S}/pf.ok"
 sup once
@@ -344,31 +391,33 @@ sup once
 check "pf: exit non-zero" test "${rc}" -ne 0
 check_is "pf: no mint" 0 "$(mints)"
 check_is "pf: no clone" 0 "$(clones)"
-check_is "pf: one pf alert over two passes" 1 "$(alerts 'pf LAN block')"
-check_is "pf: one alert in all" 1 "$(count . "${S}/ntfy.log")"
+check_is "pf: no page (A3: the guard waits the hour too)" 0 "$(pushes)"
 check_is "pf: fails=2" 2 "$(slot fails)"
-check_is "pf: alert=pf" pf "$(slot alert)"
+check_is "pf: cause=firewall" firewall "$(slot cause)"
+check "pf: since= set" grep -qE '^since=[0-9]{10,}$' "${S}/state/slot"
+check_is "pf: alert= empty" "" "$(slot alert)"
 reset
 /bin/rm -f "${S}/pf.ok"
 sup once
-check_is "pf: missing ok file is a pf alert" 1 "$(alerts 'pf LAN block')"
+check_is "pf: missing ok file is the firewall cause" firewall "$(slot cause)"
 
-echo "-- df hang -> disk alert, no mint"
+echo "-- df hang -> disk cause, no mint"
 reset
 SECONDS=0
 STUB_DF_HANG=1 sup once
 took="${SECONDS}"
 check "df: pass ended within the bound" test "${took}" -lt 8
-check_is "df: one failed pass sends no alert (disk waits for 3)" 0 "$(count . "${S}/ntfy.log")"
+check_is "df: one failed pass sends no page" 0 "$(count . "${S}/ntfy.log")"
 check_is "df: no mint" 0 "$(mints)"
 check_is "df: no clone" 0 "$(clones)"
+check_is "df: cause=disk" disk "$(slot cause)"
 reset
 STUB_DF_AVAIL_KB=$((59 * GB)) sup once
 check_is "df: 59 GB free is one failed pass, no alert yet" 0 "$(count . "${S}/ntfy.log")"
 check_is "df: 59 GB free, fails=1" 1 "$(slot fails)"
 check_is "df: 59 GB free, no clone" 0 "$(clones)"
 
-echo "-- image missing -> build runs; build fails -> build alert"
+echo "-- image missing -> build runs; a failed build is the start cause"
 reset
 printf 'other-vm\n' >"${S}/vms"
 sup once
@@ -380,15 +429,17 @@ check_is "build: slot ran" 1 "$(jits)"
 reset
 printf 'other-vm\n' >"${S}/vms"
 STUB_BUILD_FAIL=1 sup once
-check_is "build: one failed build sends no alert (build waits for 3)" 0 "$(count . "${S}/ntfy.log")"
+check_is "build: one failed build sends no page" 0 "$(count . "${S}/ntfy.log")"
+check_is "build: a failed build is the start cause (M-START)" start "$(slot cause)"
 check_is "build: failed build, no clone" 0 "$(clones)"
 check_is "build: failed build, no mint" 0 "$(mints)"
 
-echo "-- clone hangs -> tart-hung alert, no JIT request"
+echo "-- clone hangs -> hung cause, no JIT request, no page inside the hour"
 reset
 STUB_CLONE_HANG=1 sup once
 STUB_CLONE_HANG=1 sup once
-check_is "clone hang: one tart-hung alert over two passes" 1 "$(alerts 'tart is hung')"
+check_is "clone hang: no page over two passes (A3)" 0 "$(pushes)"
+check_is "clone hang: cause=hung" hung "$(slot cause)"
 check_is "clone hang: no mint" 0 "$(mints)"
 check_is "clone hang: no JIT request" 0 "$(jits)"
 check "clone hang: half-cloned VM deleted" grep -qE '^delete mimolette-macos-[0-9]+$' "${S}/tart.argv"
@@ -403,10 +454,10 @@ check "no ip: VM deleted" grep -qx "delete ${vm}" "${S}/tart.argv"
 check_is "no ip: no JIT request" 0 "$(jits)"
 check_is "no ip: no mint" 0 "$(mints)"
 check_is "no ip: fails=1" 1 "$(slot fails)"
-check_is "no ip: no alert before 3 fails" 0 "$(count . "${S}/ntfy.log")"
+check_is "no ip: no page" 0 "$(count . "${S}/ntfy.log")"
 check_is "no ip: name= cleared" "" "$(slot name)"
 
-echo "-- VM off the Tart subnet -> no handoff, VM deleted, pf alert"
+echo "-- VM off the Tart subnet -> no handoff, VM deleted, network cause"
 reset
 STUB_IP=192.168.66.5 sup once
 rc=$?
@@ -417,8 +468,8 @@ check_is "subnet: no JIT request" 0 "$(jits)"
 check "subnet: VM deleted" grep -qx "delete ${vm}" "${S}/tart.argv"
 check "subnet: logged with the address" grep -q '192.168.66.5' "${S}/sup.err"
 check_is "subnet: fails=1" 1 "$(slot fails)"
-check_is "subnet: one pf alert" 1 "$(alerts 'pf LAN block')"
-check_is "subnet: alert=pf" pf "$(slot alert)"
+check_is "subnet: no page inside the hour" 0 "$(pushes)"
+check_is "subnet: cause=network, not firewall" network "$(slot cause)"
 reset
 STUB_IP=10.0.0.5 sup once
 check_is "subnet: 10.0.0.5 refused" 0 "$(jits)"
@@ -565,15 +616,15 @@ check_not "idle max: not the update message" grep -q 'ended idle for the pending
 check_not "idle max: did not reach SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
 check_is "idle max: slot cleared" "//0" "$(slot name)/$(slot id)/$(slot job)"
 
-echo "-- idle_max_not_a_fail: fails and alert unchanged, no alert sent"
+echo "-- idle_max_not_a_fail: the runner was up, so the incident ends; no page"
 reset
 mkdir -p "${S}/state"
-printf 'name=\nid=\nfails=2\nalert=pf\njob=0\n' >"${S}/state/slot"
+printf 'name=\nid=\nfails=2\nalert=\njob=0\nsince=1\ncause=disk\n' >"${S}/state/slot"
 STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_IDLE_MAX_S=1 sup once
 check "not a fail: ended idle" grep -q 'ended idle after SWM_IDLE_MAX_S' "${S}/sup.err"
-check_is "not a fail: fails unchanged" 2 "$(slot fails)"
-check_is "not a fail: alert= unchanged" pf "$(slot alert)"
-check_is "not a fail: no alert sent" 0 "$(count . "${S}/ntfy.log")"
+check_is "not a fail: fails reset" 0 "$(slot fails)"
+check_is "not a fail: since reset" 0 "$(slot since)"
+check_is "not a fail: no push (no page was sent)" 0 "$(pushes)"
 
 echo "-- idle_max_delete_422_keeps_vm: busy runner past SWM_IDLE_MAX_S keeps its VM"
 reset
@@ -646,7 +697,8 @@ check "v6: VM deleted" grep -qx "delete ${vm}" "${S}/tart.argv"
 check_is "v6: no JIT request" 0 "$(jits)"
 check_is "v6: no mint" 0 "$(mints)"
 check_is "v6: fails=1" 1 "$(slot fails)"
-check_is "v6: one pf alert" 1 "$(alerts 'pf LAN block.*IPv6')"
+check_is "v6: cause=firewall" firewall "$(slot cause)"
+check_is "v6: no page" 0 "$(pushes)"
 
 echo "-- exec fails after mint -> runner DELETEd, VM deleted, fails=1"
 reset
@@ -660,70 +712,69 @@ check_is "job fail: fails=1" 1 "$(slot fails)"
 check_is "job fail: job=0" 0 "$(slot job)"
 check_is "job fail: id= cleared" "" "$(slot id)"
 
-echo "-- 3 failed jobs -> one start alert, backoff"
+echo "-- 3 failed jobs -> no page, backoff; a runner that exits at once never resets the clock"
 reset
 bg_run STUB_JOB_FAIL=1 SWM_INTERVAL_S=0
-wait_for "${S}/ntfy.log"
+wait_lines 'fails in a row; next pass' "${S}/sup.err" 1
 sleep 1.5
 check_is "job backoff: three passes, then the backoff holds the fourth" 3 "$(count '^list' "${S}/tart.argv")"
 check_is "job backoff: three runners handed a JIT" 3 "$(jits)"
-check_is "job backoff: one start alert" 1 "$(alerts 'starts failed in a row')"
-check_is "job backoff: no recovered alert" 0 "$(alerts 'recovered')"
+check_is "job backoff: no push" 0 "$(pushes)"
+check "job backoff: since= kept from the first fail" grep -qE '^since=[0-9]{10,}$' "${S}/state/slot"
 check_is "job backoff: fails=3" 3 "$(slot fails)"
 end_pid TERM
 check "job backoff: SIGTERM ends the backoff" test "${exited}${rc}" = 00
 
-echo "-- failed job while an alert is active -> no recovered alert"
+echo "-- old slot (alert=pf, no since=): a failed job keeps the page sent, no second page"
 reset
 mkdir -p "${S}/state"
 printf 'name=\nid=\nfails=1\nalert=pf\njob=0\n' >"${S}/state/slot"
 STUB_JOB_FAIL=1 sup once
-check_is "job fail with alert: no recovered alert" 0 "$(alerts 'recovered')"
-check_is "job fail with alert: alert= kept" pf "$(slot alert)"
-check_is "job fail with alert: fails=2" 2 "$(slot fails)"
+check_is "old slot: no push" 0 "$(pushes)"
+check_is "old slot: alert= kept (counts as paged)" pf "$(slot alert)"
+check_is "old slot: fails=2" 2 "$(slot fails)"
+check "old slot: clock started" grep -qE '^since=[0-9]{10,}$' "${S}/state/slot"
+at 4000 STUB_JOB_FAIL=1
+check_is "old slot: no second page past the hour" 0 "$(pushes)"
+check "old slot: non-send logged with its class" grep -q 'ALERT class=none pool=macos kind=start' "${S}/sup.err"
+sup once
+check_is "old slot: a runner up sends one fixed notice" "2" "$(prios)"
 
-echo "-- job exec hits SWM_JOB_MAX_S -> neutral: fails and alert unchanged"
+echo "-- job exec hits SWM_JOB_MAX_S -> the runner was up: clock reset, one fixed notice"
 reset
 mkdir -p "${S}/state"
-printf 'name=\nid=\nfails=2\nalert=pf\njob=0\n' >"${S}/state/slot"
+printf 'name=\nid=\nfails=2\nalert=firewall\njob=0\nsince=1\ncause=firewall\n' >"${S}/state/slot"
 STUB_JOB_HANG=1 SWM_JOB_MAX_S=1 sup once
 vm="$(vm_name)"
-check_is "job max: fails unchanged" 2 "$(slot fails)"
-check_is "job max: alert= unchanged" pf "$(slot alert)"
-check_is "job max: no alert sent" 0 "$(count . "${S}/ntfy.log")"
+check_is "job max: fails reset" 0 "$(slot fails)"
+check_is "job max: since reset" 0 "$(slot since)"
+check_is "job max: alert= cleared" "" "$(slot alert)"
+check_is "job max: one quiet fixed notice" "2" "$(prios)"
 check "job max: logged" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
 check "job max: VM deleted" grep -qx "delete ${vm}" "${S}/tart.argv"
 check "job max: runner deleted" grep -q '^DELETE .*/actions/runners/4242 ' "${S}/requests.log"
 check_is "job max: job=0" 0 "$(slot job)"
 
-echo "-- 3 fails -> one start alert, backoff"
+echo "-- 3 fails -> backoff, no page"
 reset
 bg_run STUB_NO_IP=1 SWM_INTERVAL_S=0
-wait_for "${S}/ntfy.log"
+wait_lines 'fails in a row; next pass' "${S}/sup.err" 1
 sleep 1.5
 passes="$(count '^list' "${S}/tart.argv")"
 check_is "backoff: three passes, then the backoff holds the fourth" 3 "${passes}"
-check_is "backoff: one start alert" 1 "$(alerts 'starts failed in a row')"
+check_is "backoff: no push" 0 "$(pushes)"
 check_is "backoff: fails=3" 3 "$(slot fails)"
 SECONDS=0
 end_pid TERM
 check "backoff: SIGTERM ends the backoff sleep" test "${exited}${rc}" = 00
 check "backoff: exit within 5 s" test "${SECONDS}" -lt 5
-STUB_NO_IP=1 sup once
-check_is "backoff: fourth fail, still one start alert" 1 "$(alerts 'starts failed in a row')"
 
-echo "-- success after fails -> recovered alert, fails=0"
+echo "-- success after fails with no page -> no push, clock reset"
 sup once
-check_is "recovered: one recovered alert" 1 "$(alerts 'recovered')"
-check_is "recovered: fails=0" 0 "$(slot fails)"
-check_is "recovered: alert= cleared" "" "$(slot alert)"
-sup once
-check_is "recovered: no second recovered alert" 1 "$(alerts 'recovered')"
-reset
-STUB_NO_IP=1 sup once
-sup once
-check_is "recovered: one fail without an alert, then success: no alert" 0 "$(count . "${S}/ntfy.log")"
-check_is "recovered: fails reset" 0 "$(slot fails)"
+check_is "no page, then up: no push" 0 "$(pushes)"
+check_is "no page, then up: fails=0" 0 "$(slot fails)"
+check_is "no page, then up: since=0" 0 "$(slot since)"
+check_is "no page, then up: cause= empty" "" "$(slot cause)"
 
 echo "-- SIGTERM mid-job -> VM stopped and deleted, runner DELETEd"
 reset
@@ -752,10 +803,11 @@ check "sigterm clone: did not wait for the clone limit" test "${SECONDS}" -lt 10
 check "sigterm clone: half-cloned VM deleted" grep -qE '^delete mimolette-macos-[0-9]+$' "${S}/tart.argv"
 check_is "sigterm clone: no JIT request" 0 "$(jits)"
 
-echo "-- readiness exec that times out is a start failure, not tart-hung"
+echo "-- readiness exec that times out is a start failure, not hung"
 reset
 STUB_READY_HANG=1 SWM_EXEC_LIMIT_S=1 sup once
-check_is "ready hang: no alert on the first fail" 0 "$(count . "${S}/ntfy.log")"
+check_is "ready hang: no page on the first fail" 0 "$(count . "${S}/ntfy.log")"
+check_is "ready hang: cause=start" start "$(slot cause)"
 check_is "ready hang: fails=1" 1 "$(slot fails)"
 check_is "ready hang: no JIT request" 0 "$(jits)"
 
@@ -781,117 +833,123 @@ for keep in "${IMG}" other-vm swm-macos-runner-2.0.0-bbbbbbbbbbbb mimolette-1-17
 done
 check_not "outside: the orphan mimolette-macos-2222222222 deleted" grep -qx mimolette-macos-2222222222 "${S}/vms"
 
-echo "-- alert policy: priority, bounds, one page per incident"
 LOWDF=$((59 * GB))
+stale_pf() { touch -t 200001010000 "${S}/pf.ok"; }
+
+echo "-- a cause change does not reset the clock; the page names the latest cause"
 reset
-touch -t 200001010000 "${S}/pf.ok"
-sup once
-check_is "policy pf: pages on pass 1" 1 "$(count . "${S}/ntfy.log")"
-check_is "policy pf: Priority 4" "4" "$(prios)"
-check "policy pf: text names the step" grep -q 'Do: check /var/log/nos-runner-pf.log (runbook section 7)' "${S}/ntfy.log"
-check "policy pf: ALERT page line logged" grep -q 'ALERT class=page pool=macos kind=pf' "${S}/sup.err"
-reset
-STUB_CLONE_HANG=1 sup once
-check_is "policy tart-hung: pages on pass 1" 1 "$(alerts 'tart is hung')"
-check_is "policy tart-hung: Priority 4" "4" "$(prios)"
-check "policy tart-hung: text names the step" grep -q 'Do: click Allow on the prompt (runbook section 5)' "${S}/ntfy.log"
-reset
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-check_is "policy disk: passes 1 and 2 are silent" 0 "$(count . "${S}/ntfy.log")"
-check_is "policy disk: fails=2 kept across runs" 2 "$(slot fails)"
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-check_is "policy disk: pass 3 pages once" 1 "$(alerts 'disk check failed')"
-check_is "policy disk: Priority 4" "4" "$(prios)"
-check "policy disk: text points to the runbook" grep -q 'free space on the Tart volume (no runbook step; see runbook section 7)' "${S}/ntfy.log"
-check_is "policy disk: alert=disk" disk "$(slot alert)"
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-check_is "policy disk: pass 4 sends nothing more" 1 "$(count . "${S}/ntfy.log")"
-reset
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-printf 'other-vm\n' >"${S}/vms"
-STUB_BUILD_FAIL=1 sup once
-check_is "policy mixed: disk then build is silent" 0 "$(count . "${S}/ntfy.log")"
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-check_is "policy mixed: disk, build, disk pages on the third" 1 "$(alerts 'disk check failed')"
-check_is "policy mixed: Priority 4" "4" "$(prios)"
-reset
-printf 'other-vm\n' >"${S}/vms"
-STUB_BUILD_FAIL=1 sup once
-STUB_BUILD_FAIL=1 sup once
-STUB_BUILD_FAIL=1 sup once
-check_is "policy build: pass 3 pages once" 1 "$(alerts 'image build failed')"
-check_is "policy build: Priority 4" "4" "$(prios)"
-check "policy build: text names the step" grep -q 'Do: fix the cause in ~/Library/Logs/swm-macos-runner.log (runbook section 4)' "${S}/ntfy.log"
-reset
-STUB_NO_IP=1 sup once
-STUB_NO_IP=1 sup once
-check_is "policy start: passes 1 and 2 are silent" 0 "$(count . "${S}/ntfy.log")"
-STUB_NO_IP=1 sup once
-check_is "policy start: pass 3 pages at Priority 4" "1:4" "$(count . "${S}/ntfy.log"):$(prios)"
-check "policy start: text names the step" grep -q 'Do: read ~/Library/Logs/swm-macos-runner.log (runbook section 7)' "${S}/ntfy.log"
-reset
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-sup once
-check_is "policy reset: a job that ran to the end resets the count" 0 "$(slot fails)"
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-check_is "policy reset: two more failures stay silent" 0 "$(count . "${S}/ntfy.log")"
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-check_is "policy reset: the third after the reset pages" 1 "$(alerts 'disk check failed')"
-echo "-- alert policy: a second kind inside an open incident, then one quiet close"
-reset
-touch -t 200001010000 "${S}/pf.ok"
-sup once
+stale_pf
+at 0
 touch "${S}/pf.ok"
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-STUB_DF_AVAIL_KB="${LOWDF}" sup once
-STUB_CLONE_HANG=1 sup once
-check_is "incident: pf, then disk and tart-hung: one push in all" 1 "$(count . "${S}/ntfy.log")"
-check_is "incident: alert= stays pf" pf "$(slot alert)"
-check_is "incident: fails counts every kind" 5 "$(slot fails)"
-sup once
-check_is "incident: recovered sent once, after the page" "4 2" "$(prios)"
-check_is "incident: one recovered text" 1 "$(alerts 'recovered')"
-check_is "incident: alert= cleared" "" "$(slot alert)"
-sup once
-check_is "incident: no second recovered" 2 "$(count . "${S}/ntfy.log")"
-check "incident: ALERT quiet line logged" grep -q 'ALERT class=quiet pool=macos kind=recovered' "${S}/sup.err"
-echo "-- alert policy: a page that ntfy refused is retried, and closes nothing"
+at 1200 STUB_DF_AVAIL_KB="${LOWDF}"
+at 2400 STUB_CLONE_HANG=1
+check_is "cause change: no page yet" 0 "$(pushes)"
+at 3650 STUB_DF_AVAIL_KB="${LOWDF}"
+check_is "cause change: one page" 1 "$(pushes)"
+check "cause change: names the latest cause (disk)" grep -q 'macOS VM disk is below 60 GB' "${S}/ntfy.log"
+check_is "cause change: fails counts every kind" 4 "$(slot fails)"
+check_is "cause change: alert=disk" disk "$(slot alert)"
+
+echo "-- a fixed notice that ntfy refused is retried by the next runner up"
 reset
-touch -t 200001010000 "${S}/pf.ok"
+mkdir -p "${S}/state"
+printf 'name=\nid=\nfails=4\nalert=firewall\njob=0\nsince=1\ncause=firewall\n' >"${S}/state/slot"
 STUB_NTFY_FAIL=1 sup once
-check_is "refused page: alert= stays empty" "" "$(slot alert)"
+check_is "refused ok: alert= stays set" firewall "$(slot alert)"
+check_is "refused ok: but the clock is reset" 0 "$(slot since)"
 sup once
-check_is "refused page: next pass sends it" 2 "$(count . "${S}/ntfy.log")"
-check_is "refused page: alert=pf once delivered" pf "$(slot alert)"
-echo "-- alert policy: a recovered message that ntfy refused is retried by the next job"
+check_is "refused ok: next runner up sends it" 2 "$(alerts 'fixed. A runner is up again')"
+check_is "refused ok: alert= cleared" "" "$(slot alert)"
+sup once
+check_is "refused ok: no third send" 2 "$(alerts 'fixed')"
+echo "-- an undelivered fixed notice is dropped when a new incident starts, so the new one can page"
 reset
-touch -t 200001010000 "${S}/pf.ok"
+mkdir -p "${S}/state"
+printf 'name=\nid=\nfails=0\nalert=firewall\njob=0\nsince=0\ncause=\n' >"${S}/state/slot"
+at 0 STUB_NO_IP=1
+check_is "new incident: alert= dropped" "" "$(slot alert)"
+at 3601 STUB_NO_IP=1
+check_is "new incident: pages" 1 "$(alerts 'runners keep failing to start')"
+
+echo "-- a runner that dies at once is not up: the clock runs on and pages"
+reset
+at 0 STUB_JOB_FAIL=1
+at 3601 STUB_JOB_FAIL=1
+check_is "dies at once: one M-START page" 1 "$(alerts 'runners keep failing to start')"
+
+echo "-- a runner still up at the first idle check ends the incident while its job runs"
+reset
+mkdir -p "${S}/state"
+printf 'name=\nid=\nfails=5\nalert=start\njob=0\nsince=1\ncause=start\n' >"${S}/state/slot"
+STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=6 sup once &
+pid=$!
+wait_for "${S}/ntfy.log"
+check "up at tick: the fixed notice comes while the job runs" test -e "${S}/up-$(vm_name)"
+check_is "up at tick: since reset during the job" 0 "$(slot since)"
+wait "${pid}"
+check_is "up at tick: one fixed notice in all" 1 "$(pushes)"
+
+echo "-- updater reload (A8): the marker makes the supervisor reload the updater's job"
+UPD=com.smartwatermelon.swm-macos-runner-update
+reset
+mkdir -p "${S}/state"
+: >"${S}/state/updater-reload"
+: >"${S}/lc-loaded"
 sup once
-touch "${S}/pf.ok"
-check_is "refused recovered: page sets alert=pf" pf "$(slot alert)"
-STUB_NTFY_FAIL=1 sup once
-check_is "refused recovered: alert= stays open" pf "$(slot alert)"
+rc=$?
+check "reload: pass still runs" test "${rc}" -eq 0
+check_is "reload: launchctl calls" "print gui/501/${UPD}|bootout gui/501/${UPD}|print gui/501/${UPD}|bootstrap gui/501 ${WORK}/upd.plist|" \
+  "$(tr '\n' '|' <"${S}/launchctl.argv")"
+check_not "reload: marker removed after success" test -e "${S}/state/updater-reload"
+check "reload: logged" grep -q "reloaded ${UPD} because its plist changed" "${S}/sup.err"
+check "reload: before the sweep" test "$(grep -n '^tart list' "${S}/order.log" | head -1 | cut -d: -f1)" -eq 1
+reset
+mkdir -p "${S}/state"
+: >"${S}/state/updater-reload"
 sup once
-check_is "refused recovered: next job sends it" 2 "$(alerts 'recovered')"
-check_is "refused recovered: alert= cleared" "" "$(slot alert)"
+check_is "reload, not loaded: bootstrap only" "print gui/501/${UPD}|bootstrap gui/501 ${WORK}/upd.plist|" "$(tr '\n' '|' <"${S}/launchctl.argv")"
+reset
+mkdir -p "${S}/state"
+: >"${S}/state/updater-reload"
+: >"${S}/lc-loaded"
+STUB_LC_RUNNING=1 sup once
+rc=$?
+check_is "reload while the updater runs: print only" "print gui/501/${UPD}|" "$(tr '\n' '|' <"${S}/launchctl.argv")"
+check "reload while the updater runs: marker kept" test -e "${S}/state/updater-reload"
+check "reload while the updater runs: the pass goes on" test "${rc}" -eq 0
+reset
+mkdir -p "${S}/state"
+: >"${S}/state/updater-reload"
+at 0 STUB_LC_BOOTSTRAP_FAIL=1
+rc=$?
+check "reload fails: the pass fails" test "${rc}" -ne 0
+check "reload fails: marker kept" test -e "${S}/state/updater-reload"
+check_is "reload fails: no clone" 0 "$(clones)"
+check_is "reload fails: cause=start" start "$(slot cause)"
+check "reload fails: logged" grep -q "could not bootstrap ${UPD}" "${S}/sup.err"
+at 3601 STUB_LC_BOOTSTRAP_FAIL=1
+check_is "reload fails for 1 hour: one M-START page" 1 "$(alerts 'runners keep failing to start')"
+at 3700
+check_not "reload works again: marker removed" test -e "${S}/state/updater-reload"
+check_is "reload works again: fixed notice" "4 2" "$(prios)"
+reset
 sup once
-check_is "refused recovered: no third send" 2 "$(alerts 'recovered')"
-echo "-- alert policy: test-alert forms"
+check_not "no marker: no launchctl call" test -e "${S}/launchctl.argv"
+
+echo "-- test-alert forms"
 reset
 printf 'NTFY_TOPIC=stubtopic\n' >"${S}/env"
 NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" sup test-alert
 check_is "test-alert: quiet form is Priority 2" 2 "$(prios)"
+check "test-alert: drill text" grep -qE '^SWM macOS runners drill: supervisor alert path \([0-9]{2}:[0-9]{2}\)\. No action needed\.$' "${S}/ntfy.log"
 NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" sup test-alert page
 check_is "test-alert page: Priority 4 after the quiet one" "2 4" "$(prios)"
-check "test-alert page: says it should make a sound" grep -q 'should make a sound' "${S}/ntfy.log"
+check "test-alert page: text" grep -qE '^SWM macOS runners drill: supervisor alert path \([0-9]{2}:[0-9]{2}\)\. Page-priority test: this one should make a sound\.$' "${S}/ntfy.log"
 NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" sup test-alert bogus
 rc=$?
 check "test-alert bogus: exit non-zero" test "${rc}" -ne 0
 check_is "test-alert bogus: nothing sent" 2 "$(count . "${S}/ntfy.log")"
+check_is "test-alert: no Click on a drill" "" "$(tr -d '\n' <"${S}/ntfy.click")"
 
 echo "-- test-alert"
 reset
@@ -905,9 +963,11 @@ NTFY_TOPIC='' SWM_ENV_FILE="${S}/env" STUB_NTFY_FAIL=1 sup test-alert
 rc=$?
 check "test-alert: exit non-zero when ntfy fails" test "${rc}" -ne 0
 
-echo "-- every alert starts 'macOS runner:'; never writes a variable"
+echo "-- every push names the pool; never writes a variable"
 check "alerts: some were sent" test "$(count . "${STUB_NTFY_ALL}")" -gt 5
-check_is "alerts: all start 'macOS runner: '" "$(count . "${STUB_NTFY_ALL}")" "$(count '^macOS runner: ' "${STUB_NTFY_ALL}")"
+check_is "alerts: all start 'SWM macOS runners'" "$(count . "${STUB_NTFY_ALL}")" "$(count '^SWM macOS runners' "${STUB_NTFY_ALL}")"
+check_is "launchctl: never names the supervisor's own job" 0 "$(count 'com\.smartwatermelon\.swm-macos-runner( |$)' "${STUB_LC_ALL}")"
+check "launchctl: the reload tests did call it" test "$(count . "${STUB_LC_ALL}")" -gt 3
 check_is "variables: no /actions/variables request in any case" 0 "$(count '/actions/variables' "${STUB_REQ_ALL}")"
 
 exit "${fail}"
