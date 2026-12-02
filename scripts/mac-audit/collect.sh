@@ -138,7 +138,9 @@ capture() {
 # Per-user probe as root: pinned perl drops to the user's uid and gid for good, then execs the tool by path. No shell.
 AS_USER=0
 AS_TAG=""
-DROP_PL="my (\$t, \$u, \$g, \$h) = splice(@ARGV, 0, 4); require POSIX; my \$r = POSIX::geteuid() == 0; \$) = \"\$g \$g\"; POSIX::setgid(\$g) or die \"cannot set gid \$g: \$!\\n\"; POSIX::setuid(\$u) or die \"cannot set uid \$u: \$!\\n\"; die \"uid or gid drop failed\\n\" if POSIX::getuid() != \$u || POSIX::geteuid() != \$u || POSIX::getgid() != \$g || POSIX::getegid() != \$g || POSIX::setuid(0); die \"supplementary groups not dropped\\n\" if \$r && grep { \$_ != \$g } split(\" \", \$)); %ENV = (\"PATH\", \"/usr/bin:/bin:/usr/sbin:/sbin\", \"HOME\", \$h); alarm \$t; exec { \$ARGV[0] } @ARGV; print STDERR \"cannot execute: \$!\\n\"; exit 127"
+# Perl's $) lists the directory-service groups, not the kernel list setgroups sets. Read the kernel list: syscall 79, getgroups.
+KGROUPS_PL="sub kgroups_only { my (\$g) = @_; my \$b = \"\\0\" x 64; my \$n = syscall(79, 16, \$b); return 1 <= \$n &&!grep { \$_ != \$g } (unpack(\"L16\", \$b))[0 .. \$n - 1]; }"
+DROP_PL="${KGROUPS_PL} my (\$t, \$u, \$g, \$h) = splice(@ARGV, 0, 4); require POSIX; my \$r = POSIX::geteuid() == 0; \$) = \"\$g \$g\"; POSIX::setgid(\$g) or die \"cannot set gid \$g: \$!\\n\"; POSIX::setuid(\$u) or die \"cannot set uid \$u: \$!\\n\"; die \"uid or gid drop failed\\n\" if POSIX::getuid() != \$u || POSIX::geteuid() != \$u || POSIX::getgid() != \$g || POSIX::getegid() != \$g || POSIX::setuid(0); die \"supplementary groups not dropped\\n\" if \$r && !kgroups_only(\$g); %ENV = (\"PATH\", \"/usr/bin:/bin:/usr/sbin:/sbin\", \"HOME\", \$h); alarm \$t; exec { \$ARGV[0] } @ARGV; print STDERR \"cannot execute: \$!\\n\"; exit 127"
 as_user_capture() {
   local tmo="$1" tool
   shift
