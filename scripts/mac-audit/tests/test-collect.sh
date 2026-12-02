@@ -709,7 +709,7 @@ check "app scan: a TCC system binary is not scanned" lacks "${B2}" "### app: /us
 echo "== probe output prefix"
 # The block a probe prints for uptime: its output lines (or "(no output)"), minus the exit and verdict lines.
 uptime_block() {
-  awk '/^\$ uptime$/{f=1;next} f&&/^# exit/{next} f&&(/^\| /||/^\(no output\)$/){print;next} f{exit}' "$1"
+  LC_ALL=C awk '/^\$ uptime$/{f=1;next} f&&/^# exit/{next} f&&(/^\| /||/^\(no output\)$/){print;next} f{exit}' "$1"
 }
 mkstub uptime <<'EOS'
 cat "${T_DATA}"
@@ -728,6 +728,20 @@ prefix_case "prefix: backslashes kept" 'a\\\\b \\\\n\\\\t\n' '| a\\\\b \\\\n\\\\
 prefix_case "prefix: percent signs kept" '100%s %d\n' '| 100%s %d\n'
 prefix_case "prefix: leading dashes kept" '-n\n--help\n-e x\n' '| -n\n| --help\n| -e x\n'
 prefix_case "prefix: no trailing newline on the last line" 'a\nb' '| a\n| b\n'
+# macOS awk dies on U+202F (codesign Timestamp lines) and on invalid UTF-8 when the locale is UTF-8; the script must stay in the C locale.
+utf8_case() { # desc, printf format for the stub output, expected block (printf format)
+  local d="$1" fmt="$2" want="$3" got
+  printf '%b' "${fmt}" >"${T}/uptime.data"
+  LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 T_DATA="${T}/uptime.data" run "${T}/pf.txt" --offline
+  got="$(uptime_block "${T}/pf.txt"; echo x)"
+  check "${d}" test "${got}" = "$(printf '%b' "${want}"; echo x)"
+  check "${d}: no awk warning on stderr" bash -c "! grep -qiE 'towc|multibyte|input record number' '${T}/stderr.txt'"
+}
+utf8_case "utf8: U+202F in the second line, later lines kept" \
+  'Timestamp=Dec 1, 2025 at 3:40:12\xe2\x80\xafPM\nInfo.plist entries=20\nTeamIdentifier=Q6L2SF6YDW\n' \
+  '| Timestamp=Dec 1, 2025 at 3:40:12\xe2\x80\xafPM\n| Info.plist entries=20\n| TeamIdentifier=Q6L2SF6YDW\n'
+utf8_case "utf8: invalid bytes in the second line, later lines kept" \
+  'one\nbad \xff\xfe name\nthree\n' '| one\n| bad \xff\xfe name\n| three\n'
 # The whole run takes a few seconds on its own; time it once with a tiny probe and subtract that.
 printf 'one\n' >"${T}/uptime.data"
 SECONDS=0

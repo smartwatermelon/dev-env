@@ -32,6 +32,9 @@ else
   PLISTBUDDY_BIN="${PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}"
   SR="${MAC_AUDIT_SYSROOT:-}"
 fi
+# Byte-wise text tools: macOS awk aborts the whole stream on a character it cannot convert (U+202F in codesign Timestamp lines).
+LC_ALL=C
+export LC_ALL
 # Homebrew would otherwise run "brew update" (network, writes) before "brew services list".
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
 
