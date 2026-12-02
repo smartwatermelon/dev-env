@@ -620,6 +620,8 @@ if [ "${TEST_RUID}" != "0" ] && [ "${TEST_RUID}" -ge 500 ]; then
   check "console user: an unreachable uid is NOT READABLE, never root output" hasre "${BC}" "^NOT READABLE: exit status [0-9]+: cannot set uid ${CU}"
   check "console user: the caller's probe still ran" has "${BC}" "| stub-bioutil -r STUB_LOG=unset PATH=/usr/bin:/bin:/usr/sbin:/sbin uid=${TEST_RUID}"
   check "console user: no other-uid line without a console difference" test "$(grep -c 'per-user probes also run as' "${BD}")" = "0"
+else
+  echo "  SKIP: console-user checks need a non-root uid of 500 or more (this uid is ${TEST_RUID})"
 fi
 
 echo "== root mode (forced, plan only: nothing runs)"
