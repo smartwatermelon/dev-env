@@ -27,7 +27,8 @@ SYS="${T}/sys"
 HOMEDIR="${T}/home/tester"
 LOG="${T}/calls.log"
 mkdir -p "${T}/scripts" "${T}/wwdir" "${T}/extra/Extra.app" "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
-  "${SYS}/Applications/Bar.app" "${SYS}/Applications/Phoneish.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
+  "${SYS}/Applications/Bar.app/Contents/MacOS" "${SYS}/Applications/Phoneish.app" "${SYS}/Applications/Scripty.app" "${SYS}/Library/LaunchDaemons" \
+  "${SYS}/etc/pam.d" "${SYS}/etc/ssh/sshd_config.d" "${SYS}/etc/ssh/agent-ro" "${SYS}/etc/sudoers.d" "${HOMEDIR}/Library/UidApp.app"
 
 # Per-user probes drop to the target uid; the stubs report the real uid and gid so a drop in the tests is a no-op.
 TEST_RUID="$(id -u)"
@@ -77,7 +78,18 @@ echo "stub-${0##*/} $*"
 EOS
 done
 mkstub ssh-keygen <<'EOS'
-printf '256 SHA256:ZZfpOne me@host (ED25519)\n3072 SHA256:ZZfpTwo other comment words (RSA)\n'
+case "$*" in
+  *agent-ro*) printf '256 SHA256:ZZfpAgent agent-ro-comment (ED25519)\n' ;;
+  *) printf '256 SHA256:ZZfpOne me@host (ED25519)\n3072 SHA256:ZZfpTwo other comment words (RSA)\n' ;;
+esac
+EOS
+mkstub git <<'EOS'
+[ -z "${STUB_GIT_FAIL:-}" ] || { echo "fatal: not a git repository"; exit 128; }
+case "$*" in
+  *rev-parse*) echo abc1234 ;;
+  *status*) [ -z "${STUB_GIT_DIRTY:-}" ] || echo " M scripts/mac-audit/collect.sh" ;;
+  *) ;;
+esac
 EOS
 # bioutil reports what it inherited, so the tests can see the environment the uid drop leaves.
 mkstub bioutil <<'EOS'
@@ -86,7 +98,7 @@ EOS
 # stat: invented owners and modes; the scripts dir and run.sh belong to uid 501, wwdir is world-writable and sticky.
 mkstub stat <<'EOS'
 case "$*" in
-  "-f %u /dev/console") echo "${TEST_RUID}"; exit 0 ;;
+  "-f %u /dev/console") echo "${STUB_CONSOLE_UID:-${TEST_RUID}}"; exit 0 ;;
   *) ;;
 esac
 seen=0
@@ -130,7 +142,9 @@ echo "up 1 day"
 EOS
 mkstub dscacheutil <<'EOS'
 case "$*" in
-  "-q user") printf "name: tester\npassword: *\nuid: %s\ngid: %s\ndir: %s\nshell: /bin/zsh\n\n" "${STUB_UID:-${TEST_RUID}}" "${STUB_GID:-${TEST_RGID}}" "${HOME}" ;;
+  "-q user")
+    printf "name: tester\npassword: *\nuid: %s\ngid: %s\ndir: %s\nshell: /bin/zsh\n\n" "${STUB_UID:-${TEST_RUID}}" "${STUB_GID:-${TEST_RGID}}" "${HOME}"
+    [ -z "${STUB_CONSOLE_UID:-}" ] || printf "name: second\npassword: *\nuid: %s\ngid: %s\ndir: %s/home/second\nshell: /bin/zsh\n\n" "${STUB_CONSOLE_UID}" "${TEST_RGID}" "${TEST_T}" ;;
   *) printf "name: admin\npassword: *\ngid: 80\nusers: root tester\n" ;;
 esac
 EOS
@@ -141,7 +155,7 @@ case "$1" in
 esac
 EOS
 mkstub sqlite3 <<'EOS'
-printf 'service|client|client_type|auth_value|last_modified|target\nkTCCServiceAccessibility|%s/extra/Extra.app/Contents/MacOS/extra|1|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceAccessibility|com.example.zz|0|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceSystemPolicyAllFiles|/usr/libexec/zzhelper|1|2|2026-01-01 00:00:00|UNUSED\n' "${TEST_T}"
+printf 'service|client|client_type|auth_value|last_modified|target\nkTCCServiceAccessibility|%s/extra/Extra.app/Contents/MacOS/extra|1|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceAccessibility|com.example.zz|0|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceSystemPolicyAllFiles|/usr/libexec/zzhelper|1|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceAccessibility|/Users/%s/Library/UidApp.app/Contents/MacOS/uidapp|1|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceAccessibility|/Users/4242/Library/Nope.app/Contents/MacOS/nope|1|2|2026-01-01 00:00:00|UNUSED\n' "${TEST_T}" "${TEST_RUID}"
 EOS
 mkstub sshd <<'EOS'
 echo "port 22"
@@ -191,6 +205,11 @@ case "$3" in
 esac
 case "$2" in
   "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+  "Print :UserName")
+    case "$3" in
+      *com.t.daemon.plist) echo _stubuser_ ;;
+      *) echo "Print: Entry, \":UserName\", Does Not Exist" >&2; exit 1 ;;
+    esac ;;
   "Print :ProgramArguments:0") echo /usr/bin/stubprog ;;
   "Print :ProgramArguments") printf 'Array {\n    /usr/bin/stubprog\n    --flag\n    ARGSECRET\n}\n' ;;
   "Print :EnvironmentVariables") printf 'Dict {\n    API_TOKEN = ENVSECRET\n    PLAIN = ENVPLAIN\n    PATH = /usr/bin:/ZZpathdir/bin\n}\n' ;;
@@ -205,7 +224,9 @@ esac
 EOS
 mkstub spctl <<'EOS'
 case "$*" in *Bar.app) echo "Bar.app: rejected"; exit 3 ;;
-  *Phoneish.app) printf 'Phoneish.app: rejected\norigin=Apple iPhone OS Application Signing\n'; exit 3 ;; *) echo "assessments enabled" ;; esac
+  *Phoneish.app) printf 'Phoneish.app: rejected\norigin=Apple iPhone OS Application Signing\n'; exit 3 ;;
+  *Scripty.app) printf 'Scripty.app: rejected (the code is valid but does not seem to be an app)\norigin=Developer ID Application: Stub Vendor Inc (ABC123)\n'; exit 3 ;;
+  *) echo "assessments enabled" ;; esac
 EOS
 mkstub launchctl <<'EOS'
 case "$1 $2" in
@@ -219,7 +240,12 @@ mkstub defaults <<'EOS'
 case "$*" in
   *LoginHook) echo "The domain/default pair of (x, LoginHook) does not exist"; exit 1 ;;
   *AirplayRecieverEnabled) echo "Error: Could not find key 'AirplayRecieverEnabled' in domain 'x'."; exit 1 ;;
-  *com.apple.nat) printf '{\n    NAT =     {\n        AirPort =         {\n            Enabled = 0;\n        };\n        Enabled = 1;\n    };\n}\n' ;;
+  *com.apple.nat)
+    [ -z "${STUB_NAT_ABSENT:-}" ] || { echo "Error: Domain '$2' not found."; exit 1; }
+    [ -z "${STUB_NAT_DENIED:-}" ] || { echo "Operation not permitted"; exit 1; }
+    printf '{\n    NAT =     {\n        AirPort =         {\n            Enabled = 0;\n        };\n        Enabled = 1;\n    };\n}\n' ;;
+  *PrefKeyServicesEnabled) [ -z "${STUB_BT_ABSENT:-}" ] || { echo "Error: Domain 'com.apple.Bluetooth' not found."; exit 1; }; echo "stub-defaults $*" ;;
+  *VNCLegacyConnectionsEnabled) [ -z "${STUB_VNC_ABSENT:-}" ] || { echo "Error: Could not find key 'VNCLegacyConnectionsEnabled' in domain 'x'."; exit 1; }; echo "stub-defaults $*" ;;
   *) echo "stub-defaults $*" ;;
 esac
 EOS
@@ -249,6 +275,9 @@ printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE-KEY-BYTES\n' >"${HOMEDIR}/.ssh/id_test"
 printf 'auth sufficient pam_tid.so\n' >"${SYS}/etc/pam.d/sudo"
 printf -- 'Port 22\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODY1\nPEMBODY2\n-----END OPENSSH PRIVATE KEY-----\nAfterPem yes\n' >"${SYS}/etc/ssh/sshd_config"
+printf 'Match User agentro\n    AuthorizedKeysFile /etc/ssh/agent-ro/authorized_keys\n    AuthorizedKeysFile .ssh/authorized_keys %%h/.ssh/extra\n' >"${SYS}/etc/ssh/sshd_config.d/50-agent.conf"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AGENTBODY agent-ro-comment\n' >"${SYS}/etc/ssh/agent-ro/authorized_keys"
+: >"${SYS}/Applications/Bar.app/Contents/MacOS/bar"
 : >"${SYS}/Library/LaunchDaemons/com.t.daemon.plist"
 : >"${SYS}/Library/LaunchDaemons/com.t.wrap.plist"
 : >"${SYS}/Library/LaunchDaemons/com.t.bare.plist"
@@ -302,24 +331,25 @@ system_profiler~SPHardwareDataType
 sysctl~-n~(hw\.model|kern\.boottime)
 scutil~(--get~ComputerName|--nc~list)
 sysadminctl~-(guestAccount|autologin|screenLock)~status
-defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginUser|GuestEnabled|LoginHook|LogoutHook)|com\.apple\.SoftwareUpdate|com\.apple\.RemoteManagement|SystemConfiguration/com\.apple\.smb\.server~AllowGuestAccess|\.GlobalPreferences~LDMGlobalEnabled|SystemConfiguration/com\.apple\.nat)
+defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginUser|GuestEnabled|LoginHook|LogoutHook)|com\.apple\.SoftwareUpdate|com\.apple\.RemoteManagement(~VNCLegacyConnectionsEnabled)?|SystemConfiguration/com\.apple\.smb\.server~AllowGuestAccess|\.GlobalPreferences~LDMGlobalEnabled|SystemConfiguration/com\.apple\.nat)
 defaults~read~__T__/home/tester/Library/Preferences/(com\.apple\.screensaver~askForPassword(Delay)?|com\.apple\.controlcenter~AirplayRecieverEnabled)
 defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled
 sqlite3~-noinit~-safe~-readonly~-header~-separator~\|~-cmd~\.timeout 3000~--~file:__T__/(sys|home/tester)/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*
 launchctl~print-disabled~(system|gui/[0-9]+)
 launchctl~print~gui/[0-9]+
 stat~-f~%u~/dev/console
-perl~-e~sub kgroups_only \{ [^~]* my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/tester~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
+perl~-e~sub kgroups_only \{ [^~]* my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/(tester|second)~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
+git~--no-optional-locks~-c~core\.fsmonitor=false~-C~[^~]*~(rev-parse~--short~HEAD|status~--porcelain)
 launchctl~list
 launchctl~print~system/com\.(openssh\.sshd|apple\.(screensharing|smbd|RemoteDesktop\.PrivilegedHelper))
-PlistBuddy~-c~Print :(Label|Program|BundleProgram|ProgramArguments:0|ProgramArguments|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
+PlistBuddy~-c~Print :(Label|Program|BundleProgram|ProgramArguments:0|UserName|ProgramArguments|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
 stat~-f~%u %g %p %N~--(~/[^~]*)+
 head~-c~2~--~__T__/[^~]*
 codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app(/[^~]*)?|/usr/bin/stubprog|__T__/wwdir/lock|__T__/bin/tool|__T__/statfail/x\.sh)
 spctl~--status
 spctl~--assess~--no-cache~-vv~--~__T__/[^~]*\.app
 ls~-la~--(~__T__/[^~]*)+
-cat~--~__T__/(sys/etc/(pam\.d/sudo(_local)?|ssh/sshd_config)|home/tester/\.ssh/authorized_keys)
+cat~--~__T__/(sys/etc/(pam\.d/sudo(_local)?|ssh/(sshd_config|sshd_config\.d/[^~]*|agent-ro/authorized_keys))|home/tester/\.ssh/authorized_keys)
 grep~-n~pam_tid~--~__T__/sys/etc/pam\.d/sudo~__T__/sys/etc/pam\.d/sudo_local
 crontab~-l
 systemextensionsctl~list
@@ -332,7 +362,7 @@ pmset~-g
 nvram~fmm-mobileme-token-FMM
 AssetCacheManagerUtil~status
 lsof~-nP~-i(TCP~-sTCP:LISTEN|UDP)
-ssh-keygen~-l~-f~__T__/home/tester/\.ssh/authorized_keys
+ssh-keygen~-l~-f~__T__/(home/tester/\.ssh|sys/etc/ssh/agent-ro)/authorized_keys
 bioutil~-(r|rs|c)
 softwareupdate~-l~--no-scan
 brew~services~list
@@ -433,7 +463,7 @@ check "Apple Development signer name never printed" lacks "${B1}" "Jane Q"
 check "authorized_keys type shown, comment hashed" hasre "${B1}" "^\\| type=ssh-ed25519 comment=hash:[0-9a-f]{8} options=no$"
 check "authorized_keys options flagged, comment hashed" hasre "${B1}" "^\\| type=ssh-rsa comment=hash:[0-9a-f]{8} options=yes \\(not printed\\)$"
 ak_hashes="$(grep -oE 'comment=hash:[0-9a-f]{8}' "${B1}" | sort | uniq -c | awk '{ print $1 }' | sort | tr '\n' ' ')"
-check "authorized_keys: same comment, same hash; different comment, different hash (${ak_hashes})" test "${ak_hashes}" = "1 2 "
+check "authorized_keys: same comment, same hash; different comment, different hash; the agent-ro key adds one more (${ak_hashes})" test "${ak_hashes}" = "1 1 2 "
 check "ssh-keygen fingerprint shown with bits and type" has "${B1}" "| 256 SHA256:ZZfpOne (ED25519)"
 check "ssh-keygen comment dropped" bash -c "! grep -qE 'other comment words|SHA256:ZZfpOne me' '${B1}'"
 check "authorized_keys key without comment still listed" has "${B1}" "type=ssh-ed25519 comment=- options=no"
@@ -506,6 +536,93 @@ check "iPhone app rejection is a NOTE, not a FINDING" has "${B2}" "NOTE: iPhone 
 ios_block="$(grep -A5 -F "spctl --assess --no-cache -vv -- ${SYS}/Applications/Phoneish.app" "${B2}")"
 check "iPhone app block found" test -n "${ios_block}"
 check "iPhone app gets no Gatekeeper FINDING" test "$(printf '%s\n' "${ios_block}" | grep -c FINDING)" = "0"
+
+echo "== the ten faults from the first real runs"
+# blk FILE HEADING: the lines of one sub-section (heading to the next ###).
+blk() { awk -v h="### $2" '$0 == h { f = 1; next } f && /^###? / { exit } f { print }' "$1"; }
+# 1. BTM-style paths with a uid in place of the user name resolve to the user's home before the existence test.
+check "uid path: /Users/<uid>/... is scanned under the user's real home" has "${B2}" "### app: ${HOMEDIR}/Library/UidApp.app"
+check "uid path: the uid form is never reported as a stale record" lacks "${B2}" "### app: /Users/${TEST_RUID}/"
+check "uid path: the resolved app is not called stale" test "$(blk "${B2}" "app: ${HOMEDIR}/Library/UidApp.app" | grep -c STALE)" = "0"
+check "uid path: an unlisted uid is NOT DETERMINED, not stale" has "${B2}" "NOT DETERMINED: the path names uid 4242, which is not a listed user, so its home is not known"
+check "uid path: an unlisted uid never says STALE" test "$(blk "${B2}" "app: /Users/4242/Library/Nope.app" | grep -c STALE)" = "0"
+# 2. AuthorizedKeysFile named in sshd_config.d (Match block) is probed.
+check "sshd AuthorizedKeysFile (Match block) file is read" has "${LOG}" "cat~--~${SYS}/etc/ssh/agent-ro/authorized_keys"
+check "sshd AuthorizedKeysFile file: ssh-keygen -l runs on it" has "${B1}" "\$ ssh-keygen -l -f ${SYS}/etc/ssh/agent-ro/authorized_keys"
+check "sshd AuthorizedKeysFile file: fingerprint and comment shown" has "${B1}" "| 256 SHA256:ZZfpAgent agent-ro-comment (ED25519)"
+check "sshd AuthorizedKeysFile file: key body never printed" lacks "${B1}" "AGENTBODY"
+check "sshd AuthorizedKeysFile: a relative or % path is noted, not expanded" has "${B1}" "NOTE: AuthorizedKeysFile %h/.ssh/extra is relative to a home or uses % tokens; it is not expanded here"
+check "sshd AuthorizedKeysFile: the default relative path is not noted" lacks "${B1}" "NOTE: AuthorizedKeysFile .ssh/authorized_keys is relative"
+# 3. A missing key is "off (key not set)", not ABSENT; a real read failure stays NOT READABLE.
+BK="${T}/bk.txt"
+STUB_NAT_ABSENT=1 STUB_BT_ABSENT=1 run "${BK}" --offline
+check "Internet Sharing: missing domain reads OFF (key not set)" has "${BK}" "OFF (key not set): the preference does not exist, so Internet Sharing was never turned on"
+check "Internet Sharing: not ABSENT" test "$(blk "${BK}" "Internet Sharing (whole file: Enabled lines sit in nested dicts)" | grep -c '^ABSENT')" = "0"
+check "Bluetooth Sharing: missing domain reads OFF (key not set)" has "${BK}" "OFF (key not set): the preference does not exist, so Bluetooth Sharing was never turned on"
+check "Bluetooth Sharing: not ABSENT" test "$(blk "${BK}" "Bluetooth Sharing" | grep -c '^ABSENT')" = "0"
+check "the OFF text does not leak to other absent keys" test "$(grep -c '^OFF (key not set)' "${BK}")" = "2"
+BN="${T}/bn.txt"
+STUB_NAT_DENIED=1 run "${BN}" --offline
+check "Internet Sharing: a permission failure stays NOT READABLE" hasre "${BN}" "^NOT READABLE: exit status 1: Operation not permitted"
+check "Internet Sharing: a permission failure is never OFF" test "$(blk "${BN}" "Internet Sharing (whole file: Enabled lines sit in nested dicts)" | grep -c '^OFF')" = "0"
+check "Internet Sharing present: the dict is printed, no OFF line" test "$(blk "${B1}" "Internet Sharing (whole file: Enabled lines sit in nested dicts)" | grep -c '^OFF')" = "0"
+# 5. Gatekeeper on a non-app file is not a finding.
+scripty="$(grep -A6 -F "spctl --assess --no-cache -vv -- ${SYS}/Applications/Scripty.app" "${B2}")"
+check "Gatekeeper not-an-app block found" test -n "${scripty}"
+check "Gatekeeper not-an-app: NOT a FINDING" test "$(printf '%s\n' "${scripty}" | sed '/^### /,$d' | grep -c FINDING)" = "0"
+check "Gatekeeper not-an-app: classified as not applicable" has "${B2}" "NOTE: not applicable: the file is not an app (a script or bare binary), so Gatekeeper does not assess it; not a finding"
+check "Gatekeeper: a plain denial is still a FINDING" has "${B2}" "FINDING: Gatekeeper assessment denied (spctl exit 3)"
+# 7. UserName of each launchd job.
+check "launchd: UserName is read" has "${LOG}" "PlistBuddy~-c~Print :UserName~${SYS}/Library/LaunchDaemons/com.t.daemon.plist"
+check "launchd: a set UserName is printed" has "${B1}" "| _stubuser_"
+check "launchd: a daemon without UserName is noted as root" has "${B1}" "NOTE: no UserName key: this LaunchDaemon runs as root"
+check "launchd: only daemons without UserName get the root note (3 of 4)" test "$(grep -c 'NOTE: no UserName key' "${B1}")" = "3"
+# 8. Collector commit in the header.
+check "header: collector commit is the short SHA" has "${B1}" "# collector-commit: abc1234"
+check "header: a clean tree has no dirty mark" lacks "${B1}" "# collector-commit: abc1234 dirty"
+check "header: git ran read-only (no optional locks, no fsmonitor)" hasre "${LOG}" "^git~--no-optional-locks~-c~core\\.fsmonitor=false~-C~.*~rev-parse~--short~HEAD$"
+BGD="${T}/bgd.txt"
+STUB_GIT_DIRTY=1 run "${BGD}" --offline
+check "header: a dirty tree is marked" has "${BGD}" "# collector-commit: abc1234 dirty"
+BGF="${T}/bgf.txt"
+STUB_GIT_FAIL=1 run "${BGF}" --offline
+check "header: a failing git gives a fallback, not an abort" has "${BGF}" "# collector-commit: unknown (not a git checkout, or git unavailable or not trusted)"
+mv "${BIN}/git" "${T}/git.off"
+run "${BGF}" --offline
+check "header: no git on PATH gives the same fallback and the run completes" test "$(grep -c '^# collector-commit: unknown' "${BGF}"):$(tail -n 1 "${BGF}")" = "1:## end"
+mv "${T}/git.off" "${BIN}/git"
+# 9. Firewall allow-list entries whose path is not on disk.
+check "firewall: a missing path gets a NOTE naming it" has "${B1}" "NOTE: firewall allow-list entry names a path that is not on disk: ${T}/gone/Old.app/Contents/MacOS/old"
+check "firewall: the NOTE warns against deleting on that alone" has "${B1}" "NOTE: do not delete it on that alone: an entry for an old path of an ad hoc signed binary (an old Cellar version) can still allow the current one"
+check "firewall: an existing path gets no NOTE" lacks "${B1}" "is not on disk: ${SYS}/Applications/Bar.app"
+check "firewall: the NOTE never calls the entry dead or stale" test "$(grep -E '^NOTE: (firewall|do not delete)' "${B1}" | grep -ciE 'dead|stale')" = "0"
+# 10. Legacy VNC option.
+check "VNC legacy: the key is read" has "${LOG}" "defaults~read~${SYS}/Library/Preferences/com.apple.RemoteManagement~VNCLegacyConnectionsEnabled"
+check "VNC legacy: a by-hand line names the System Settings path" has "${B1}" "CHECK BY HAND: System Settings, General, Sharing, Remote Management (or Screen Sharing), (i), Computer Settings: 'VNC viewers may control screen with password'"
+BV="${T}/bv.txt"
+STUB_VNC_ABSENT=1 run "${BV}" --offline
+check "VNC legacy: an absent key is NOT DETERMINED, never read as off" has "${BV}" "NOT DETERMINED: key or value is not set; the key name comes from ARD kickstart documentation and is unverified"
+# 6. Per-user probes also run for a console owner that is another uid.
+if [ "${TEST_RUID}" != "0" ] && [ "${TEST_RUID}" -ge 500 ]; then
+  CU=$((TEST_RUID + 1))
+  : >"${LOG}"
+  BC="${T}/bc.txt"
+  STUB_CONSOLE_UID="${CU}" MAC_AUDIT_TEST_DROP=1 run "${BC}" --offline
+  check "console user: every external call is on the allowlist" allowlisted "${LOG}"
+  check "console user: header names both targets" has "${BC}" "# per-user probes also run as: second uid=${CU} gid=${TEST_RGID} (console owner)"
+  check "console user: the caller stays the primary target" has "${BC}" "# per-user probes run as: tester uid=${TEST_RUID} gid=${TEST_RGID} (the caller)"
+  check "console user: bioutil -r runs for the caller" has "${BC}" "\$ [as uid ${TEST_RUID}] bioutil -r"
+  check "console user: bioutil -r runs for the console user" has "${BC}" "\$ [as uid ${CU}] bioutil -r"
+  check "console user: bioutil -c runs for the console user" has "${BC}" "\$ [as uid ${CU}] bioutil -c"
+  check "console user: Bluetooth Sharing runs for the console user" has "${BC}" "\$ [as uid ${CU}] defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled"
+  check "console user: its gui domain is printed" has "${BC}" "\$ launchctl print gui/${CU}"
+  check "console user: the drop goes through the same perl helper (its home)" has "${LOG}" "~${CU}~${TEST_RGID}~${T}/home/second~${BIN}/bioutil~-r"
+  check "console user: an unreachable uid is NOT READABLE, never root output" hasre "${BC}" "^NOT READABLE: exit status [0-9]+: cannot set uid ${CU}"
+  check "console user: the caller's probe still ran" has "${BC}" "| stub-bioutil -r STUB_LOG=unset PATH=/usr/bin:/bin:/usr/sbin:/sbin uid=${TEST_RUID}"
+  check "console user: no other-uid line without a console difference" test "$(grep -c 'per-user probes also run as' "${BD}")" = "0"
+else
+  echo "  SKIP: console-user checks need a non-root uid of 500 or more (this uid is ${TEST_RUID})"
+fi
 
 echo "== root mode (forced, plan only: nothing runs)"
 : >"${LOG}"

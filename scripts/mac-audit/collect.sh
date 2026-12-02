@@ -3,6 +3,10 @@
 # Rules: docs/runbooks/mac-audit.md. Bash 3.2 safe.
 unset IFS CDPATH BASH_ENV ENV
 umask 077
+# The collector's own directory, for the commit in the header; resolved before the cd, with builtins only.
+SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+[ "${SCRIPT_DIR}" = "${BASH_SOURCE[0]}" ] && SCRIPT_DIR=.
+SCRIPT_DIR="$(cd "${SCRIPT_DIR}" 2>/dev/null && pwd)"
 cd / || exit 2
 NL='
 '
@@ -297,6 +301,7 @@ apply_filter() {
     f_envkeys) f_envkeys ;;
     f_gui_env) f_gui_env ;;
     f_fingerprint) f_fingerprint ;;
+    f_fingerprint_c) f_fingerprint_c ;;
     f_args) f_args ;;
     *) cat ;;
   esac
@@ -328,14 +333,25 @@ verdict() {
     *) ;;
   esac
   if [ -n "${ab}" ]; then
+    # KEYOFF: set before a probe whose missing key means the setting was never turned on. A read failure never gets here.
     # UNSURE: set before a probe whose key or source is not proven on current macOS; absent then proves nothing.
-    if [ -n "${UNSURE}" ]; then emit "NOT DETERMINED: ${ab}; ${UNSURE}"; else emit "ABSENT: ${ab}"; fi
+    if [ -n "${KEYOFF}" ] && [ "${ab}" = "key or value is not set" ]; then
+      emit "OFF (key not set): ${KEYOFF}"
+    elif [ -n "${UNSURE}" ]; then
+      emit "NOT DETERMINED: ${ab}; ${UNSURE}"
+    else
+      emit "ABSENT: ${ab}"
+    fi
     return 0
   fi
   if [ "${base}" = "spctl" ] && [ "${CAP_RC}" = "3" ]; then
     case "${CAP}" in
       *"origin=Apple iPhone OS Application Signing"*)
         emit "NOTE: iPhone or iPad app: spctl rejects these on a Mac by design; not a finding"
+        return 0
+        ;;
+      *"does not seem to be an app"*)
+        emit "NOTE: not applicable: the file is not an app (a script or bare binary), so Gatekeeper does not assess it; not a finding"
         return 0
         ;;
       *) ;;
@@ -381,7 +397,7 @@ probe() {
   [ "${CAP_RC}" = "0" ] && return 0
   first="${out}"
   case "${filter}" in
-    "" | f_presence | f_authkeys | f_envkeys | f_gui_env | f_fingerprint | f_args) ;;
+    "" | f_presence | f_authkeys | f_envkeys | f_gui_env | f_fingerprint | f_fingerprint_c | f_args) ;;
     *) first="$(printf '%s\n' "${CAP}" | f_redact)" ;;
   esac
   first="${first%%"${NL}"*}"
@@ -390,6 +406,7 @@ probe() {
 }
 HINT=""
 UNSURE=""
+KEYOFF=""
 DISABLED_SYS=""
 BTM_RAW=""
 TCC_RAW=""
@@ -434,13 +451,15 @@ skipped_root() {
   emit "# exit: n/a"
   emit "SKIPPED AS ROOT: run by hand without sudo"
 }
-# pu CMD...: per-user probe. As root (or with the test switch) it runs as the target user; otherwise as the caller.
+# pu CMD...: per-user probe, once per target user (as the caller if not root). PU_ONLY limits it to one target.
+PU_ONLY=""
 pu() {
+  local i=0
   if [ "${HARDEN}" = "0" ] && [ "${TEST_DROP}" = "0" ]; then
     probe "" "${TIMEOUT}" "$@"
     return 0
   fi
-  if [ -z "${TU_UID}" ]; then
+  if [ "${#TG_UIDS[@]}" = "0" ]; then
     N_PROBES=$((N_PROBES + 1))
     N_NOTREAD=$((N_NOTREAD + 1))
     emit "\$ [as the invoking user] $(shown_cmd "$@")"
@@ -448,11 +467,22 @@ pu() {
     emit "NOT READABLE: per-user probe not run: the invoking user is unknown, and running it as root would describe root"
     return 0
   fi
-  AS_USER=1
-  AS_TAG="[as uid ${TU_UID}] "
-  probe "" "${TIMEOUT}" "$@"
-  AS_USER=0
-  AS_TAG=""
+  while [ "${i}" -lt "${#TG_UIDS[@]}" ]; do
+    if [ -z "${PU_ONLY}" ] || [ "${PU_ONLY}" = "${i}" ]; then
+      TU_UID="${TG_UIDS[${i}]}"
+      TU_GID="${TG_GIDS[${i}]}"
+      TU_HOME="${TG_HOMES[${i}]}"
+      AS_USER=1
+      AS_TAG="[as uid ${TU_UID}] "
+      probe "" "${TIMEOUT}" "$@"
+      AS_USER=0
+      AS_TAG=""
+    fi
+    i=$((i + 1))
+  done
+  TU_UID="${TG_UIDS[0]}"
+  TU_GID="${TG_GIDS[0]}"
+  TU_HOME="${TG_HOMES[0]}"
 }
 
 # --- filters ------------------------------------------------------------------
@@ -551,11 +581,22 @@ f_app_paths() {
 }
 # ssh-keygen -l: bits, fingerprint and key type only; the comment (field 3 up to the last) is dropped.
 f_fingerprint() { awk 'NF { if ($2 ~ /^(SHA256|MD5):/) print $1 " " $2 " " $NF; else print "unparsed line (not printed)" }'; }
+# ssh-keygen -l, comment kept (sshd_config key files only). f_redact still masks emails.
+f_fingerprint_c() { awk 'NF { if ($2 ~ /^(SHA256|MD5):/) print; else print "unparsed line (not printed)" }'; }
 
 # --- users --------------------------------------------------------------------
 valid_name() { case "$1" in '' | [!a-z_]* | *[!a-z0-9_-]*) return 1 ;; *) return 0 ;; esac; }
 valid_uid() { case "$1" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 valid_scan_name() { case "$1" in '' | [!A-Za-z_]* | *[!A-Za-z0-9_.-]*) return 1 ;; *) return 0 ;; esac; }
+# path_gone PATH: 0 when PATH is missing and the deepest existing parent can be searched; 2 when a parent cannot be searched; else 1.
+path_gone() {
+  local d
+  [ -e "$1" ] && return 1
+  d="${1%/*}"
+  while [ -n "${d}" ] && [ ! -d "${d}" ]; do d="${d%/*}"; done
+  if [ -n "${d}" ] && [ ! -x "${d}" ]; then return 2; fi
+  return 0
+}
 
 # Scanned users: dscacheutil records with 500 <= uid < 65534 and a plain name.
 USER_NAMES=()
@@ -614,36 +655,59 @@ while [ "${i}" -lt "${#USER_NAMES[@]}" ]; do
 done
 if [ -z "${INV_HOME}" ] && [ -n "${INV_USER}" ] && [ "${HARDEN}" = "0" ]; then INV_HOME="${HOME}"; fi
 
-# Target user for per-user probes: the sudo caller, else the console owner. The uid must be a listed user (500 and up).
+# Per-user probe targets: the sudo caller, then a console owner with another uid.
+# Without a drop only the first runs.
 TEST_DROP=0
 [ "${HARDEN}" = "0" ] && [ "${MAC_AUDIT_TEST_DROP:-}" = "1" ] && TEST_DROP=1
 CONSOLE_UID=""
 capture 5 stat -f %u /dev/console
 [ "${CAP_RC}" = "0" ] && valid_uid "${CAP}" && CONSOLE_UID="${CAP}"
-TU_UID=""
-TU_GID=""
-TU_NAME=""
-TU_HOME=""
-TU_SRC=""
+TG_UIDS=()
+TG_GIDS=()
+TG_NAMES=()
+TG_HOMES=()
+TG_SRCS=()
 INV_SRC="the caller"
 [ "${HARDEN}" = "1" ] && INV_SRC="sudo caller"
 for cand in "${INV_UID}:${INV_SRC}" "${CONSOLE_UID}:console owner"; do
-  [ -z "${TU_UID}" ] || break
   cu="${cand%%:*}"
   valid_uid "${cu}" || continue
+  [ "${#TG_UIDS[@]}" = "0" ] || [ "${HARDEN}" = "1" ] || [ "${TEST_DROP}" = "1" ] || continue
+  dup=0
+  i=0
+  while [ "${i}" -lt "${#TG_UIDS[@]}" ]; do
+    [ "${TG_UIDS[${i}]}" = "${cu}" ] && dup=1
+    i=$((i + 1))
+  done
+  [ "${dup}" = "0" ] || continue
   i=0
   while [ "${i}" -lt "${#USER_UIDS[@]}" ]; do
     if [ "${USER_UIDS[${i}]}" = "${cu}" ] && [ "${cu}" -ge 500 ]; then
-      TU_UID="${cu}"
-      TU_GID="${USER_GIDS[${i}]}"
-      TU_NAME="${USER_NAMES[${i}]}"
-      TU_HOME="${USER_HOMES[${i}]}"
-      TU_SRC="${cand#*:}"
+      TG_UIDS[${#TG_UIDS[@]}]="${cu}"
+      TG_GIDS[${#TG_GIDS[@]}]="${USER_GIDS[${i}]}"
+      TG_NAMES[${#TG_NAMES[@]}]="${USER_NAMES[${i}]}"
+      TG_HOMES[${#TG_HOMES[@]}]="${USER_HOMES[${i}]}"
+      TG_SRCS[${#TG_SRCS[@]}]="${cand#*:}"
       break
     fi
     i=$((i + 1))
   done
 done
+# The first target is the primary one: its values name the user in the header and feed the capture helpers.
+TU_UID="${TG_UIDS[0]:-}"
+TU_GID="${TG_GIDS[0]:-}"
+TU_NAME="${TG_NAMES[0]:-}"
+TU_HOME="${TG_HOMES[0]:-}"
+TU_SRC="${TG_SRCS[0]:-}"
+# tg_index NAME: sets TG_IDX to the target index of that user name, or empty.
+tg_index() {
+  local i=0
+  TG_IDX=""
+  while [ "${i}" -lt "${#TG_NAMES[@]}" ]; do
+    [ "${TG_NAMES[${i}]}" = "$1" ] && TG_IDX="${i}"
+    i=$((i + 1))
+  done
+}
 
 # Users whose home we scan: all listed users as root, only the invoking user otherwise.
 SCAN_NAMES=()
@@ -662,6 +726,25 @@ fi
 
 # --- header -------------------------------------------------------------------
 emit "# mac-audit bundle v2"
+# Read-only git: no optional locks (no index refresh), no fsmonitor program run as root.
+GIT_REV="unknown (not a git checkout, or git unavailable or not trusted)"
+if [ -n "${SCRIPT_DIR}" ]; then
+  capture 5 git --no-optional-locks -c core.fsmonitor=false -C "${SCRIPT_DIR}" rev-parse --short HEAD
+  case "${CAP_RC}:${CAP}" in
+    0:*[!0-9a-f]* | 0:) ;;
+    0:*)
+      GIT_REV="${CAP}"
+      capture 5 git --no-optional-locks -c core.fsmonitor=false -C "${SCRIPT_DIR}" status --porcelain
+      if [ "${CAP_RC}" != "0" ]; then
+        GIT_REV="${GIT_REV} (dirty state unknown)"
+      elif [ -n "${CAP}" ]; then
+        GIT_REV="${GIT_REV} dirty"
+      fi
+      ;;
+    *) ;;
+  esac
+fi
+emit "# collector-commit: ${GIT_REV}"
 [ "${PLAN_ONLY}" = "1" ] && emit "# PLAN-ONLY RUN: no probe was run, so this bundle has no probe output; the commands listed are the plan."
 capture 5 date -u +%Y-%m-%dT%H:%M:%SZ
 esc "${CAP}"
@@ -678,6 +761,14 @@ fi
 [ "${N_ODD_USERS}" = "0" ] || emit "# users skipped (name or home not plain): ${N_ODD_USERS}"
 if [ -n "${TU_UID}" ]; then
   emit "# per-user probes run as: ${TU_NAME} uid=${TU_UID} gid=${TU_GID} (${TU_SRC}); console owner uid=${CONSOLE_UID:-unknown}"
+  i=1
+  while [ "${i}" -lt "${#TG_UIDS[@]}" ]; do
+    emit "# per-user probes also run as: ${TG_NAMES[${i}]} uid=${TG_UIDS[${i}]} gid=${TG_GIDS[${i}]} (${TG_SRCS[${i}]})"
+    i=$((i + 1))
+  done
+  if [ "${#TG_UIDS[@]}" = "1" ] && [ -n "${CONSOLE_UID}" ] && [ "${CONSOLE_UID}" != "${TU_UID}" ]; then
+    emit "# console owner uid=${CONSOLE_UID} differs from the target but no per-user probe can run as it (not root, or not a listed user)"
+  fi
 else
   emit "# per-user probes run as: unknown (no sudo caller or console owner among the listed users); as root they are not run"
 fi
@@ -733,8 +824,11 @@ while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   sub "user TCC database: ${SCAN_NAMES[${i}]}"
   # Cause unproven: a user TCC.db can fail while the system TCC.db opens, so Full Disk Access alone does not explain it.
   HINT="cause not known; the system TCC.db result above shows whether this terminal has Full Disk Access"
-  if [ "${SCAN_NAMES[${i}]}" = "${TU_NAME}" ]; then
+  tg_index "${SCAN_NAMES[${i}]}"
+  if [ -n "${TG_IDX}" ]; then
+    PU_ONLY="${TG_IDX}"
     tcc pu "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
+    PU_ONLY=""
   else
     tcc p "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
   fi
@@ -759,10 +853,12 @@ else
 fi
 sub "launchd jobs of this process's domain (the system domain when run as root)"
 p launchctl list
-if [ -n "${TU_UID}" ]; then
-  sub "launchd gui domain of uid ${TU_UID} (the user's LaunchAgents as loaded)"
-  pf f_gui_env launchctl print "gui/${TU_UID}"
-fi
+i=0
+while [ "${i}" -lt "${#TG_UIDS[@]}" ]; do
+  sub "launchd gui domain of uid ${TG_UIDS[${i}]} (the user's LaunchAgents as loaded)"
+  pf f_gui_env launchctl print "gui/${TG_UIDS[${i}]}"
+  i=$((i + 1))
+done
 
 # f_wcheck: stat lines "uid gid mode name" in; one line per entry a non-root user can change; "!unparsed" if none parsed.
 f_wcheck() {
@@ -844,8 +940,12 @@ is_wrapper() {
 plist_summary() {
   local f="$1" k prog args a n=0 m=0
   sub "plist: ${f}"
-  for k in Label Program BundleProgram ProgramArguments:0 RunAtLoad KeepAlive; do
+  for k in Label Program BundleProgram ProgramArguments:0 UserName RunAtLoad KeepAlive; do
     p "${PLISTBUDDY_BIN}" -c "Print :${k}" "${f}"
+    # A LaunchDaemon with no UserName runs as root; a LaunchAgent runs as the user who loads it.
+    if [ "${k}" = "UserName" ] && [ "${CAP_RC}" != "0" ] && [ "${PL_TAG}" = "FINDING" ] && [ "${PLAN_ONLY}" != "1" ]; then
+      emit "NOTE: no UserName key: this LaunchDaemon runs as root"
+    fi
   done
   pf f_envkeys "${PLISTBUDDY_BIN}" -c "Print :EnvironmentVariables" "${f}"
   capture "${TIMEOUT}" "${PLISTBUDDY_BIN}" -c "Print :BundleProgram" "${f}"
@@ -986,6 +1086,26 @@ p "${FW_BIN}" --getblockall
 p "${FW_BIN}" --getallowsigned
 p "${FW_BIN}" --listapps
 FW_RAW="${CAP}"
+# One NOTE per allow-list path that is not on disk. The rule may still be the one that allows a newer, ad hoc signed binary.
+FW_PATHS="$(printf '%s\n' "${FW_RAW}" | awk 'match($0, /^[0-9]+ : \//) { p = substr($0, index($0, " : ") + 3); sub(/[ ]+$/, "", p); if (p !~ /[[:cntrl:]]/) print p }')"
+set -f
+IFS="${NL}"
+for f in ${FW_PATHS}; do
+  unset IFS
+  path_gone "${f}"
+  case "$?" in
+    0)
+      esc "${f}"
+      emit "NOTE: firewall allow-list entry names a path that is not on disk: ${ESC}"
+      emit "NOTE: do not delete it on that alone: an entry for an old path of an ad hoc signed binary (an old Cellar version) can still allow the current one"
+      ;;
+    2) emit "NOTE: firewall allow-list entry not checked: a parent directory is not searchable by this process" ;;
+    *) ;;
+  esac
+  IFS="${NL}"
+done
+unset IFS
+set +f
 sub "automatic updates"
 p defaults read "${SR}/Library/Preferences/com.apple.SoftwareUpdate"
 sub "screen lock and password after sleep"
@@ -1060,7 +1180,10 @@ sub "Remote Management"
 UNSURE="Remote Management may use another service or file on this macOS version (unverified)"
 pf f_launchd_state launchctl print system/com.apple.RemoteDesktop.PrivilegedHelper
 p defaults read "${SR}/Library/Preferences/com.apple.RemoteManagement"
+UNSURE="the key name comes from ARD kickstart documentation and is unverified; absent may mean off or may mean the name is wrong"
+p defaults read "${SR}/Library/Preferences/com.apple.RemoteManagement" VNCLegacyConnectionsEnabled
 UNSURE=""
+byhand "System Settings, General, Sharing, Remote Management (or Screen Sharing), (i), Computer Settings: 'VNC viewers may control screen with password'"
 listener 3283
 emit "STATUS: TCP listener on port 3283 (Apple Remote Desktop): ${LISTEN}."
 sub "Remote Apple Events"
@@ -1076,9 +1199,12 @@ UNSURE=""
 listener 7000
 emit "STATUS: TCP listener on port 7000 (used by AirPlay Receiver; unverified on this macOS version): ${LISTEN}."
 sub "Internet Sharing (whole file: Enabled lines sit in nested dicts)"
+KEYOFF="the preference does not exist, so Internet Sharing was never turned on (the probe worked; this is not a failure)"
 p defaults read "${SR}/Library/Preferences/SystemConfiguration/com.apple.nat"
 sub "Bluetooth Sharing"
+KEYOFF="the preference does not exist, so Bluetooth Sharing was never turned on (the probe worked; this is not a failure; unverified)"
 pu defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
+KEYOFF=""
 sub "Content Caching"
 p AssetCacheManagerUtil status
 
@@ -1124,10 +1250,12 @@ p cat -- "${SR}/etc/pam.d/sudo_local"
 p grep -n pam_tid -- "${SR}/etc/pam.d/sudo" "${SR}/etc/pam.d/sudo_local"
 sub "sshd configuration"
 p cat -- "${SR}/etc/ssh/sshd_config"
+SSHD_RAW="${CAP}"
 p ls -la -- "${SR}/etc/ssh/sshd_config.d"
 for f in "${SR}"/etc/ssh/sshd_config.d/*; do
   [ -e "${f}" ] || continue
   p cat -- "${f}"
+  SSHD_RAW="${SSHD_RAW}${NL}${CAP}"
 done
 pr "${SSHD_BIN}" -T
 sub "authorized_keys: key type, comment hash and fingerprint; key bodies and comments are never printed"
@@ -1144,6 +1272,37 @@ while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   fi
   i=$((i + 1))
 done
+# AuthorizedKeysFile in sshd_config(.d), Match blocks too.
+# Absolute paths are listed here; others are per-home.
+AK_PATHS="$(printf '%s\n' "${SSHD_RAW}" | awk 'tolower($1) == "authorizedkeysfile" { for (i = 2; i <= NF; i++) if ($i ~ /^\// && $i !~ /[%[:cntrl:]]/ && !seen[$i]++) print $i }')"
+AK_ODD="$(printf '%s\n' "${SSHD_RAW}" | awk 'tolower($1) == "authorizedkeysfile" { for (i = 2; i <= NF; i++) if ($i ~ /%/ || ($i !~ /^\// && $i !~ /^\.ssh\/authorized_keys2?$/)) print $i }')"
+sub "authorized_keys files named by sshd_config (Match blocks included): key type, fingerprint and comment"
+if [ -z "${AK_PATHS}" ]; then
+  emit "NOTE: no absolute AuthorizedKeysFile path in sshd_config or sshd_config.d"
+fi
+set -f
+IFS="${NL}"
+for f in ${AK_PATHS}; do
+  unset IFS
+  ak="${SR}${f}"
+  if [ -L "${ak}" ] || { [ -e "${ak}" ] && [ ! -f "${ak}" ]; }; then
+    SKIP_WHY="authorized_keys is not a regular file (a symlink or special file); not read"
+    skipped cat -- "${ak}"
+    skipped ssh-keygen -l -f "${ak}"
+  else
+    pf f_authkeys cat -- "${ak}"
+    pf f_fingerprint_c ssh-keygen -l -f "${ak}"
+  fi
+  IFS="${NL}"
+done
+for f in ${AK_ODD}; do
+  unset IFS
+  esc "${f}"
+  emit "NOTE: AuthorizedKeysFile ${ESC} is relative to a home or uses % tokens; it is not expanded here"
+  IFS="${NL}"
+done
+unset IFS
+set +f
 sub "names in ~/.ssh (listing only; private key contents are never read)"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
@@ -1187,6 +1346,29 @@ app_summary() {
     probe "" "${APP_TIMEOUT}" spctl --assess --no-cache -vv -- "${a}"
   fi
 }
+# uid_path PATH: sets UP to PATH with a /Users/<uid> prefix turned into that user's home; UP_UNKNOWN to the uid when none is listed.
+uid_path() {
+  local u i=0
+  UP="$1"
+  UP_UNKNOWN=""
+  case "$1" in
+    /Users/[0-9]*/*)
+      u="${1#/Users/}"
+      u="${u%%/*}"
+      valid_uid "${u}" || return 0
+      while [ "${i}" -lt "${#USER_UIDS[@]}" ]; do
+        if [ "${USER_UIDS[${i}]}" = "${u}" ]; then
+          UP="${USER_HOMES[${i}]}${1#/Users/"${u}"}"
+          return 0
+        fi
+        i=$((i + 1))
+      done
+      UP_UNKNOWN="${u}"
+      ;;
+    *) ;;
+  esac
+  return 0
+}
 SCANNED="${NL}"
 for a in "${SR}"/Applications/*.app; do
   [ -e "${a}" ] || continue
@@ -1209,6 +1391,9 @@ set -f
 IFS="${NL}"
 for a in ${EXTRA}; do
   unset IFS
+  # Background items can name a home by uid (/Users/501/...); the directory on disk carries the user name.
+  uid_path "${a}"
+  a="${UP}"
   case "${SCANNED}" in
     *"${NL}${a}${NL}"*) ;;
     *)
@@ -1218,13 +1403,16 @@ for a in ${EXTRA}; do
         app_summary "${a}"
       else
         sub "app: ${a}"
-        # Find the deepest directory that exists; if this process cannot search it, absence is not proven.
-        d="${a%/*}"
-        while [ -n "${d}" ] && [ ! -d "${d}" ]; do d="${d%/*}"; done
-        if [ -n "${d}" ] && [ ! -x "${d}" ]; then
-          emit "NOT DETERMINED: cannot see the path: a parent directory is not searchable by this process"
+        # If this process cannot search the deepest existing parent directory, absence is not proven.
+        if [ -n "${UP_UNKNOWN}" ]; then
+          emit "NOT DETERMINED: the path names uid ${UP_UNKNOWN}, which is not a listed user, so its home is not known"
         else
-          emit "STALE: path does not exist (stale record)"
+          path_gone "${a}"
+          if [ "$?" = "2" ]; then
+            emit "NOT DETERMINED: cannot see the path: a parent directory is not searchable by this process"
+          else
+            emit "STALE: path does not exist (stale record)"
+          fi
         fi
       fi
       ;;
