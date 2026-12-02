@@ -43,7 +43,7 @@ Both switches only make the script do less.
 
 Some probes describe the user who runs them: `bioutil -r`, `bioutil -c`, `defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled`, and the target user's own TCC.db. As root the script runs these as the target user, and the bundle shows them as `$ [as uid N] ...`.
 
-- **Target user.** The sudo caller (`SUDO_USER`, checked as above) comes first, then the console owner (`stat -f %u /dev/console`). The uid must belong to a user listed by `dscacheutil` with uid 500 or above. The header line `# per-user probes run as:` names the user, the uid and gid, and the source. If no user qualifies, each per-user probe prints `NOT READABLE: per-user probe not run: ...` and is not run as root.
+- **Target users.** The sudo caller (`SUDO_USER`, checked as above) comes first, then the console owner (`stat -f %u /dev/console`) when that is another uid. Each uid must belong to a user listed by `dscacheutil` with uid 500 or above. The header line `# per-user probes run as:` names the first target (user, uid, gid, source). A second line `# per-user probes also run as:` names the console owner when it differs (TILSIT: caller 501, console owner 502). Every per-user probe runs once per target, each as `$ [as uid N] ...`, and so do the user TCC.db read and the `launchctl print gui/<uid>` listing. Without root a different uid cannot be reached, so the header says so instead. If no user qualifies, each per-user probe prints `NOT READABLE: per-user probe not run: ...` and is not run as root. The second target is unverified on a real Mac: the tests reach it only through the stubs, where the drop to another uid fails by design.
 - **How.** The pinned `/usr/bin/perl` does all of this, with no shell, `sudo`, `su` or login: it sets the groups to the user's primary gid, calls `setgid` and `setuid`, and stops unless the real and effective uid and gid match, no other group is left, and `setuid(0)` fails. It then clears the environment to `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `HOME=<the user's home>`, arms the timeout, and execs the tool. The tool path must resolve inside `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` or `/usr/libexec`. Nothing from the user's files, dotfiles or environment is read or run as root.
 - **Group check.** "No other group is left" is read from the kernel group list with the raw `getgroups` system call (number 79). Every entry must be the user's primary gid. Perl's `$)` is not used: on macOS it returns the user's full directory-service group list, which can be longer than the 16-entry kernel list. `man 2 getgroups` says that list does not show what `setgroups` set. The first root run failed every per-user probe with `supplementary groups not dropped` because of this. The fix has not run as root yet.
 - **Drop diagnostic.** `sudo /bin/bash scripts/mac-audit/tests/drop-diagnostic.sh` repeats the drop in a forked perl child and prints numeric ids after each step: `kernel=[...]` (the system call) and `perl=[...]` (`$)`). Before the fork it runs `/usr/bin/id -G` once as root to print the user's directory groups. The child execs nothing, reads no user file, and nothing writes a file. After `after-setuid`, `kernel` must show only the primary gid and `setuid0 ok=0`.
@@ -67,16 +67,18 @@ When a probe does not succeed, it adds one verdict line:
 
 - `NOT READABLE: <reason>`. Variants: `NOT READABLE (needs root)`, `command not found`, `timed out after Ns`. The reason comes from redacted text.
 - `ABSENT: ...`: the file, defaults key or launchd service does not exist. The real messages were checked on ASIAGO: `launchctl print` gives `Could not find service "..." in domain for system` (exit 113), and `defaults` gives `Could not find key` or `Domain ... not found`.
-- `NOT DETERMINED: <absent reason>; <why>`: the probe found nothing, but its key or source is not proven on current macOS, so "absent" proves nothing. Used for Find My (`nvram`), AirPlay Receiver, Remote Management and the SMB guest key.
+- `NOT DETERMINED: <absent reason>; <why>`: the probe found nothing, but its key or source is not proven on current macOS, so "absent" proves nothing. Used for Find My (`nvram`), AirPlay Receiver, Remote Management (including the legacy VNC key) and the SMB guest key.
+- `OFF (key not set): ...`: a preference domain or key that does not exist, for a setting that is off until someone turns it on (Internet Sharing, Bluetooth Sharing). The probe worked. A permission failure, a timeout or any other error still prints `NOT READABLE`.
 - `STATUS: ...`: a line the script derives from earlier output. For ssh, Screen Sharing and SMB it gives the `launchctl print-disabled system` override (`enabled`, `disabled`, or not set) and whether a TCP listener holds the port (22, 5900, 445). These are on-demand services: launchd holds the socket and starts the daemon per connection, so `state = not running` does not mean off. Listener lines are also printed for port 3283 (Apple Remote Desktop) and 7000 (AirPlay Receiver; the port meaning is unverified on macOS 27).
 - `NOTE: iPhone or iPad app ...`: `spctl` exit 3 with `origin=Apple iPhone OS Application Signing`. `spctl` rejects these apps on a Mac by design, so this is not a finding.
+- `NOTE: not applicable: the file is not an app ...`: `spctl` exit 3 with `the code is valid but does not seem to be an app` (a script or bare binary). Gatekeeper does not assess these, so this is not a finding. A bare `rejected` with no such text is still a `FINDING`.
 - `FINDING: ...`: an unsigned binary (`codesign -dv` gives `code object is not signed at all`, exit 1, checked on ASIAGO), or a Gatekeeper denial (`spctl` exit 3, per its man page).
 - `NO MATCH: ...`, `SKIPPED: ...`, `SKIPPED AS ROOT: run by hand without sudo`.
 - `CHECK BY HAND: ...`: no proven way to read it.
 
 ## Launch items and NOPASSWD commands
 
-For each LaunchDaemon and LaunchAgent plist the script prints `Label`, `Program`, `BundleProgram`, `ProgramArguments:0`, `RunAtLoad`, `KeepAlive` and the environment keys. Then it checks the program:
+For each LaunchDaemon and LaunchAgent plist the script prints `Label`, `Program`, `BundleProgram`, `ProgramArguments:0`, `UserName`, `RunAtLoad`, `KeepAlive` and the environment keys. A LaunchDaemon with no `UserName` gets `NOTE: no UserName key: this LaunchDaemon runs as root` (launchd runs a job without it as root; per `man launchd.plist`, unverified here). Then it checks the program:
 
 - **A plain program** gets a write check, then `codesign -dv`.
 - **An interpreter or wrapper** (`bash`, `sh`, `zsh` and other shells, `lockf`, `open`, `env`, `osascript`, `python*`, `perl*`, `ruby`, `node`, `caffeinate`, `nohup`, `arch`, `nice`, `xargs`, `timeout`, `time`, `sudo`, `su`, `taskpolicy`, `sandbox-exec`, `xcrun`, `script`, `launchctl`, `chroot`) gets the write check but is not signed. The script prints the whole `ProgramArguments` array instead. An element that follows a flag named like a secret (`--token`, `--password`, `--api-key` and the like) prints as `[REDACTED: value after a secret-named flag]`, even when it looks like a path. The arguments pass the redaction filter before they are parsed, so `--token=VALUE` inside one element is masked too. Element 0 is argv[0] and is skipped. Every later element that is an absolute path gets the same checks as a plain program, so for `lockf` both the lock file and the command are checked. An element with spaces that is not an existing path is noted as a possible inline command. If no element is a path, the bundle says the real target is not determined.
@@ -96,7 +98,13 @@ Every `.app` in `/Applications` and in each scanned user's `~/Applications` gets
 - Application Firewall `--listapps` entries.
 - Launch item targets that sit inside an `.app` bundle.
 
-A path inside a bundle is reduced to the `.app`. Paths under `/System`, `/usr/bin`, `/usr/sbin`, `/usr/libexec`, `/bin` and `/sbin`, plist paths, and paths with `.` or `..` parts or control characters are skipped. A path that does not exist prints `STALE: path does not exist (stale record)`, unless its deepest existing parent directory cannot be searched by the script (for example another user's home without root): then it prints `NOT DETERMINED: cannot see the path`. These checks never write anything.
+A `/Users/<uid>/...` path (BTM stores the uid in place of the user name) is turned into that user's home, from the `dscacheutil` list, before the existence test. A uid that matches no listed user prints `NOT DETERMINED: the path names uid N ...`, never `STALE`. A path inside a bundle is reduced to the `.app`. Paths under `/System`, `/usr/bin`, `/usr/sbin`, `/usr/libexec`, `/bin` and `/sbin`, plist paths, and paths with `.` or `..` parts or control characters are skipped. A path that does not exist prints `STALE: path does not exist (stale record)`, unless its deepest existing parent directory cannot be searched by the script (for example another user's home without root): then it prints `NOT DETERMINED: cannot see the path`. These checks never write anything.
+
+## Firewall allow-list and sshd key files
+
+- **Firewall entries not on disk.** For each `socketfilterfw --listapps` entry whose path does not exist, the bundle prints `NOTE: firewall allow-list entry names a path that is not on disk` and a warning line. Do not delete such an entry on that alone. The rule can be an old path of an ad hoc signed binary (an old Homebrew Cellar version), and it can still be what allows the current version: this happened with caddy on 2026-12-02. Check which binary the rule matches before removing it. Unverified: the claim that the application firewall matches by signature rather than by path is the observed behaviour, not a documented one.
+- **AuthorizedKeysFile named by sshd.** Every absolute `AuthorizedKeysFile` path in `/etc/ssh/sshd_config` and `/etc/ssh/sshd_config.d/*`, `Match` blocks included, is listed after the per-home files: `cat` through the comment-hash filter, and `ssh-keygen -l -f` with the key's comment kept (bits, fingerprint, comment, type). Those two sources are the only place a key comment is printed; emails in it are still masked. `sshd -T` shows only the global value, so it cannot show a `Match User agentro` setting. A relative path or one with `%` tokens is noted and not expanded (the home-relative default is listed per user above). Unverified: real run on a host with the agentro account.
+- **Collector commit.** The header line `# collector-commit:` gives the short SHA of the checkout the script runs from, with `dirty` when `git status --porcelain` shows changes. It runs `git --no-optional-locks -c core.fsmonitor=false`, so git does not refresh the index or start a program. When git is missing, the directory is not a checkout, or git does not trust the directory (as root), the line says `unknown`. The `v2` line is the bundle format, not the version.
 
 ## What it never does
 
@@ -130,12 +138,14 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 
 - Find My: `nvram fmm-mobileme-token-FMM`. Its absence has been seen to disagree with the Activation Lock line of `system_profiler`. Use the host section's Activation Lock line.
 - AirPlay Receiver: `AirplayRecieverEnabled` in the user's `com.apple.controlcenter`. An absent key may mean the default. Port 7000 is shown as a hint only.
-- Remote Management: `com.apple.RemoteDesktop.PrivilegedHelper` may not be the service Remote Management uses; `/Library/Preferences/com.apple.RemoteManagement` is not proven either. Port 3283 is shown as a hint.
+- Remote Management: `com.apple.RemoteDesktop.PrivilegedHelper` may not be the service Remote Management uses (it was absent on all three Macs on 2026-12-02); `/Library/Preferences/com.apple.RemoteManagement` is not proven either. Port 3283 is shown as a hint; on TILSIT it is held by `ARDAgent` (a per-user process).
+- Legacy VNC option ("VNC viewers may control screen with password"): `VNCLegacyConnectionsEnabled` in `com.apple.RemoteManagement`. The key name comes from ARD kickstart documentation and has not been seen on a real Mac (all three bundles of 2026-12-02 lack it), so absent means nothing. The probe is always followed by `CHECK BY HAND: System Settings, General, Sharing, Remote Management (or Screen Sharing), (i), Computer Settings`.
+- Internet Sharing and Bluetooth Sharing: a missing domain prints `OFF (key not set)`. That a missing key means "never turned on" is the documented default for Internet Sharing; for Bluetooth Sharing it is unverified.
 - SMB guest access: `AllowGuestAccess` in `com.apple.smb.server`. The per-share `guest access` lines of `sharing -l` are the proven source.
 
 ## Probe table
 
-"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 108 probe call sites (lines that call a probe helper; the same count gave 99 before the 2026-12 fixes); the loops over users, plists, paths and apps multiply them.
+"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 111 probe call sites (lines that call a probe helper; the same count gave 108 before the second 2026-12 fix round); the loops over users, plists, paths and apps multiply them.
 
 | Section | Probe | Verified |
 | --- | --- | --- |
@@ -170,12 +180,21 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 | sudo-ssh | `ls -la /etc/sudoers.d`, `cat /etc/pam.d/sudo`, `sudo_local`, `grep -n pam_tid`, `cat /etc/ssh/sshd_config` and drop-ins, authorized_keys (type, options flag, comment hash), `ls -la ~/.ssh` | yes |
 | sudo-ssh | `ssh-keygen -l -f <authorized_keys>` (bits, fingerprint, type; comment dropped) | no (new; read-only per `man ssh-keygen`: `-l` shows the fingerprint of a public key file) |
 | sudo-ssh | `sshd -T` | no (needs root) |
+| sudo-ssh | `cat` and `ssh-keygen -l -f` of each absolute `AuthorizedKeysFile` path from `sshd_config` and `sshd_config.d` (comment kept) | no (new; needs a host with the agentro account) |
+| sharing-remote | `defaults read /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled`, then a by-hand line | no (new; key name unverified) |
+| launch-items | `PlistBuddy -c "Print :UserName"` per plist | no (new) |
+| header | `git --no-optional-locks -c core.fsmonitor=false -C <script dir> rev-parse --short HEAD` and `status --porcelain` | no (new; read-only per `man git`) |
 | biometrics-unlock | `bioutil -c` | yes without sudo (count of enrolled templates); as root it now runs as the target user (unproven) |
 | biometrics-unlock | `bioutil -r` (as the target user), `bioutil -rs` (root) | no (denied here) |
 | biometrics-unlock | Apple Watch unlock | by hand |
 | software | `softwareupdate -l --no-scan` | no (skipped by `--offline`; `--no-scan` is listed by `softwareupdate -h` on ASIAGO) |
 | software | `brew services list` | not run as root (`SKIPPED AS ROOT`); run it by hand without sudo |
 | software | `codesign -dv --verbose=2 -- <app>` and `spctl --assess --no-cache -vv -- <app>` for each app | codesign yes; `spctl` returned "internal error in Code Signing subsystem" in the sandbox, so unproven |
+
+## Known gaps
+
+- The per-user TCC.db often fails to open in a run where the system TCC.db opens. The cause is not known, so the bundle does not blame Full Disk Access. Not fixed.
+- The second per-user target (console owner) has not run on a real Mac.
 
 ## Undo
 
