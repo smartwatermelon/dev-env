@@ -39,17 +39,19 @@ The test switches:
 
 Both switches only make the script do less.
 
-### Run these by hand, without sudo
+### Per-user probes
 
-Under sudo the following describe root, not you. The script skips the brew probe as root (`SKIPPED AS ROOT`). It runs the others and adds a `NOTE: describes root under sudo` line after each one.
+Some probes describe the user who runs them: `bioutil -r`, `bioutil -c`, `defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled`, and the target user's own TCC.db. As root the script runs these as the target user, and the bundle shows them as `$ [as uid N] ...`.
 
-```bash
-brew services list
-bioutil -r; bioutil -rs; bioutil -c
-launchctl list
-crontab -l
-defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled
-```
+- **Target user.** The sudo caller (`SUDO_USER`, checked as above) comes first, then the console owner (`stat -f %u /dev/console`). The uid must belong to a user listed by `dscacheutil` with uid 500 or above. The header line `# per-user probes run as:` names the user, the uid and gid, and the source. If no user qualifies, each per-user probe prints `NOT READABLE: per-user probe not run: ...` and is not run as root.
+- **How.** The pinned `/usr/bin/perl` does all of this, with no shell, `sudo`, `su` or login: it sets the groups to the user's primary gid, calls `setgid` and `setuid`, and stops unless the real and effective uid and gid match, no other group is left, and `setuid(0)` fails. It then clears the environment to `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `HOME=<the user's home>`, arms the timeout, and execs the tool. The tool path must resolve inside `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` or `/usr/libexec`. Nothing from the user's files, dotfiles or environment is read or run as root.
+- **No `launchctl asuser`.** It is not used: `man launchctl` says it changes the bootstrap namespace, not the uid. `sudo` started from the user's terminal already runs in that user's bootstrap and audit session.
+- **Root-only views stay root.** `bioutil -rs` (system-wide) runs as root. `launchctl list` is labelled as the system domain. The user's loaded agents come from `launchctl print gui/<uid>`. Crontabs are labelled by owner: `crontab -l -u root` and `crontab -l -u <user>` as root, `crontab -l` without root.
+- **Unverified.** The drop is tested only to the caller's own uid (the test switch `MAC_AUDIT_TEST_DROP=1`, which does nothing as root). Whether `bioutil` and `defaults -currentHost` give the user's real state after the drop has not been proven on a Mac. Read those lines with that in mind, and compare once by hand without sudo.
+
+`brew services list` is still skipped as root (`SKIPPED AS ROOT`). Homebrew is user-writable code, and a root script must not start it, even after a uid drop. Run it by hand without sudo.
+
+A user TCC.db can fail to open in a run where the system TCC.db opens, and the cause is not known, so the hint no longer blames Full Disk Access. The read is now made as the user. The TCC.db files of other users, and every user's when no target user exists, are still read as root: their rows are file contents and do not depend on who reads them.
 
 ## Bundle format
 
@@ -63,24 +65,52 @@ When a probe does not succeed, it adds one verdict line:
 
 - `NOT READABLE: <reason>`. Variants: `NOT READABLE (needs root)`, `command not found`, `timed out after Ns`. The reason comes from redacted text.
 - `ABSENT: ...`: the file, defaults key or launchd service does not exist. The real messages were checked on ASIAGO: `launchctl print` gives `Could not find service "..." in domain for system` (exit 113), and `defaults` gives `Could not find key` or `Domain ... not found`.
+- `NOT DETERMINED: <absent reason>; <why>`: the probe found nothing, but its key or source is not proven on current macOS, so "absent" proves nothing. Used for Find My (`nvram`), AirPlay Receiver, Remote Management and the SMB guest key.
+- `STATUS: ...`: a line the script derives from earlier output. For ssh, Screen Sharing and SMB it gives the `launchctl print-disabled system` override (`enabled`, `disabled`, or not set) and whether a TCP listener holds the port (22, 5900, 445). These are on-demand services: launchd holds the socket and starts the daemon per connection, so `state = not running` does not mean off. Listener lines are also printed for port 3283 (Apple Remote Desktop) and 7000 (AirPlay Receiver; the port meaning is unverified on macOS 27).
+- `NOTE: iPhone or iPad app ...`: `spctl` exit 3 with `origin=Apple iPhone OS Application Signing`. `spctl` rejects these apps on a Mac by design, so this is not a finding.
 - `FINDING: ...`: an unsigned binary (`codesign -dv` gives `code object is not signed at all`, exit 1, checked on ASIAGO), or a Gatekeeper denial (`spctl` exit 3, per its man page).
 - `NO MATCH: ...`, `SKIPPED: ...`, `SKIPPED AS ROOT: run by hand without sudo`.
 - `CHECK BY HAND: ...`: no proven way to read it.
 
+## Launch items and NOPASSWD commands
+
+For each LaunchDaemon and LaunchAgent plist the script prints `Label`, `Program`, `BundleProgram`, `ProgramArguments:0`, `RunAtLoad`, `KeepAlive` and the environment keys. Then it checks the program:
+
+- **A plain program** gets a write check, then `codesign -dv`.
+- **An interpreter or wrapper** (`bash`, `sh`, `zsh` and other shells, `lockf`, `open`, `env`, `osascript`, `python*`, `perl*`, `ruby`, `node`, `caffeinate`, `nohup`, `arch`, `nice`, `xargs`, `timeout`, `time`, `sudo`, `su`, `taskpolicy`, `sandbox-exec`, `xcrun`, `script`, `launchctl`, `chroot`) gets the write check but is not signed. The script prints the whole `ProgramArguments` array instead. An element that follows a flag named like a secret (`--token`, `--password`, `--api-key` and the like) prints as `[REDACTED: value after a secret-named flag]`, even when it looks like a path. The arguments pass the redaction filter before they are parsed, so `--token=VALUE` inside one element is masked too. Element 0 is argv[0] and is skipped. Every later element that is an absolute path gets the same checks as a plain program, so for `lockf` both the lock file and the command are checked. An element with spaces that is not an existing path is noted as a possible inline command. If no element is a path, the bundle says the real target is not determined.
+- **A script** (its first two bytes are `#!`, read with `head -c 2`) is not passed to `codesign`: scripts carry no signature. The bundle prints a `NOTE: script` line instead of an "unsigned" finding.
+- **The write check** runs one `stat -f '%u %g %p %N' --` on the path and each parent directory up to `/`. An entry is reported when a non-root user can change it: its owner is not root, or it is group-writable by a group other than gid 0, or anyone can write it. Each such entry prints as `FINDING: writable by non-root: ...` for a LaunchDaemon (that code runs as root) and as `NOTE: ...` for a LaunchAgent. A clean chain prints `WRITE CHECK: no non-root write access found`. If `stat` fails (a missing path, a timeout), the bundle prints `WRITE CHECK: incomplete` and never the clean line. So does a run where no `stat` line could be parsed. The check does not read ACLs and does not follow symlinks. Both are unverified gaps.
+
+As root, each command path in a `NOPASSWD:` sudoers entry (tags such as `SETENV:` are skipped; items after a `PASSWD:` tag are not checked until a later `NOPASSWD:` tag) gets the same write check, always as `FINDING`. A space escaped with a backslash in a path is kept. An entry that is not a path (a `Cmnd_Alias` name or `ALL`) gets a `NOTE` saying it was not checked. An `#include`, `#includedir` or `@include` line that names anything other than `/etc/sudoers.d` gets a `NOTE` too: only `/etc/sudoers` and `/etc/sudoers.d` are read.
+
+`BundleProgram` is printed with a `NOTE` that it is not checked here: it is relative to its app bundle.
+
+## App scan
+
+Every `.app` in `/Applications` and in each scanned user's `~/Applications` gets `codesign -dv` and, unless `--offline`, `spctl --assess`. Then the script scans the apps and programs named elsewhere in the bundle that the first pass did not cover:
+
+- Background Task Management `URL:` and `Executable Path:` lines (`sfltool dumpbtm`, root only). A `file://` URL is decoded.
+- TCC rows whose client is a path (`client_type` 1). Rows that name a bundle id are not resolved: `mdfind` could do it but is not used.
+- Application Firewall `--listapps` entries.
+- Launch item targets that sit inside an `.app` bundle.
+
+A path inside a bundle is reduced to the `.app`. Paths under `/System`, `/usr/bin`, `/usr/sbin`, `/usr/libexec`, `/bin` and `/sbin`, plist paths, and paths with `.` or `..` parts or control characters are skipped. A path that does not exist prints `STALE: path does not exist (stale record)`, unless its deepest existing parent directory cannot be searched by the script (for example another user's home without root): then it prints `NOT DETERMINED: cannot see the path`. These checks never write anything.
+
 ## What it never does
 
 - Opens, creates, truncates, chmods or chowns a file. It has no output redirection except to stderr and `/dev/null`, and no heredoc (bash 3.2 backs a heredoc with a temp file). The tests take a snapshot of their temp dir before and after a run, and check that nothing changed.
-- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an allowlist of whole-line patterns. Tool flags are pinned exactly. Paths may be any path under the test temp dir, and `awk` and `grep -E` filter programs are not pinned; static checks cover those (no `system(`, `getline` or redirection).
+- Runs a verb that changes state. Examples: `rm`, `mv`, `cp`, `kill`, `defaults write`, `tccutil`, or a `launchctl` verb other than `print`, `print-disabled` and `list`. The only identity change is the per-user uid drop described above. It happens inside a perl child process and ends when that probe ends. It never runs `security`, so the Keychain is never touched. It never runs `nvram -p` and never uses the `immutable=1` URI flag of `sqlite3`. In a full stubbed run the tests log every external command with its full argument vector and check each one against an allowlist of whole-line patterns. Tool flags are pinned exactly. Paths may be any path under the test temp dir, and `awk` and `grep -E` filter programs are not pinned; static checks cover those (no `system(`, `getline` or redirection).
 - Runs the `brew` probe as root. That would run user-owned Ruby as root.
 - Writes the Gatekeeper cache (`spctl --no-cache`) or rescans the update catalog (`softwareupdate --no-scan`). `--` goes before paths for `codesign`, `spctl`, `ls`, `cat`, `grep` and `sqlite3`. `PlistBuddy` rejects `--` (it reads it as a file name), so it gets an absolute path from a glob instead.
 - Prints secrets:
-  - `authorized_keys` shows the key type and comment only. `~/.ssh` is listed by name only.
-  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, and `EnvironmentVariables` keys only.
-  - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept.
+  - `authorized_keys` shows the key type, whether the line has options, and `comment=hash:<8 hex digits>`: a djb2 hash of the comment, stable across runs, so keys can be told apart without printing the comment. `ssh-keygen -l -f` adds each key's bits, fingerprint and type; its comment is dropped. `~/.ssh` is listed by name only.
+  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, except for an interpreter or wrapper (see "Launch items and NOPASSWD commands"). `EnvironmentVariables` shows keys only, except `PATH`, whose value is printed because a user-writable entry is a load-path risk.
+  - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept, and so is a lone `(` or `{`, which opens a plist array or dict (so `AutoInstallProductKeys = (` is not masked). An `sshd -T` `PerSourcePenalties` line is exempt from the key rule (`noauth:` is a counter).
   - Also masked as `[REDACTED]`, with the label, the key type and the line kept (the audit needs to know a key or signature exists, not whose):
-    - The Mac's serial number, Hardware UUID and Provisioning UDID.
-    - Email addresses, including `authorized_keys` comments (the line shows `type=... comment=[REDACTED]`).
-    - The person's name on codesign `Authority=` lines. The certificate kind and the team id in parentheses stay.
+    - The Mac's serial number, Hardware UUID, Provisioning UDID and ECID (`Unique Chip ID (ECID)` in `bputil -d`).
+    - Email addresses. ssh algorithm names ending `@openssh.com`, or ending `@libssh.org` followed by a comma, a space or the line end, are not treated as email.
+    - The person's name on a personal codesign `Authority=` line (`Apple Development:`, `Apple Distribution:` and the like). The certificate kind and the team id in parentheses stay. `Developer ID Application:` and `Developer ID Installer:` lines name a vendor and are printed in full.
+    - Public IP addresses, as `[REDACTED: public IP]`: IPv4 outside 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 0/8 and 224/3 (carrier-grade NAT 100.64/10 is masked), and IPv6 global unicast (`2xxx:` or `3xxx:`). ULA, link-local and loopback addresses stay. A four-part version string that stands alone (`1.2.3.4`) is masked too; one glued to letters (`v1.2.3.4`) is not.
     - Bare tokens by prefix, anywhere in a line: `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `xoxb-`, `xoxp-`, `xapp-`, `AKIA` plus 16 characters, `sk-` plus 20 or more, and JWT-shaped `eyJ...` strings with two dots.
   - A plan-only run (`MAC_AUDIT_PLAN_ONLY=1`) says so in the header: no probe ran, so there is no probe output.
   - Root mode also unsets `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PYTHONPATH`, `PYTHONSTARTUP`, `RUBYOPT`, `DYLD_INSERT_LIBRARIES` and `DYLD_LIBRARY_PATH`.
@@ -92,9 +122,18 @@ When a probe does not succeed, it adds one verdict line:
 
 No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131): `defaults domains` has no Watch domain (`com.apple.applewatch` does not exist), and `bioutil` has no Watch switch. The bundle prints `CHECK BY HAND: System Settings, Touch ID & Password, Apple Watch`. Look there on each Mac and note the result next to the bundle.
 
+## Unverified probes
+
+Each of these prints `NOT DETERMINED` when it finds nothing, because the key or source is not proven on macOS 27:
+
+- Find My: `nvram fmm-mobileme-token-FMM`. Its absence has been seen to disagree with the Activation Lock line of `system_profiler`. Use the host section's Activation Lock line.
+- AirPlay Receiver: `AirplayRecieverEnabled` in the user's `com.apple.controlcenter`. An absent key may mean the default. Port 7000 is shown as a hint only.
+- Remote Management: `com.apple.RemoteDesktop.PrivilegedHelper` may not be the service Remote Management uses; `/Library/Preferences/com.apple.RemoteManagement` is not proven either. Port 3283 is shown as a hint.
+- SMB guest access: `AllowGuestAccess` in `com.apple.smb.server`. The per-share `guest access` lines of `sharing -l` are the proven source.
+
 ## Probe table
 
-"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 92 probe call sites; the loops over users and plists multiply them.
+"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 108 probe call sites (lines that call a probe helper; the same count gave 99 before the 2026-12 fixes); the loops over users, plists, paths and apps multiply them.
 
 | Section | Probe | Verified |
 | --- | --- | --- |
@@ -105,9 +144,12 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | host | `defaults read ...loginwindow autoLoginUser / GuestEnabled`, `sysadminctl -guestAccount status`, `sysadminctl -autologin status` | yes |
 | privacy-tcc | `sqlite3 -noinit -safe -readonly ... -- "file:<TCC.db>?mode=ro"` (system and each user) | flags and read-only URI proven on ASIAGO against a scratch database (an INSERT is refused); the TCC files need root and Full Disk Access |
 | launch-items | `sfltool dumpbtm` | no (needs root) |
-| launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list` | no (denied here) |
+| launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list`, `launchctl print gui/<uid>` | no (denied here) |
+| host header | `stat -f %u /dev/console` (console owner uid) | no (new) |
 | launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments:0/RunAtLoad/KeepAlive/EnvironmentVariables"` (environment keys only), `codesign -dv --verbose=2 -- <program>` | yes |
-| launch-items | `crontab -l`, `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
+| launch-items | `PlistBuddy -c "Print :BundleProgram"`, `PlistBuddy -c "Print :ProgramArguments"` (wrappers only), `stat -f '%u %g %p %N' -- <path and parents>`, `head -c 2 -- <target>` | no (new; `stat -f` and `head -c` are read-only per their man pages) |
+| sudo-ssh | write check (`stat`) of each `NOPASSWD:` command path | no (new; needs root to read sudoers) |
+| launch-items | `crontab -l`, `crontab -l -u root` and `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
 | extensions-profiles | `systemextensionsctl list`, `kmutil showloaded --no-kernel-components --list-only`, `profiles list` | no (denied here) |
 | extensions-profiles | `scutil --nc list`, `networksetup -listallnetworkservices` | yes (names only) |
 | security-posture | `csrutil status`, `spctl --status`, `socketfilterfw --getglobalstate/--getstealthmode/--getblockall/--getallowsigned/--listapps`, `defaults read ...SoftwareUpdate`, `sysadminctl -screenLock status`, `pmset -g` | yes |
@@ -116,16 +158,18 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 | security-posture | `bputil -d` | no (needs root) |
 | security-posture | `nvram fmm-mobileme-token-FMM` (presence only) | yes (variable absent on ASIAGO; its presence meaning is unproven) |
 | sharing-remote | `systemsetup -getremotelogin`, `-getremoteappleevents`, `sharing -l` | no (needs root) |
-| sharing-remote | `launchctl print system/<service>` for sshd, screensharing, smbd, RemoteDesktop | no (denied here) |
-| sharing-remote | `dscl`/`dscacheutil` for `com.apple.access_ssh`, `defaults read ...com.apple.nat` (Enabled lines only) | yes (`dscl` no) |
+| sharing-remote | `launchctl print system/<service>` for sshd, screensharing and smbd (each followed by a `STATUS` line), and RemoteDesktop | no (denied here) |
+| sharing-remote | `defaults read .../SystemConfiguration/com.apple.smb.server AllowGuestAccess`, `defaults read /Library/Preferences/com.apple.RemoteManagement` | no (new; key and file not proven on macOS 27, so absent prints `NOT DETERMINED`) |
+| sharing-remote | `dscl`/`dscacheutil` for `com.apple.access_ssh`, `defaults read ...com.apple.nat` (whole file: the `Enabled` lines sit in nested dicts) | yes (`dscl` no) |
 | sharing-remote | AirPlay Receiver (`AirplayRecieverEnabled`, Apple's spelling), Bluetooth Sharing (`PrefKeyServicesEnabled`) | read yes; meaning of the value unproven |
 | sharing-remote | `AssetCacheManagerUtil status` | no (denied here) |
 | sharing-remote | `lsof -nP -iTCP -sTCP:LISTEN`, `lsof -nP -iUDP` | partial: other users' processes need root |
 | sudo-ssh | `cat /etc/sudoers`, each `/etc/sudoers.d/*` | no (needs root) |
-| sudo-ssh | `ls -la /etc/sudoers.d`, `cat /etc/pam.d/sudo`, `sudo_local`, `grep -n pam_tid`, `cat /etc/ssh/sshd_config` and drop-ins, authorized_keys (type/comment only), `ls -la ~/.ssh` | yes |
+| sudo-ssh | `ls -la /etc/sudoers.d`, `cat /etc/pam.d/sudo`, `sudo_local`, `grep -n pam_tid`, `cat /etc/ssh/sshd_config` and drop-ins, authorized_keys (type, options flag, comment hash), `ls -la ~/.ssh` | yes |
+| sudo-ssh | `ssh-keygen -l -f <authorized_keys>` (bits, fingerprint, type; comment dropped) | no (new; read-only per `man ssh-keygen`: `-l` shows the fingerprint of a public key file) |
 | sudo-ssh | `sshd -T` | no (needs root) |
-| biometrics-unlock | `bioutil -c` | yes (count of enrolled templates; 0 on ASIAGO for uid 501) |
-| biometrics-unlock | `bioutil -r`, `bioutil -rs` | no (denied here) |
+| biometrics-unlock | `bioutil -c` | yes without sudo (count of enrolled templates); as root it now runs as the target user (unproven) |
+| biometrics-unlock | `bioutil -r` (as the target user), `bioutil -rs` (root) | no (denied here) |
 | biometrics-unlock | Apple Watch unlock | by hand |
 | software | `softwareupdate -l --no-scan` | no (skipped by `--offline`; `--no-scan` is listed by `softwareupdate -h` on ASIAGO) |
 | software | `brew services list` | not run as root (`SKIPPED AS ROOT`); run it by hand without sudo |

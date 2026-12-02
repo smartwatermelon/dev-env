@@ -2,6 +2,13 @@
 # Tests for collect.sh. Hermetic: PATH holds only logging stubs and wrappers around harmless text tools.
 set -uo pipefail
 unset CDPATH
+# EUID-GUARD-BEGIN
+# As root collect.sh sets HARDEN=1 and ignores the BIN stubs, so the real tools would run. Refuse before anything else.
+if [ "${EUID}" = "0" ]; then
+  echo "refusing to run the mac-audit tests as root (EUID 0): the stubs are ignored and real tools would run" >&2
+  exit 1
+fi
+# EUID-GUARD-END
 here="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script="${here}/../collect.sh"
 
@@ -19,9 +26,14 @@ BIN="${T}/bin"
 SYS="${T}/sys"
 HOMEDIR="${T}/home/tester"
 LOG="${T}/calls.log"
-mkdir -p "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
-  "${SYS}/Applications/Bar.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
+mkdir -p "${T}/scripts" "${T}/wwdir" "${T}/extra/Extra.app" "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
+  "${SYS}/Applications/Bar.app" "${SYS}/Applications/Phoneish.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
 
+# Per-user probes drop to the target uid; the stubs report the real uid and gid so a drop in the tests is a no-op.
+TEST_RUID="$(id -u)"
+TEST_RGID="$(id -g)"
+TEST_T="${T}"
+export TEST_RUID TEST_RGID TEST_T
 pass=0
 fail=0
 ok() {
@@ -59,13 +71,50 @@ for u in awk grep cat ls perl sleep; do
 done
 # Generic stub: prints its name and arguments.
 for n in sw_vers system_profiler sysctl sysadminctl profiles systemextensionsctl networksetup fdesetup \
-  softwareupdate pmset lsof AssetCacheManagerUtil brew bioutil nvram sfltool dscl systemsetup sharing bputil sqlite3; do
+  softwareupdate pmset AssetCacheManagerUtil brew nvram sfltool dscl systemsetup sharing bputil; do
   mkstub "${n}" <<'EOS'
 echo "stub-${0##*/} $*"
 EOS
 done
+mkstub ssh-keygen <<'EOS'
+printf '256 SHA256:ZZfpOne me@host (ED25519)\n3072 SHA256:ZZfpTwo other comment words (RSA)\n'
+EOS
+# bioutil reports what it inherited, so the tests can see the environment the uid drop leaves.
+mkstub bioutil <<'EOS'
+echo "stub-bioutil $* STUB_LOG=${STUB_LOG:-unset} PATH=${PATH} uid=$(/usr/bin/id -u)"
+EOS
+# stat: invented owners and modes; the scripts dir and run.sh belong to uid 501, wwdir is world-writable and sticky.
+mkstub stat <<'EOS'
+case "$*" in
+  "-f %u /dev/console") echo "${TEST_RUID}"; exit 0 ;;
+  *) ;;
+esac
+seen=0
+for a in "$@"; do
+  if [ "${seen}" = "1" ]; then
+    case "${a}" in
+      "${TEST_T}/scripts" | "${TEST_T}/scripts/"*) echo "501 20 100755 ${a}" ;;
+      "${TEST_T}/wwdir") echo "0 0 41777 ${a}" ;;
+      "${TEST_T}/grpdir") echo "0 80 40775 ${a}" ;;
+      *statfail*) echo "stat: ${a}: stat: No such file or directory" >&2; failed=1 ;;
+      *) echo "0 0 40755 ${a}" ;;
+    esac
+  fi
+  [ "${a}" = "--" ] && seen=1
+done
+exit "${failed:-0}"
+EOS
+mkstub head <<'EOS'
+case "$4" in *.sh) printf '#!' ;; *) printf 'xx' ;; esac
+EOS
+mkstub lsof <<'EOS'
+case "$*" in
+  *TCP*) printf 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nlaunchd 1 root 7u IPv6 0x1 0t0 TCP *:2222 (LISTEN)\nlaunchd 1 root 8u IPv4 0x2 0t0 TCP *:5900 (LISTEN)\nlaunchd 1 root 9u IPv4 0x3 0t0 TCP 127.0.0.1:445 (LISTEN)\nx 2 u 4u IPv4 0x4 0t0 TCP *:7000 (LISTEN)\n' ;;
+  *) echo "stub-lsof $*" ;;
+esac
+EOS
 mkstub id <<'EOS'
-case "$1" in -un) echo tester ;; *) echo 501 ;; esac
+case "$1" in -un) echo tester ;; *) echo "${STUB_UID:-${TEST_RUID}}" ;; esac
 EOS
 mkstub hostname <<'EOS'
 echo testhost
@@ -81,43 +130,96 @@ echo "up 1 day"
 EOS
 mkstub dscacheutil <<'EOS'
 case "$*" in
-  "-q user") printf "name: tester\npassword: *\nuid: 501\ngid: 20\ndir: %s\nshell: /bin/zsh\n\n" "${HOME}" ;;
+  "-q user") printf "name: tester\npassword: *\nuid: %s\ngid: %s\ndir: %s\nshell: /bin/zsh\n\n" "${STUB_UID:-${TEST_RUID}}" "${STUB_GID:-${TEST_RGID}}" "${HOME}" ;;
   *) printf "name: admin\npassword: *\ngid: 80\nusers: root tester\n" ;;
 esac
 EOS
 mkstub socketfilterfw <<'EOS'
-echo "Firewall is disabled. (State = 0)"
+case "$1" in
+  --listapps) printf 'ALF: total number of apps = 2 \n\n1 : %s/sys/Applications/Bar.app/Contents/MacOS/bar \n \t (Allow incoming connections)\n2 : %s/gone/Old.app/Contents/MacOS/old \n' "${TEST_T}" "${TEST_T}" ;;
+  *) echo "Firewall is disabled. (State = 0)" ;;
+esac
+EOS
+mkstub sqlite3 <<'EOS'
+printf 'service|client|client_type|auth_value|last_modified|target\nkTCCServiceAccessibility|%s/extra/Extra.app/Contents/MacOS/extra|1|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceAccessibility|com.example.zz|0|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceSystemPolicyAllFiles|/usr/libexec/zzhelper|1|2|2026-01-01 00:00:00|UNUSED\n' "${TEST_T}"
 EOS
 mkstub sshd <<'EOS'
 echo "port 22"
 EOS
 mkstub PlistBuddy <<'EOS'
+case "$3" in
+  *com.t.wrap.plist)
+    case "$2" in
+      "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+      "Print :ProgramArguments:0") echo /bin/bash; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    /bin/bash\n    %s/scripts/run.sh\n    --token\n    WRAPSECRET\n    /no such/inline cmd\n    /zz/tool --token=GLUEDSECRET\n    http://zz.example/x\n}\n' "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.lockf.plist)
+    case "$2" in
+      "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+      "Print :ProgramArguments:0") echo /usr/bin/lockf; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    /usr/bin/lockf\n    -k\n    %s/wwdir/lock\n    %s/bin/tool\n}\n' "${TEST_T}" "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.prog.plist)
+    case "$2" in
+      "Print :Program") echo /bin/zsh; exit 0 ;;
+      "Print :BundleProgram") echo Contents/MacOS/zz; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    zsh\n    %s/statfail/x.sh\n}\n' "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.pyown.plist)
+    case "$2" in
+      "Print :Program") printf '%s/scripts/python3\n' "${TEST_T}"; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    python3\n}\n'; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.inapp.plist)
+    case "$2" in
+      "Print :Program") printf '%s/apps2/Inner.app/Contents/MacOS/inner\n' "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.bare.plist)
+    case "$2" in
+      "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+      "Print :ProgramArguments:0") echo /bin/sh; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    /bin/sh\n    -c\n    echo hi\n}\n'; exit 0 ;;
+      *) ;;
+    esac ;;
+  *) ;;
+esac
 case "$2" in
   "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
   "Print :ProgramArguments:0") echo /usr/bin/stubprog ;;
   "Print :ProgramArguments") printf 'Array {\n    /usr/bin/stubprog\n    --flag\n    ARGSECRET\n}\n' ;;
-  "Print :EnvironmentVariables") printf 'Dict {\n    API_TOKEN = ENVSECRET\n    PLAIN = ENVPLAIN\n}\n' ;;
+  "Print :EnvironmentVariables") printf 'Dict {\n    API_TOKEN = ENVSECRET\n    PLAIN = ENVPLAIN\n    PATH = /usr/bin:/ZZpathdir/bin\n}\n' ;;
   *) echo val ;;
 esac
 EOS
 mkstub codesign <<'EOS'
 case "$4" in
   *Foo.app) echo "$4: code object is not signed at all"; exit 1 ;;
-  *) printf 'Identifier=x\nAuthority=Developer ID Application: Stub Person (ABC123)\nAuthority=Apple Development: Jane Q Tester (DEV9ZZ)\nAuthority=Apple Root CA\nTeamIdentifier=ABC123\n' ;;
+  *) printf 'Identifier=x\nAuthority=Developer ID Application: Stub Vendor Inc (ABC123)\nAuthority=Apple Development: Jane Q Tester (DEV9ZZ)\nAuthority=Apple Root CA\nTeamIdentifier=ABC123\n' ;;
 esac
 EOS
 mkstub spctl <<'EOS'
-case "$*" in *Bar.app) echo "Bar.app: rejected"; exit 3 ;; *) echo "assessments enabled" ;; esac
+case "$*" in *Bar.app) echo "Bar.app: rejected"; exit 3 ;;
+  *Phoneish.app) printf 'Phoneish.app: rejected\norigin=Apple iPhone OS Application Signing\n'; exit 3 ;; *) echo "assessments enabled" ;; esac
 EOS
 mkstub launchctl <<'EOS'
-case "$2" in
-  system/com.apple.smbd) echo 'Bad request.'; echo 'Could not find service "com.apple.smbd" in domain for system'; exit 113 ;;
+case "$1 $2" in
+  "print-disabled system") [ -z "${STUB_PD_FAIL:-}" ] || { echo "boom-pd"; exit 5; }; printf '\tdisabled services = {\n\t\t"com.openssh.sshd" => enabled\n\t\t"com.apple.screensharing" => disabled\n\t\t"com.openssh.sshd-x" => disabled\n\t}\n' ;;
+  "print gui/"*) printf 'gui/501 = {\n\ttype = gui\n\tenvironment = {\n\t\tPATH => /usr/bin\n\t\tHARMLESS_NAME => GUISECRETVAL\n\t\tMULTI => first\n\t\tGUISECRETCONT\n\t}\n\tservices = {\n\t\t0 0 com.t.svc\n\t}\n}\n' ;;
+  *system/com.apple.smbd) echo 'Bad request.'; echo 'Could not find service "com.apple.smbd" in domain for system'; exit 113 ;;
   *) echo "state = running" ;;
 esac
 EOS
 mkstub defaults <<'EOS'
 case "$*" in
   *LoginHook) echo "The domain/default pair of (x, LoginHook) does not exist"; exit 1 ;;
+  *AirplayRecieverEnabled) echo "Error: Could not find key 'AirplayRecieverEnabled' in domain 'x'."; exit 1 ;;
+  *com.apple.nat) printf '{\n    NAT =     {\n        AirPort =         {\n            Enabled = 0;\n        };\n        Enabled = 1;\n    };\n}\n' ;;
   *) echo "stub-defaults $*" ;;
 esac
 EOS
@@ -143,11 +245,22 @@ echo boom; exit 3
 EOS
 # kmutil is left out on purpose: a missing tool.
 
-printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-rsa AAAAB3SECRETBODY2 other@host\nssh-ed25519 AAAAC3SECRETBODY3\n' >"${HOMEDIR}/.ssh/authorized_keys"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5SECRETBODYAAAA me@host\ncommand="x" ssh-rsa AAAAB3SECRETBODY2 other@host\nssh-ed25519 AAAAC3SECRETBODY3\nssh-ed25519 AAAAC3SECRETBODY4 me@host\n' >"${HOMEDIR}/.ssh/authorized_keys"
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE-KEY-BYTES\n' >"${HOMEDIR}/.ssh/id_test"
 printf 'auth sufficient pam_tid.so\n' >"${SYS}/etc/pam.d/sudo"
 printf -- 'Port 22\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODY1\nPEMBODY2\n-----END OPENSSH PRIVATE KEY-----\nAfterPem yes\n' >"${SYS}/etc/ssh/sshd_config"
 : >"${SYS}/Library/LaunchDaemons/com.t.daemon.plist"
+: >"${SYS}/Library/LaunchDaemons/com.t.wrap.plist"
+: >"${SYS}/Library/LaunchDaemons/com.t.bare.plist"
+: >"${SYS}/Library/LaunchDaemons/com.t.pyown.plist"
+: >"${T}/scripts/python3"
+mkdir -p "${T}/apps2/Inner.app/Contents/MacOS"
+: >"${T}/apps2/Inner.app/Contents/MacOS/inner"
+: >"${HOMEDIR}/Library/LaunchAgents/com.t.inapp.plist"
+: >"${HOMEDIR}/Library/LaunchAgents/com.t.prog.plist"
+: >"${HOMEDIR}/Library/LaunchAgents/com.t.lockf.plist"
+printf '#!/bin/sh\n' >"${T}/scripts/run.sh"
+: >"${T}/wwdir/lock"
 : >"${HOMEDIR}/Library/LaunchAgents/com.t.agent.plist"
 : >"${HOMEDIR}/Library/LaunchAgents/forge
 ## end
@@ -174,7 +287,7 @@ ALLOW="${T}/allow.txt"
 sed "s|__T__|${TRE}|g" >"${ALLOW}" <<'EOA'
 awk~.*
 grep~-E~[^~]*
-perl~-e~alarm shift; exec @ARGV; print STDERR "cannot execute: \$!\\n"; exit 127~[0-9]+(~.*)?
+perl~-e~alarm shift; exec \{ \$ARGV\[0\] \} @ARGV; print STDERR "cannot execute: \$!\\n"; exit 127~[0-9]+(~.*)?
 id~-un
 id~-u
 hostname
@@ -189,15 +302,20 @@ system_profiler~SPHardwareDataType
 sysctl~-n~(hw\.model|kern\.boottime)
 scutil~(--get~ComputerName|--nc~list)
 sysadminctl~-(guestAccount|autologin|screenLock)~status
-defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginUser|GuestEnabled|LoginHook|LogoutHook)|com\.apple\.SoftwareUpdate|\.GlobalPreferences~LDMGlobalEnabled|SystemConfiguration/com\.apple\.nat)
+defaults~read~__T__/sys/Library/Preferences/(com\.apple\.loginwindow~(autoLoginUser|GuestEnabled|LoginHook|LogoutHook)|com\.apple\.SoftwareUpdate|com\.apple\.RemoteManagement|SystemConfiguration/com\.apple\.smb\.server~AllowGuestAccess|\.GlobalPreferences~LDMGlobalEnabled|SystemConfiguration/com\.apple\.nat)
 defaults~read~__T__/home/tester/Library/Preferences/(com\.apple\.screensaver~askForPassword(Delay)?|com\.apple\.controlcenter~AirplayRecieverEnabled)
 defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled
 sqlite3~-noinit~-safe~-readonly~-header~-separator~\|~-cmd~\.timeout 3000~--~file:__T__/(sys|home/tester)/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*
-launchctl~print-disabled~(system|gui/501)
+launchctl~print-disabled~(system|gui/[0-9]+)
+launchctl~print~gui/[0-9]+
+stat~-f~%u~/dev/console
+perl~-e~my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/tester~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
 launchctl~list
 launchctl~print~system/com\.(openssh\.sshd|apple\.(screensharing|smbd|RemoteDesktop\.PrivilegedHelper))
-PlistBuddy~-c~Print :(Label|Program|ProgramArguments:0|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
-codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app|/usr/bin/stubprog)
+PlistBuddy~-c~Print :(Label|Program|BundleProgram|ProgramArguments:0|ProgramArguments|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
+stat~-f~%u %g %p %N~--(~/[^~]*)+
+head~-c~2~--~__T__/[^~]*
+codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app(/[^~]*)?|/usr/bin/stubprog|__T__/wwdir/lock|__T__/bin/tool|__T__/statfail/x\.sh)
 spctl~--status
 spctl~--assess~--no-cache~-vv~--~__T__/[^~]*\.app
 ls~-la~--(~__T__/[^~]*)+
@@ -214,6 +332,7 @@ pmset~-g
 nvram~fmm-mobileme-token-FMM
 AssetCacheManagerUtil~status
 lsof~-nP~-i(TCP~-sTCP:LISTEN|UDP)
+ssh-keygen~-l~-f~__T__/home/tester/\.ssh/authorized_keys
 bioutil~-(r|rs|c)
 softwareupdate~-l~--no-scan
 brew~services~list
@@ -279,15 +398,44 @@ check "failed presence probe never prints the value, even in its verdict" lacks 
 check "PEM block body never printed" lacks "${B1}" "PEMBODY"
 check "PEM block replaced by a marker" has "${B1}" "[REDACTED: PEM block]"
 check "line after a PEM block is kept" has "${B1}" "| AfterPem yes"
-check "plist arguments after index 0 never read or printed" lacks "${B1}" "ARGSECRET"
+check "plist arguments after index 0 never read or printed (not a wrapper)" lacks "${B1}" "ARGSECRET"
+check "wrapper: all arguments are shown" has "${B1}" "|     ${T}/scripts/run.sh"
+check "wrapper: a secret in its arguments is still masked" lacks "${B1}" "WRAPSECRET"
+check "wrapper: a glued --token=VALUE never reaches a NOTE line" lacks "${B1}" "GLUEDSECRET"
+check "wrapper: a URL argument is not treated as a path" lacks "${B1}" "codesign -dv --verbose=2 -- http"
+check "wrapper: the masked value keeps its place" has "${B1}" "|     [REDACTED: value after a secret-named flag]"
+check "wrapper: is named, not signed" has "${B1}" "NOTE: /bin/bash is an interpreter or wrapper"
+check "wrapper: the wrapper binary is not codesigned" lacks "${B1}" "codesign -dv --verbose=2 -- /bin/bash"
+check "wrapper: a user-owned wrapper binary in a daemon is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts/python3 (owner uid 501)"
+check "wrapper: the wrapper binary itself is write-checked" has "${B1}" "\$ stat -f %u\\ %g\\ %p\\ %N -- /bin/bash /bin /"
+check "wrapper: the script target gets a write check of each parent" has "${B1}" "\$ stat -f %u\\ %g\\ %p\\ %N -- ${T}/scripts/run.sh ${T}/scripts "
+check "wrapper in a LaunchDaemon: user-owned script is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts/run.sh (owner uid 501)"
+check "wrapper in a LaunchDaemon: user-owned parent is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts (owner uid 501)"
+check "script target: no unsigned FINDING, a script NOTE instead" has "${B1}" "NOTE: script: scripts carry no code signature"
+check "script target never codesigned" lacks "${LOG}" "codesign~-dv~--verbose=2~--~${T}/scripts/run.sh"
+check "wrapper: an argument with spaces that is not a path is a NOTE" has "${B1}" "NOTE: argument is not an existing path (maybe an inline command): /no such/inline cmd"
+check "lockf: lock file and command both checked; sticky world-writable dir is a NOTE in an agent" has "${B1}" "NOTE: writable by non-root: ${T}/wwdir (anyone can write (sticky))"
+check "lockf: the command after the lock file is codesigned" has "${LOG}" "codesign~-dv~--verbose=2~--~${T}/bin/tool"
+check "sh -c with no path: target not determined" has "${B1}" "NOTE: no absolute path among the arguments; the real target is not determined"
+check "a root-owned chain reports no write access" has "${B1}" "WRITE CHECK: no non-root write access found"
+check "BundleProgram is read" has "${LOG}" "PlistBuddy~-c~Print :BundleProgram~"
+check "BundleProgram set: a note says it is not checked" has "${B1}" "NOTE: BundleProgram is relative to its app bundle"
+check "Program set, argv[0] a bare name: the path at index 1 is still checked" has "${B1}" "-- ${T}/statfail/x.sh ${T}/statfail "
+check "a failed stat never gives the clean write-check line" has "${B1}" "WRITE CHECK: incomplete: stat exit 1"
+check "a failed stat: no clean line right after it" test "$(grep -A3 -F -- "-- ${T}/statfail/x.sh" "${B1}" | grep -c 'no non-root write access')" = "0"
 check "plist environment values never printed" bash -c "! grep -qE 'ENVSECRET|ENVPLAIN' '${B1}'"
 check "plist environment keys shown" hasre "${B1}" "^\|  *API_TOKEN \(value not printed\)$"
-check "codesign Authority keeps the kind and team id, drops the name" has "${B1}" "| Authority=Developer ID Application: [REDACTED] (ABC123)"
+check "plist environment PATH value shown (load-path risk)" has "${B1}" "PATH = /usr/bin:/ZZpathdir/bin"
+check "codesign Developer ID Authority keeps the vendor name (not a person)" has "${B1}" "| Authority=Developer ID Application: Stub Vendor Inc (ABC123)"
 check "codesign Apple Development Authority keeps team id" has "${B1}" "| Authority=Apple Development: [REDACTED] (DEV9ZZ)"
 check "codesign Authority without a name is unchanged" has "${B1}" "| Authority=Apple Root CA"
-check "signer name never printed" bash -c "! grep -qE 'Stub Person|Jane Q' '${B1}'"
-check "authorized_keys type shown, comment masked" has "${B1}" "type=ssh-ed25519 comment=[REDACTED] options=no"
-check "authorized_keys options flagged, comment masked" has "${B1}" "type=ssh-rsa comment=[REDACTED] options=yes (not printed)"
+check "Apple Development signer name never printed" lacks "${B1}" "Jane Q"
+check "authorized_keys type shown, comment hashed" hasre "${B1}" "^\\| type=ssh-ed25519 comment=hash:[0-9a-f]{8} options=no$"
+check "authorized_keys options flagged, comment hashed" hasre "${B1}" "^\\| type=ssh-rsa comment=hash:[0-9a-f]{8} options=yes \\(not printed\\)$"
+ak_hashes="$(grep -oE 'comment=hash:[0-9a-f]{8}' "${B1}" | sort | uniq -c | awk '{ print $1 }' | sort | tr '\n' ' ')"
+check "authorized_keys: same comment, same hash; different comment, different hash (${ak_hashes})" test "${ak_hashes}" = "1 2 "
+check "ssh-keygen fingerprint shown with bits and type" has "${B1}" "| 256 SHA256:ZZfpOne (ED25519)"
+check "ssh-keygen comment dropped" bash -c "! grep -qE 'other comment words|SHA256:ZZfpOne me' '${B1}'"
 check "authorized_keys key without comment still listed" has "${B1}" "type=ssh-ed25519 comment=- options=no"
 check "authorized_keys email never printed" bash -c "! grep -qE 'me@host|other@host' '${B1}'"
 check "email in a crontab line masked" lacks "${B1}" "jane.doe@example.com"
@@ -305,6 +453,47 @@ check "private key contents never printed" lacks "${B1}" "PRIVATE-KEY-BYTES"
 check "private key name is listed" has "${B1}" "id_test"
 check "both app dirs are assessed" bash -c "grep -qF 'Foo.app' '${B1}' && grep -qF 'Bar.app' '${B1}'"
 
+check "status: ssh override read, port 22 not matched by 2222" has "${B1}" "STATUS: com.openssh.sshd: launchd override enabled; TCP listener on port 22: no"
+check "status: a label prefix does not match a longer label" lacks "${B1}" "com.openssh.sshd: launchd override disabled"
+check "status: screen sharing disabled, listener on 5900" has "${B1}" "STATUS: com.apple.screensharing: launchd override disabled; TCP listener on port 5900: yes."
+check "status: smbd not in the override list, listener on 445" has "${B1}" "STATUS: com.apple.smbd: launchd override not set (the macOS default applies); TCP listener on port 445: yes."
+check "status: not running is explained, not read as off" has "${B1}" 'STATUS: launchd state "not running" means no session is active now'
+check "status: ARD port without a listener" hasre "${B1}" "^STATUS: TCP listener on port 3283 \\(Apple Remote Desktop\\): no"
+check "status: AirPlay port listener" hasre "${B1}" "^STATUS: TCP listener on port 7000 .*: yes\\.$"
+check "unproven AirPlay key: absent is NOT DETERMINED, not ABSENT" has "${B1}" "NOT DETERMINED: key or value is not set; the key may be wrong"
+check "ordinary absent key is still ABSENT" has "${B1}" "ABSENT: key or value is not set"
+check "Internet Sharing prints the nested dict whole" has "${B1}" "|         AirPort =         {"
+
+B1F="${T}/b1f.txt"
+STUB_PD_FAIL=1 run "${B1F}" --offline
+check "failed print-disabled: override is not determined" has "${B1F}" "STATUS: com.openssh.sshd: launchd override not determined (print-disabled gave no list)"
+check "failed print-disabled: never claims not set" lacks "${B1F}" "launchd override not set"
+
+check "header names the per-user target" has "${B1}" "# per-user probes run as: tester uid=${TEST_RUID} gid=${TEST_RGID} (the caller)"
+check "crontab is labelled by owner" has "${B1}" "### crontab: tester"
+check "user gui domain is printed" has "${B1}" "\$ launchctl print gui/${TEST_RUID}"
+check "without root, per-user probes run directly" has "${B1}" "\$ bioutil -r"
+
+echo "== per-user probes through the uid drop (test switch; the drop is to the caller's own uid)"
+: >"${LOG}"
+BD="${T}/bd.txt"
+MAC_AUDIT_TEST_DROP=1 run "${BD}" --offline
+check "exits 0 with the drop" test "$?" = "0"
+check "every external call is on the exact-argv allowlist (drop)" allowlisted "${LOG}"
+check "bioutil -r is shown as run as the user" has "${BD}" "\$ [as uid ${TEST_RUID}] bioutil -r"
+check "bioutil -rs (system-wide) is not dropped" has "${BD}" "\$ bioutil -rs"
+check "Bluetooth Sharing runs as the user" has "${BD}" "\$ [as uid ${TEST_RUID}] defaults -currentHost read com.apple.Bluetooth PrefKeyServicesEnabled"
+check "user TCC.db is read as the user" hasre "${BD}" "^\\$ \\[as uid ${TEST_RUID}\\] sqlite3 .*home/tester/Library"
+check "the dropped tool ran by absolute path through perl" has "${LOG}" "~${TEST_RUID}~${TEST_RGID}~${HOMEDIR}~${BIN}/bioutil~-r"
+check "the dropped tool gets a cleared environment and a pinned PATH" has "${BD}" "| stub-bioutil -r STUB_LOG=unset PATH=/usr/bin:/bin:/usr/sbin:/sbin uid=${TEST_RUID}"
+check "user TCC hint no longer blames Full Disk Access" lacks "${BD}" "(needs Full Disk Access for the terminal)"
+if [ "${TEST_RUID}" != "0" ]; then
+  BX="${T}/bx.txt"
+  STUB_UID=$((TEST_RUID + 1)) MAC_AUDIT_TEST_DROP=1 run "${BX}" --offline
+  check "a uid the drop cannot reach gives NOT READABLE, not root output" hasre "${BX}" "^NOT READABLE: exit status [0-9]+: cannot set uid $((TEST_RUID + 1))"
+  check "after a failed drop the tool never ran" lacks "${BX}" "| stub-bioutil -r STUB_LOG"
+fi
+
 echo "== non-root run, online"
 : >"${LOG}"
 B2="${T}/b2.txt"
@@ -313,6 +502,10 @@ check "exits 0 online" test "$?" = "0"
 check "every external call is on the exact-argv allowlist (online)" allowlisted "${LOG}"
 check "softwareupdate runs with --no-scan when online" has "${LOG}" "softwareupdate~-l~--no-scan"
 check "Gatekeeper denial is a FINDING" has "${B2}" "FINDING: Gatekeeper assessment denied (spctl exit 3)"
+check "iPhone app rejection is a NOTE, not a FINDING" has "${B2}" "NOTE: iPhone or iPad app: spctl rejects these on a Mac by design; not a finding"
+ios_block="$(grep -A5 -F "spctl --assess --no-cache -vv -- ${SYS}/Applications/Phoneish.app" "${B2}")"
+check "iPhone app block found" test -n "${ios_block}"
+check "iPhone app gets no Gatekeeper FINDING" test "$(printf '%s\n' "${ios_block}" | grep -c FINDING)" = "0"
 
 echo "== root mode (forced, plan only: nothing runs)"
 : >"${LOG}"
@@ -330,6 +523,8 @@ check "SYSROOT override is ignored" lacks "${B3}" "${SYS}"
 check "brew probe is skipped as root" has "${B3}" "SKIPPED AS ROOT: run by hand without sudo"
 check "brew line is followed by the skip, not a plan" test "$(grep -A2 -F '$ brew services list' "${B3}" | tail -n 1)" = "SKIPPED AS ROOT: run by hand without sudo"
 check "invalid SUDO_USER gives an unknown invoking user" has "${B3}" "# invoking-user: unknown"
+# B3 is plan-only: no stub runs, so the user list and the console owner are empty and no target user exists.
+check "as root with no known user, per-user probes are not run as root" has "${B3}" "NOT READABLE: per-user probe not run: the invoking user is unknown"
 check "plan-only header says no probe output" has "${B3}" "# PLAN-ONLY RUN: no probe was run, so this bundle has no probe output"
 check "a normal run has no plan-only header" lacks "${B1}" "PLAN-ONLY RUN"
 check "last line is ## end in plan mode" test "$(tail -n 1 "${B3}")" = "## end"
@@ -400,7 +595,28 @@ rcase 'askForPassword = 1;' 'REDACTED' 'askForPassword = 1;'
 rcase 'password: *' 'REDACTED' 'password: *'
 rcase 'Authority=Apple Root CA' 'REDACTED' 'Authority=Apple Root CA'
 rcase 'Authority=Apple Development: Jo Bloggs (T3AM1D)' 'Bloggs' 'Apple Development: [REDACTED] (T3AM1D)'
-rcase 'Authority=Developer ID Application: Jo Bloggs (T3AM1D)' 'Bloggs' 'Developer ID Application: [REDACTED] (T3AM1D)'
+rcase 'Authority=Developer ID Application: Vendor Co (T3AM1D)' 'REDACTED' 'Developer ID Application: Vendor Co (T3AM1D)'
+rcase 'Authority=Developer ID Installer: Vendor Co (T3AM1D)' 'REDACTED' 'Developer ID Installer: Vendor Co (T3AM1D)'
+rcase 'Authority=Apple Distribution: Jo Bloggs (T3AM1D)' 'Bloggs' 'Apple Distribution: [REDACTED] (T3AM1D)'
+rcase 'Unique Chip ID                          (ECID): 0xZZEC1D' 'ZZEC1D' '(ECID): [REDACTED]'
+rcase 'KexAlgorithms a-1,curve25519-sha256@libssh.org,b-2' 'REDACTED' 'curve25519-sha256@libssh.org,b-2'
+rcase 'mail jo@libssh.org.example.com x' 'jo@' 'mail [REDACTED] x'
+rcase 'PerSourcePenalties crash:90.0 authfail:5.0 noauth:1.0 max:600' 'REDACTED' 'noauth:1.0 max:600'
+rcase 'x noauth: ZZNA1' 'ZZNA1' 'noauth: [REDACTED]'
+rcase '    AutoInstallProductKeys =     (' 'REDACTED' 'AutoInstallProductKeys =     ('
+rcase '    DDMPersistedErrorKey =     {' 'REDACTED' 'DDMPersistedErrorKey =     {'
+rcase 'ApiKey = (ZZAK1' 'ZZAK1' 'ApiKey = [REDACTED]'
+rcase 'peer 8.8.4.4:500 x' '8.8.4.4' 'peer [REDACTED: public IP]:500 x'
+rcase 'cgnat 100.64.1.2 x' '100.64.1.2' 'cgnat [REDACTED: public IP] x'
+rcase 'lan 192.168.1.20 10.0.0.1 172.16.5.5 127.0.0.1 169.254.1.1 0.0.0.0' 'REDACTED' 'lan 192.168.1.20 10.0.0.1 172.16.5.5 127.0.0.1 169.254.1.1 0.0.0.0'
+rcase 'mask 255.255.255.0 mc 224.0.0.251' 'REDACTED' 'mask 255.255.255.0 mc 224.0.0.251'
+rcase 'tok v1.2.3.4 a1.2.3.4b 1.2.3.4.5 999.1.1.1' 'REDACTED' 'tok v1.2.3.4 a1.2.3.4b 1.2.3.4.5 999.1.1.1'
+rcase 'TCP [2001:db8:1:2::5]:5060 (LISTEN)' '2001:db8' 'TCP [[REDACTED: public IP]]:5060 (LISTEN)'
+rcase 'v6 2a01:4f8:0:1::2 end' '2a01:4f8' 'v6 [REDACTED: public IP] end'
+rcase 'UDP [fe80:e::1c2:3]:55227->[fd12:3456::1]:61709 [::1]:8021' 'REDACTED' 'UDP [fe80:e::1c2:3]:55227->[fd12:3456::1]:61709 [::1]:8021'
+rcase 'at 19:57:27 on 2026-11-30T21:51:00Z mac 2a:3b:4c:5d:6e:7f' 'REDACTED' 'at 19:57:27 on 2026-11-30T21:51:00Z mac 2a:3b:4c:5d:6e:7f'
+rcase 'TCP *:22 (LISTEN) Timestamp=Nov 17, 2026 at 3:12:30 AM' 'REDACTED' 'TCP *:22 (LISTEN) Timestamp=Nov 17, 2026 at 3:12:30 AM'
+rcase 'hex 2abc:def0123:x' 'REDACTED' 'hex 2abc:def0123:x'
 rcase 'Serial Number (system): ZQ12' 'ZQ12' 'Serial Number (system): [REDACTED]'
 rcase 'Hardware UUID: AB-CD' 'AB-CD' 'Hardware UUID: [REDACTED]'
 rcase 'Provisioning UDID: EF-01' 'EF-01' 'Provisioning UDID: [REDACTED]'
@@ -424,6 +640,71 @@ check "redact: PEM block dropped, neighbours kept" test "$(redact "${pem}")" = "
 b"
 pem2="$(printf -- '-----BEGIN EC PRIVATE KEY-----\nNOEND1\nNOEND2')"
 check "redact: unterminated PEM drops the rest" test "$(redact "${pem2}")" = "[REDACTED: PEM block]"
+
+echo "== NOPASSWD path filter"
+fn="${T}/fn.sh"
+{ sed -n '/^f_nopasswd() {/,/^}/p' "${script}"; echo f_nopasswd; } >"${fn}"
+np="$(printf '%s\n' '# x ALL=(ALL) NOPASSWD: /usr/bin/commented' 'u ALL=(ALL) NOPASSWD: /opt/zz/bin/tool, /usr/bin/two --flag' \
+  '%g ALL = (root) NOPASSWD: SETENV: /usr/local/zz/run.sh arg' 'v ALL=(ALL) ALL' 'w ALL=(ALL) NOPASSWD: ALL' 'x ALL=(ALL) NOPASSWD: /opt/zz/bin/tool' '#599 ALL=(ALL) NOPASSWD: /opt/zz/uid-spec' 'm ALL=(ALL) NOPASSWD: /opt/zz/nopw, PASSWD: /opt/zz/needspw, /opt/zz/alsopw, NOPASSWD: /opt/zz/again' '#includedir /private/etc/sudoers.d' '@includedir /etc/sudoers.d/' '@include /etc/zz-extra' 'y ALL=(ALL) NOPASSWD: /Applications/Zz\ Tool.app/Contents/MacOS/zz -x, ZZ_CMNDS' | /bin/bash "${fn}")"
+check "nopasswd: paths once each, tags skipped, comments ignored, aliases and ALL reported" test "${np}" = "path /opt/zz/bin/tool
+path /usr/bin/two
+path /usr/local/zz/run.sh
+skip ALL
+path /opt/zz/uid-spec
+path /opt/zz/nopw
+path /opt/zz/again
+incl /etc/zz-extra
+path /Applications/Zz Tool.app/Contents/MacOS/zz
+skip ZZ_CMNDS"
+check "without root, the NOPASSWD check says it found nothing" has "${B1}" "NOTE: no NOPASSWD command paths found (or sudoers not readable)"
+
+echo "== argument filter"
+fg="${T}/fg.sh"
+{ sed -n '/^f_args() {/,/^}/p' "${script}"; echo f_args; } >"${fg}"
+ag="$(printf '%s\n' 'Array {' '    /bin/bash' '    -p' '    /x/run.sh' '    --token' '    /x/tokfile' '    --api-key' '    ZZS3' '    --pass' '}' | /bin/bash "${fg}")"
+check "args: -p is not a secret flag; any value after a secret flag is masked, path or not; a closing brace is never masked" test "${ag}" = "Array {
+    /bin/bash
+    -p
+    /x/run.sh
+    --token
+    [REDACTED: value after a secret-named flag]
+    --api-key
+    [REDACTED: value after a secret-named flag]
+    --pass
+}"
+
+echo "== write-check filter"
+fw="${T}/fw.sh"
+{ sed -n '/^f_wcheck() {/,/^}/p' "${script}"; echo f_wcheck; } >"${fw}"
+wc_out="$(printf '%s\n' '0 0 100755 /a/root-file' '0 80 40775 /a/group dir' '0 0 41777 /tmp' '501 20 100644 /a/user file' '0 0 40777 /ww' 'stat: /gone: No such file' | /bin/bash "${fw}")"
+check "wcheck: root-owned 755 is fine; group, sticky, owner and world cases flagged" test "${wc_out}" = "/a/group dir (group gid 80 can write)
+/tmp (anyone can write (sticky))
+/a/user file (owner uid 501)
+/ww (anyone can write)"
+wc_wheel="$(printf '%s\n' '0 0 40775 /wheel-group-writable' | /bin/bash "${fw}")"
+check "wcheck: group write by gid 0 (wheel) is not flagged" test -z "${wc_wheel}"
+wc_none="$(printf '%s\n' 'odd output' | /bin/bash "${fw}")"
+check "wcheck: no parsable stat line is reported, never read as clean" test "${wc_none}" = "!unparsed"
+
+echo "== app path filter"
+fa="${T}/fa.sh"
+{ sed -n '/^f_app_paths() {/,/^}/p' "${script}"; echo "f_app_paths \"\$1\""; } >"${fa}"
+ap="$(printf '%s\n' '            URL: /Applications/Zz One.app' '            URL: (null)' '            URL: /Library/LaunchDaemons/zz.plist' \
+  '            URL: file:///Applications/Zz%20Two.app/' '  Executable Path: /Applications/Zz One.app/Contents/MacOS/one' \
+  '  Executable Path: /usr/libexec/zzsys' '12 : /opt/zz/bin/node ' 'svc|/Library/Zz/Three.app/Contents/MacOS/x|1|2|t|UNUSED' \
+  'svc|com.example.bundle|0|2|t|UNUSED' '            URL: file:///Applications/Bad%0Aname.app/' '            URL: /Applications/../etc/x.app' '            URL: /System/Applications/Zz.app' '  Executable Path: /System/Applications/Zz.app/Contents/MacOS/zz' | /bin/bash "${fa}" 0)"
+check "app paths: .app bundles from BTM, TCC and firewall lines, decoded, deduplicated; system, plist, bundle-id and odd paths dropped" test "${ap}" = "/Applications/Zz One.app
+/Applications/Zz Two.app
+/opt/zz/bin/node
+/Library/Zz/Three.app"
+ap1="$(printf '%s\n' '/opt/zz/run.sh' '/Applications/Zz.app/Contents/MacOS/zz' | /bin/bash "${fa}" 1)"
+check "app paths: launch targets keep only paths inside an .app" test "${ap1}" = "/Applications/Zz.app"
+check "app scan: a TCC-named app outside /Applications is scanned" has "${B2}" "### app: ${T}/extra/Extra.app"
+check "app scan: a firewall entry for a missing app is a stale record" has "${B2}" "STALE: path does not exist (stale record)"
+check "app scan: the stale entry names its path" has "${B2}" "### app: ${T}/gone/Old.app"
+check "app scan: an app already scanned is not scanned twice" test "$(grep -c -F "### app: ${SYS}/Applications/Bar.app" "${B2}")" = "1"
+check "app scan: a launch target inside an .app reaches the app scan as its bundle" has "${B2}" "### app: ${T}/apps2/Inner.app"
+check "app scan: a TCC system binary is not scanned" lacks "${B2}" "### app: /usr/libexec/zzhelper"
 
 echo "== probe output prefix"
 # The block a probe prints for uptime: its output lines (or "(no output)"), minus the exit and verdict lines.
@@ -459,10 +740,85 @@ dur=$((SECONDS - base))
 check "prefix: 3000-line probe output stays fast under /bin/bash 3.2 (${dur}s over ${base}s)" test "${dur}" -lt 5
 check "prefix: all 3000 lines carry the prefix" test "$(uptime_block "${T}/pf.txt" | grep -c '^| line ')" = "3000"
 
+echo "== reviewer fixes: gui env values, gid 0, authorized_keys file type, exec form, EUID guard"
+check "gui domain: environment values never printed" bash -c "! grep -qE 'GUISECRETVAL|GUISECRETCONT' '${B1}'"
+check "gui domain: environment key kept, value dropped" has "${B1}" "|         HARMLESS_NAME => (value not printed)"
+check "gui domain: a multi-line value's continuation line is dropped" has "${B1}" "| (line not printed)"
+check "gui domain: non-environment lines stay" has "${B1}" "|     type = gui"
+check "gui domain: the service list stays" has "${B1}" "com.t.svc"
+: >"${LOG}"
+BG="${T}/bg.txt"
+STUB_GID=0 MAC_AUDIT_TEST_DROP=1 run "${BG}" --offline
+check "gid 0 target: the per-user probe is refused" has "${BG}" "per-user probe refused"
+check "gid 0 target: the tool never ran" lacks "${BG}" "| stub-bioutil -r STUB_LOG"
+check "gid 0 target: the tool was never logged as dropped" lacks "${LOG}" "~0~${HOMEDIR}~${BIN}/bioutil~-r"
+check "exec of the tool is the indirect-object form in both paths" bash -c "grep -c 'exec { .\$ARGV\[0\] } @ARGV' '${script}' | grep -qx 2 && ! grep -q 'exec @ARGV' '${script}'"
+# authorized_keys: a symlink or a non-regular file is skipped, never read.
+AK="${HOMEDIR}/.ssh/authorized_keys"
+mv "${AK}" "${T}/ak.real"
+ln -s "${T}/ak.real" "${AK}"
+: >"${LOG}"
+BL="${T}/bl.txt"
+run "${BL}" --offline
+check "authorized_keys symlink: skipped with a reason" has "${BL}" "SKIPPED: authorized_keys is not a regular file"
+check "authorized_keys symlink: cat never ran on it" lacks "${LOG}" "cat~--~${HOMEDIR}/.ssh/authorized_keys"
+check "authorized_keys symlink: ssh-keygen never ran on it" lacks "${LOG}" "ssh-keygen~-l~-f~${HOMEDIR}/.ssh/authorized_keys"
+rm "${AK}"
+mkdir "${AK}"
+: >"${LOG}"
+run "${BL}" --offline
+check "authorized_keys directory: skipped with a reason" has "${BL}" "SKIPPED: authorized_keys is not a regular file"
+check "authorized_keys directory: cat never ran on it" lacks "${LOG}" "cat~--~${HOMEDIR}/.ssh/authorized_keys"
+rmdir "${AK}"
+mv "${T}/ak.real" "${AK}"
+: >"${LOG}"
+run "${BL}" --offline
+check "authorized_keys regular file: still read" has "${LOG}" "cat~--~${HOMEDIR}/.ssh/authorized_keys"
+# The EUID guard: run the guard block of each entry script with EUID replaced by 0; it must refuse.
+for guarded in "${here}/run-tests.sh" "${here}/test-collect.sh"; do
+  sed -n '/^# EUID-GUARD-BEGIN$/,/^# EUID-GUARD-END$/p' "${guarded}" | sed "s/\${EUID}/0/" >"${T}/guard.sh"
+  check "EUID guard is present in ${guarded##*/}" test -s "${T}/guard.sh"
+  guard_out="$(/bin/bash "${T}/guard.sh" 2>&1)"
+  guard_rc=$?
+  check "EUID guard in ${guarded##*/} refuses at EUID 0 with a message and a non-zero exit" test "${guard_rc}" != "0" -a -n "${guard_out}"
+  check "EUID guard in ${guarded##*/} comes before the temp dir is made" bash -c "[ \$(grep -n '^# EUID-GUARD-END\$' '${guarded}' | cut -d: -f1) -lt \$(grep -nE '^(T=|for t in)' '${guarded}' | head -1 | cut -d: -f1) ]"
+done
+printf 'if [ "1" = "0" ]; then exit 1; fi\n' >"${T}/guard-ok.sh"
+
 echo "== static safety checks on collect.sh"
 code="${T}/code.txt"
 grep -vE '^[[:space:]]*#' "${script}" >"${code}"
-check "no rm/mv/cp/kill/tccutil/security/eval in command position" bash -c "! grep -nE '(^|[;&|(]|\\\$\\()[[:space:]]*(p|pr|pf)?[[:space:]]*(rm|mv|cp|ln|dd|kill|killall|pkill|tccutil|security|eval|install)[[:space:]]' '${code}'"
+# A forbidden verb is bad in command position or up to four tokens after a probe wrapper. Each bad_* returns 0 on a find.
+WRAP='(p|pr|pf|pu|probe|capture|as_user_capture|"\$\{[a-z_]+\}")'
+VERBS='(rm|mv|cp|ln|dd|kill|killall|pkill|tccutil|security|eval|install)'
+bad_verbs() { grep -qE "(^|[;&|(]|\\\$\\()[[:space:]]*${VERBS}[[:space:]]|(^|[[:space:];&|(])${WRAP}([[:space:]]+[^[:space:]]+){0,4}[[:space:]]+${VERBS}([[:space:]]|\$)" "$1"; }
+bad_launchctl() { grep -oE 'launchctl[[:space:]]+[^[:space:]]+' "$1" | awk '$2 != "|" && $2 !~ /^(print|print-disabled|list)$/ { bad = 1 } END { exit !bad }'; }
+bad_plistbuddy() { grep -E 'PLISTBUDDY_BIN[^|;]* -c ' "$1" | grep -vE -- ' -c "Print ' | grep -q .; }
+bad_crontab() { grep -E 'crontab([[:space:]]+[^[:space:]]+)*[[:space:]]+-[a-zA-Z]*[re]' "$1" | grep -q .; }
+sample="${T}/sample.txt"
+for bad_line in 'rm x' 'p rm x' 'pf f_args rm x' 'pu rm x' 'probe "" 20 rm x' 'capture 5 rm x' 'as_user_capture 5 cp a b' "\"\${fn}\" rm x" 'x; pr kill 1' 'p env mv a b'; do
+  printf '%s\n' "${bad_line}" >"${sample}"
+  check "forbidden-verb check catches: ${bad_line}" bad_verbs "${sample}"
+done
+printf '%s\n' 'p ls -la -- /x' "pf f_args \"\${PLISTBUDDY_BIN}\" -c \"Print :A\" f" 'capture 5 stat -f %u /dev/console' 'probe "" 20 uptime' "\"\${fn}\" sqlite3 -noinit x" >"${sample}"
+clean() { ! "$@"; }
+check "forbidden-verb check passes clean wrapper lines" clean bad_verbs "${sample}"
+printf '%s\n' 'p launchctl bootout system/x' >"${sample}"
+check "launchctl check catches a sample with bootout" bad_launchctl "${sample}"
+printf '%s\n' 'p launchctl kickstart -k system/x' >"${sample}"
+check "launchctl check catches a sample with kickstart" bad_launchctl "${sample}"
+printf '%s\n' "p \"\${PLISTBUDDY_BIN}\" -c \"Set :A b\" \"\${f}\"" >"${sample}"
+check "PlistBuddy check catches a sample with Set" bad_plistbuddy "${sample}"
+printf '%s\n' "pf f_args \"\${PLISTBUDDY_BIN}\" -c \"Delete :A\" \"\${f}\"" >"${sample}"
+check "PlistBuddy check catches a sample with Delete" bad_plistbuddy "${sample}"
+printf '%s\n' 'p crontab -r' >"${sample}"
+check "crontab check catches a sample with -r" bad_crontab "${sample}"
+printf '%s\n' 'p crontab -u root -e' >"${sample}"
+check "crontab check catches a sample with -e" bad_crontab "${sample}"
+check "no rm/mv/cp/kill/tccutil/security/eval/install in command position or after a probe wrapper" clean bad_verbs "${code}"
+check "launchctl only with print, print-disabled or list" clean bad_launchctl "${code}"
+check "PlistBuddy -c only with Print" clean bad_plistbuddy "${code}"
+check "crontab never with -r or -e" clean bad_crontab "${code}"
 check "no kill, tee, mktemp, mkfifo, chmod, chown, touch in any form" bash -c "! grep -nwE 'kill|killall|pkill|tccutil|tee|mktemp|mkfifo|chmod|chown|touch' '${code}'"
 check "no defaults write/delete/import" bash -c "! grep -nE 'defaults[^|]* (write|delete|import|rename)' '${code}'"
 check "no bash -c or sh -c" bash -c "! grep -nE '(bash|sh|zsh) -c' '${code}'"
