@@ -713,7 +713,7 @@ TCC_RAW="${CAP}"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   sub "user TCC database: ${SCAN_NAMES[${i}]}"
-  # Cause unproven: on ASIAGO the system TCC.db opened in the same run, so Full Disk Access alone does not explain it.
+  # Cause unproven: a user TCC.db can fail while the system TCC.db opens, so Full Disk Access alone does not explain it.
   HINT="cause not known; the system TCC.db result above shows whether this terminal has Full Disk Access"
   if [ "${SCAN_NAMES[${i}]}" = "${TU_NAME}" ]; then
     tcc pu "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"

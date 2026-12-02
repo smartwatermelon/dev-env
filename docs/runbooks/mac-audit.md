@@ -51,7 +51,7 @@ Some probes describe the user who runs them: `bioutil -r`, `bioutil -c`, `defaul
 
 `brew services list` is still skipped as root (`SKIPPED AS ROOT`). Homebrew is user-writable code, and a root script must not start it, even after a uid drop. Run it by hand without sudo.
 
-The user TCC.db failed to open on ASIAGO, although the system TCC.db opened in the same run. The cause is not known, so the hint no longer blames Full Disk Access. The read is now made as the user. The TCC.db files of other users, and every user's when no target user exists, are still read as root: their rows are file contents and do not depend on who reads them.
+A user TCC.db can fail to open in a run where the system TCC.db opens, and the cause is not known, so the hint no longer blames Full Disk Access. The read is now made as the user. The TCC.db files of other users, and every user's when no target user exists, are still read as root: their rows are file contents and do not depend on who reads them.
 
 ## Bundle format
 
@@ -126,7 +126,7 @@ No way to read the Auto Unlock setting is proven on macOS 27.2.1 (build 26B131):
 
 Each of these prints `NOT DETERMINED` when it finds nothing, because the key or source is not proven on macOS 27:
 
-- Find My: `nvram fmm-mobileme-token-FMM`. On ASIAGO it was absent while `system_profiler` said "Activation Lock Status: Enabled". Use the host section's Activation Lock line.
+- Find My: `nvram fmm-mobileme-token-FMM`. Its absence has been seen to disagree with the Activation Lock line of `system_profiler`. Use the host section's Activation Lock line.
 - AirPlay Receiver: `AirplayRecieverEnabled` in the user's `com.apple.controlcenter`. An absent key may mean the default. Port 7000 is shown as a hint only.
 - Remote Management: `com.apple.RemoteDesktop.PrivilegedHelper` may not be the service Remote Management uses; `/Library/Preferences/com.apple.RemoteManagement` is not proven either. Port 3283 is shown as a hint.
 - SMB guest access: `AllowGuestAccess` in `com.apple.smb.server`. The per-share `guest access` lines of `sharing -l` are the proven source.
@@ -158,7 +158,7 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 | security-posture | `bputil -d` | no (needs root) |
 | security-posture | `nvram fmm-mobileme-token-FMM` (presence only) | yes (variable absent on ASIAGO; its presence meaning is unproven) |
 | sharing-remote | `systemsetup -getremotelogin`, `-getremoteappleevents`, `sharing -l` | no (needs root) |
-| sharing-remote | `launchctl print system/<service>` for sshd, screensharing and smbd (each followed by a `STATUS` line), and RemoteDesktop | no (denied here); the overrides and listeners were seen on ASIAGO under sudo |
+| sharing-remote | `launchctl print system/<service>` for sshd, screensharing and smbd (each followed by a `STATUS` line), and RemoteDesktop | no (denied here) |
 | sharing-remote | `defaults read .../SystemConfiguration/com.apple.smb.server AllowGuestAccess`, `defaults read /Library/Preferences/com.apple.RemoteManagement` | no (new; key and file not proven on macOS 27, so absent prints `NOT DETERMINED`) |
 | sharing-remote | `dscl`/`dscacheutil` for `com.apple.access_ssh`, `defaults read ...com.apple.nat` (whole file: the `Enabled` lines sit in nested dicts) | yes (`dscl` no) |
 | sharing-remote | AirPlay Receiver (`AirplayRecieverEnabled`, Apple's spelling), Bluetooth Sharing (`PrefKeyServicesEnabled`) | read yes; meaning of the value unproven |
