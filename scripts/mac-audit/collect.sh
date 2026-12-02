@@ -383,6 +383,9 @@ probe() {
 HINT=""
 UNSURE=""
 DISABLED_SYS=""
+BTM_RAW=""
+TCC_RAW=""
+FW_RAW=""
 
 # p CMD...: ordinary probe.   pf FILTER CMD...: probe with an output filter.
 p() { probe "" "${TIMEOUT}" "$@"; }
@@ -477,24 +480,56 @@ f_args() {
       hide = (tolower(e) ~ /^--?[a-z0-9_-]*(password|passphrase|psk|token|secret|key|auth|bearer|credential|pass)[a-z0-9_-]*$/)
       print }'
 }
-# f_nopasswd: sudoers text in; "path P" per NOPASSWD command path, "skip X" per entry that is not a path (alias, ALL).
+# f_nopasswd: sudoers in; "path P" per NOPASSWD path, "skip X" per alias or ALL, "incl F" per include line (not read).
 f_nopasswd() {
   awk '
+    /^[ \t]*[#@]include/ { if ($2 !~ /^(\/private)?\/etc\/sudoers\.d\/?$/) print "incl " $2; next }
     /^[ \t]*#([^0-9]|$)/ { next }
     { i = index($0, "NOPASSWD:"); if (!i) next
+      off = 0
       n = split(substr($0, i + 9), c, ",")
       for (k = 1; k <= n; k++) {
         x = c[k]
         sub(/^[ \t]+/, "", x)
-        stop = 0
-        while (match(x, /^[A-Z_]+:[ \t]*/)) { if (substr(x, 1, 7) == "PASSWD:") stop = 1; x = substr(x, RLENGTH + 1) }
-        if (stop) break
+        while (match(x, /^[A-Z_]+:[ \t]*/)) {
+          if (substr(x, 1, 7) == "PASSWD:") off = 1
+          if (substr(x, 1, 9) == "NOPASSWD:") off = 0
+          x = substr(x, RLENGTH + 1)
+        }
+        if (off) continue
         gsub(/\\ /, "\003", x)
         split(x, w, /[ \t]/)
         gsub(/\003/, " ", w[1])
         if (w[1] ~ /[[:cntrl:]]/ || w[1] == "" || seen[w[1]]++) continue
         print ((w[1] ~ /^\//) ? "path " : "skip ") w[1]
       } }'
+}
+# f_app_paths [1]: BTM, TCC (client_type 1), firewall lines in; .app or program paths out. 1: launch targets, .app only.
+f_app_paths() {
+  awk -v only_apps="${1:-0}" '
+    function hex(h) { return index("0123456789abcdef", tolower(h)) - 1 }
+    function dec(t,   o, v) {
+      o = ""
+      while (match(t, /%[0-9A-Fa-f][0-9A-Fa-f]/)) {
+        v = hex(substr(t, RSTART + 1, 1)) * 16 + hex(substr(t, RSTART + 2, 1))
+        o = o substr(t, 1, RSTART - 1) ((31 < v && v < 127) ? sprintf("%c", v) : "\001")
+        t = substr(t, RSTART + 3)
+      }
+      return o t
+    }
+    { p = ""
+      if (match($0, /^[ ]*(URL|Executable Path): /)) p = substr($0, RSTART + RLENGTH)
+      else if (match($0, /^[ ]*[0-9]+ : \//)) { p = substr($0, index($0, " : ") + 3); sub(/[ ]+$/, "", p) }
+      else if (2 < split($0, f, "|") && f[3] == "1") p = f[2]
+      else if (only_apps == 1) p = $0
+      if (p ~ /^file:\/\//) p = dec(substr(p, 8))
+      sub(/\/$/, "", p)
+      if (p !~ /^\// || p ~ /[[:cntrl:]]/ || p ~ /\/\.\.?(\/|$)/ || p ~ /\.plist$/) next
+      if (p ~ /^\/(System|usr\/(bin|sbin|libexec)|bin|sbin)\//) next
+      i = index(p, ".app/")
+      if (i) p = substr(p, 1, i + 3)
+      if (p !~ /\.app$/ && only_apps == 1) next
+      if (!seen[p]++) print p }'
 }
 # ssh-keygen -l: bits, fingerprint and key type only; the comment (field 3 up to the last) is dropped.
 f_fingerprint() { awk 'NF { if ($2 ~ /^(SHA256|MD5):/) print $1 " " $2 " " $NF; else print "unparsed line (not printed)" }'; }
@@ -674,6 +709,7 @@ tcc() {
 sub "system TCC database"
 HINT="needs root and Full Disk Access for the terminal"
 tcc p "${SR}/Library/Application Support/com.apple.TCC/TCC.db"
+TCC_RAW="${CAP}"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   sub "user TCC database: ${SCAN_NAMES[${i}]}"
@@ -684,6 +720,7 @@ while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   else
     tcc p "${SCAN_HOMES[${i}]}/Library/Application Support/com.apple.TCC/TCC.db"
   fi
+  TCC_RAW="${TCC_RAW}${NL}${CAP}"
   i=$((i + 1))
 done
 HINT=""
@@ -692,6 +729,7 @@ HINT=""
 section launch-items
 sub "Background Task Management"
 pr sfltool dumpbtm
+BTM_RAW="${CAP}"
 sub "launchd disabled overrides"
 p launchctl print-disabled system
 [ "${CAP_RC}" = "0" ] && DISABLED_SYS="${CAP}"
@@ -929,6 +967,7 @@ p "${FW_BIN}" --getstealthmode
 p "${FW_BIN}" --getblockall
 p "${FW_BIN}" --getallowsigned
 p "${FW_BIN}" --listapps
+FW_RAW="${CAP}"
 sub "automatic updates"
 p defaults read "${SR}/Library/Preferences/com.apple.SoftwareUpdate"
 sub "screen lock and password after sleep"
@@ -1038,13 +1077,20 @@ for f in "${SR}"/etc/sudoers.d/*; do
 done
 sub "NOPASSWD commands: write check of each path and its parents (a user who can change one runs it as root)"
 NOPW="$(printf '%s\n' "${SUDO_RAW}" | f_nopasswd)"
-[ -n "${NOPW}" ] || emit "NOTE: no NOPASSWD command paths found (or sudoers not readable)"
+case "${NL}${NOPW}" in
+  *"${NL}path "*) ;;
+  *) emit "NOTE: no NOPASSWD command paths found (or sudoers not readable)" ;;
+esac
 set -f
 IFS="${NL}"
 for f in ${NOPW}; do
   unset IFS
   case "${f}" in
     "path "*) wcheck FINDING "${f#path }" ;;
+    "incl "*)
+      esc "${f#incl }"
+      emit "NOTE: sudoers includes ${ESC}; only /etc/sudoers and /etc/sudoers.d are read, so its NOPASSWD entries may be unchecked"
+      ;;
     *)
       esc "${f#skip }"
       emit "NOTE: NOPASSWD entry is not a path (an alias or ALL), so it is not write-checked: ${ESC}"
@@ -1116,18 +1162,53 @@ app_summary() {
     probe "" "${APP_TIMEOUT}" spctl --assess --no-cache -vv -- "${a}"
   fi
 }
+SCANNED="${NL}"
 for a in "${SR}"/Applications/*.app; do
   [ -e "${a}" ] || continue
   app_summary "${a}"
+  SCANNED="${SCANNED}${a}${NL}"
 done
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
   for a in "${SCAN_HOMES[${i}]}"/Applications/*.app; do
     [ -e "${a}" ] || continue
     app_summary "${a}"
+    SCANNED="${SCANNED}${a}${NL}"
   done
   i=$((i + 1))
 done
+sub "apps and programs named by background items, TCC rows, firewall entries or launch items, not scanned above"
+EXTRA="$(printf '%s\n' "${BTM_RAW}" "${TCC_RAW}" "${FW_RAW}" | f_app_paths 0; printf '%s\n' "${LAUNCH_PATHS}" | f_app_paths 1)"
+N_EXTRA=0
+set -f
+IFS="${NL}"
+for a in ${EXTRA}; do
+  unset IFS
+  case "${SCANNED}" in
+    *"${NL}${a}${NL}"*) ;;
+    *)
+      SCANNED="${SCANNED}${a}${NL}"
+      N_EXTRA=$((N_EXTRA + 1))
+      if [ -e "${a}" ]; then
+        app_summary "${a}"
+      else
+        sub "app: ${a}"
+        # Find the deepest directory that exists; if this process cannot search it, absence is not proven.
+        d="${a%/*}"
+        while [ -n "${d}" ] && [ ! -d "${d}" ]; do d="${d%/*}"; done
+        if [ -n "${d}" ] && [ ! -x "${d}" ]; then
+          emit "NOT DETERMINED: cannot see the path: a parent directory is not searchable by this process"
+        else
+          emit "STALE: path does not exist (stale record)"
+        fi
+      fi
+      ;;
+  esac
+  IFS="${NL}"
+done
+unset IFS
+set +f
+[ "${N_EXTRA}" != "0" ] || emit "NOTE: every named path was already scanned, or none was named (background items need root)"
 
 # ==============================================================================
 section summary

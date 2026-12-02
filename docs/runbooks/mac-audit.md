@@ -81,9 +81,20 @@ For each LaunchDaemon and LaunchAgent plist the script prints `Label`, `Program`
 - **A script** (its first two bytes are `#!`, read with `head -c 2`) is not passed to `codesign`: scripts carry no signature. The bundle prints a `NOTE: script` line instead of an "unsigned" finding.
 - **The write check** runs one `stat -f '%u %g %p %N' --` on the path and each parent directory up to `/`. An entry is reported when a non-root user can change it: its owner is not root, or it is group-writable by a group other than gid 0, or anyone can write it. Each such entry prints as `FINDING: writable by non-root: ...` for a LaunchDaemon (that code runs as root) and as `NOTE: ...` for a LaunchAgent. A clean chain prints `WRITE CHECK: no non-root write access found`. If `stat` fails (a missing path, a timeout), the bundle prints `WRITE CHECK: incomplete` and never the clean line. So does a run where no `stat` line could be parsed. The check does not read ACLs and does not follow symlinks. Both are unverified gaps.
 
-As root, each command path in a `NOPASSWD:` sudoers entry (tags such as `SETENV:` are skipped; a later `PASSWD:` tag ends the list) gets the same write check, always as `FINDING`. A space escaped with a backslash in a path is kept. An entry that is not a path (a `Cmnd_Alias` name or `ALL`) gets a `NOTE` saying it was not checked.
+As root, each command path in a `NOPASSWD:` sudoers entry (tags such as `SETENV:` are skipped; items after a `PASSWD:` tag are not checked until a later `NOPASSWD:` tag) gets the same write check, always as `FINDING`. A space escaped with a backslash in a path is kept. An entry that is not a path (a `Cmnd_Alias` name or `ALL`) gets a `NOTE` saying it was not checked. An `#include`, `#includedir` or `@include` line that names anything other than `/etc/sudoers.d` gets a `NOTE` too: only `/etc/sudoers` and `/etc/sudoers.d` are read.
 
 `BundleProgram` is printed with a `NOTE` that it is not checked here: it is relative to its app bundle.
+
+## App scan
+
+Every `.app` in `/Applications` and in each scanned user's `~/Applications` gets `codesign -dv` and, unless `--offline`, `spctl --assess`. Then the script scans the apps and programs named elsewhere in the bundle that the first pass did not cover:
+
+- Background Task Management `URL:` and `Executable Path:` lines (`sfltool dumpbtm`, root only). A `file://` URL is decoded.
+- TCC rows whose client is a path (`client_type` 1). Rows that name a bundle id are not resolved: `mdfind` could do it but is not used.
+- Application Firewall `--listapps` entries.
+- Launch item targets that sit inside an `.app` bundle.
+
+A path inside a bundle is reduced to the `.app`. Paths under `/System`, `/usr/bin`, `/usr/sbin`, `/usr/libexec`, `/bin` and `/sbin`, plist paths, and paths with `.` or `..` parts or control characters are skipped. A path that does not exist prints `STALE: path does not exist (stale record)`, unless its deepest existing parent directory cannot be searched by the script (for example another user's home without root): then it prints `NOT DETERMINED: cannot see the path`. These checks never write anything.
 
 ## What it never does
 
@@ -122,7 +133,7 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 
 ## Probe table
 
-"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 92 probe call sites; the loops over users and plists multiply them.
+"verified: yes" means the probe ran on ASIAGO (macOS 27.2.1) without sudo, inside the Claude sandbox, and returned data. "verified: no (needs root)" means root is required. "verified: no (denied here)" means the sandbox denied it, so the command is correct per its man page or usage text but unproven; read the bundle to see if it worked on real hardware. 108 probe call sites (lines that call a probe helper; the same count gave 99 before the 2026-12 fixes); the loops over users, plists, paths and apps multiply them.
 
 | Section | Probe | Verified |
 | --- | --- | --- |

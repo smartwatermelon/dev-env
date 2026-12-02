@@ -19,7 +19,7 @@ BIN="${T}/bin"
 SYS="${T}/sys"
 HOMEDIR="${T}/home/tester"
 LOG="${T}/calls.log"
-mkdir -p "${T}/scripts" "${T}/wwdir" "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
+mkdir -p "${T}/scripts" "${T}/wwdir" "${T}/extra/Extra.app" "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
   "${SYS}/Applications/Bar.app" "${SYS}/Applications/Phoneish.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
 
 # Per-user probes drop to the target uid; the stubs report the real uid and gid so a drop in the tests is a no-op.
@@ -64,7 +64,7 @@ for u in awk grep cat ls perl sleep; do
 done
 # Generic stub: prints its name and arguments.
 for n in sw_vers system_profiler sysctl sysadminctl profiles systemextensionsctl networksetup fdesetup \
-  softwareupdate pmset AssetCacheManagerUtil brew nvram sfltool dscl systemsetup sharing bputil sqlite3; do
+  softwareupdate pmset AssetCacheManagerUtil brew nvram sfltool dscl systemsetup sharing bputil; do
   mkstub "${n}" <<'EOS'
 echo "stub-${0##*/} $*"
 EOS
@@ -128,7 +128,13 @@ case "$*" in
 esac
 EOS
 mkstub socketfilterfw <<'EOS'
-echo "Firewall is disabled. (State = 0)"
+case "$1" in
+  --listapps) printf 'ALF: total number of apps = 2 \n\n1 : %s/sys/Applications/Bar.app/Contents/MacOS/bar \n \t (Allow incoming connections)\n2 : %s/gone/Old.app/Contents/MacOS/old \n' "${TEST_T}" "${TEST_T}" ;;
+  *) echo "Firewall is disabled. (State = 0)" ;;
+esac
+EOS
+mkstub sqlite3 <<'EOS'
+printf 'service|client|client_type|auth_value|last_modified|target\nkTCCServiceAccessibility|%s/extra/Extra.app/Contents/MacOS/extra|1|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceAccessibility|com.example.zz|0|2|2026-01-01 00:00:00|UNUSED\nkTCCServiceSystemPolicyAllFiles|/usr/libexec/zzhelper|1|2|2026-01-01 00:00:00|UNUSED\n' "${TEST_T}"
 EOS
 mkstub sshd <<'EOS'
 echo "port 22"
@@ -154,6 +160,17 @@ case "$3" in
       "Print :Program") echo /bin/zsh; exit 0 ;;
       "Print :BundleProgram") echo Contents/MacOS/zz; exit 0 ;;
       "Print :ProgramArguments") printf 'Array {\n    zsh\n    %s/statfail/x.sh\n}\n' "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.pyown.plist)
+    case "$2" in
+      "Print :Program") printf '%s/scripts/python3\n' "${TEST_T}"; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    python3\n}\n'; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.inapp.plist)
+    case "$2" in
+      "Print :Program") printf '%s/apps2/Inner.app/Contents/MacOS/inner\n' "${TEST_T}"; exit 0 ;;
       *) ;;
     esac ;;
   *com.t.bare.plist)
@@ -227,6 +244,11 @@ printf -- 'Port 22\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODY1\nPEMBODY2\n---
 : >"${SYS}/Library/LaunchDaemons/com.t.daemon.plist"
 : >"${SYS}/Library/LaunchDaemons/com.t.wrap.plist"
 : >"${SYS}/Library/LaunchDaemons/com.t.bare.plist"
+: >"${SYS}/Library/LaunchDaemons/com.t.pyown.plist"
+: >"${T}/scripts/python3"
+mkdir -p "${T}/apps2/Inner.app/Contents/MacOS"
+: >"${T}/apps2/Inner.app/Contents/MacOS/inner"
+: >"${HOMEDIR}/Library/LaunchAgents/com.t.inapp.plist"
 : >"${HOMEDIR}/Library/LaunchAgents/com.t.prog.plist"
 : >"${HOMEDIR}/Library/LaunchAgents/com.t.lockf.plist"
 printf '#!/bin/sh\n' >"${T}/scripts/run.sh"
@@ -285,7 +307,7 @@ launchctl~print~system/com\.(openssh\.sshd|apple\.(screensharing|smbd|RemoteDesk
 PlistBuddy~-c~Print :(Label|Program|BundleProgram|ProgramArguments:0|ProgramArguments|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
 stat~-f~%u %g %p %N~--(~/[^~]*)+
 head~-c~2~--~__T__/[^~]*
-codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app|/usr/bin/stubprog|__T__/wwdir/lock|__T__/bin/tool|__T__/statfail/x\.sh)
+codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app(/[^~]*)?|/usr/bin/stubprog|__T__/wwdir/lock|__T__/bin/tool|__T__/statfail/x\.sh)
 spctl~--status
 spctl~--assess~--no-cache~-vv~--~__T__/[^~]*\.app
 ls~-la~--(~__T__/[^~]*)+
@@ -376,6 +398,7 @@ check "wrapper: a URL argument is not treated as a path" lacks "${B1}" "codesign
 check "wrapper: the masked value keeps its place" has "${B1}" "|     [REDACTED: value after a secret-named flag]"
 check "wrapper: is named, not signed" has "${B1}" "NOTE: /bin/bash is an interpreter or wrapper"
 check "wrapper: the wrapper binary is not codesigned" lacks "${B1}" "codesign -dv --verbose=2 -- /bin/bash"
+check "wrapper: a user-owned wrapper binary in a daemon is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts/python3 (owner uid 501)"
 check "wrapper: the wrapper binary itself is write-checked" has "${B1}" "\$ stat -f %u\\ %g\\ %p\\ %N -- /bin/bash /bin /"
 check "wrapper: the script target gets a write check of each parent" has "${B1}" "\$ stat -f %u\\ %g\\ %p\\ %N -- ${T}/scripts/run.sh ${T}/scripts "
 check "wrapper in a LaunchDaemon: user-owned script is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts/run.sh (owner uid 501)"
@@ -614,13 +637,15 @@ echo "== NOPASSWD path filter"
 fn="${T}/fn.sh"
 { sed -n '/^f_nopasswd() {/,/^}/p' "${script}"; echo f_nopasswd; } >"${fn}"
 np="$(printf '%s\n' '# x ALL=(ALL) NOPASSWD: /usr/bin/commented' 'u ALL=(ALL) NOPASSWD: /opt/zz/bin/tool, /usr/bin/two --flag' \
-  '%g ALL = (root) NOPASSWD: SETENV: /usr/local/zz/run.sh arg' 'v ALL=(ALL) ALL' 'w ALL=(ALL) NOPASSWD: ALL' 'x ALL=(ALL) NOPASSWD: /opt/zz/bin/tool' '#599 ALL=(ALL) NOPASSWD: /opt/zz/uid-spec' 'm ALL=(ALL) NOPASSWD: /opt/zz/nopw, PASSWD: /opt/zz/needspw, /opt/zz/alsopw' 'y ALL=(ALL) NOPASSWD: /Applications/Zz\ Tool.app/Contents/MacOS/zz -x, ZZ_CMNDS' | /bin/bash "${fn}")"
+  '%g ALL = (root) NOPASSWD: SETENV: /usr/local/zz/run.sh arg' 'v ALL=(ALL) ALL' 'w ALL=(ALL) NOPASSWD: ALL' 'x ALL=(ALL) NOPASSWD: /opt/zz/bin/tool' '#599 ALL=(ALL) NOPASSWD: /opt/zz/uid-spec' 'm ALL=(ALL) NOPASSWD: /opt/zz/nopw, PASSWD: /opt/zz/needspw, /opt/zz/alsopw, NOPASSWD: /opt/zz/again' '#includedir /private/etc/sudoers.d' '@includedir /etc/sudoers.d/' '@include /etc/zz-extra' 'y ALL=(ALL) NOPASSWD: /Applications/Zz\ Tool.app/Contents/MacOS/zz -x, ZZ_CMNDS' | /bin/bash "${fn}")"
 check "nopasswd: paths once each, tags skipped, comments ignored, aliases and ALL reported" test "${np}" = "path /opt/zz/bin/tool
 path /usr/bin/two
 path /usr/local/zz/run.sh
 skip ALL
 path /opt/zz/uid-spec
 path /opt/zz/nopw
+path /opt/zz/again
+incl /etc/zz-extra
 path /Applications/Zz Tool.app/Contents/MacOS/zz
 skip ZZ_CMNDS"
 check "without root, the NOPASSWD check says it found nothing" has "${B1}" "NOTE: no NOPASSWD command paths found (or sudoers not readable)"
@@ -652,6 +677,26 @@ wc_wheel="$(printf '%s\n' '0 0 40775 /wheel-group-writable' | /bin/bash "${fw}")
 check "wcheck: group write by gid 0 (wheel) is not flagged" test -z "${wc_wheel}"
 wc_none="$(printf '%s\n' 'odd output' | /bin/bash "${fw}")"
 check "wcheck: no parsable stat line is reported, never read as clean" test "${wc_none}" = "!unparsed"
+
+echo "== app path filter"
+fa="${T}/fa.sh"
+{ sed -n '/^f_app_paths() {/,/^}/p' "${script}"; echo "f_app_paths \"\$1\""; } >"${fa}"
+ap="$(printf '%s\n' '            URL: /Applications/Zz One.app' '            URL: (null)' '            URL: /Library/LaunchDaemons/zz.plist' \
+  '            URL: file:///Applications/Zz%20Two.app/' '  Executable Path: /Applications/Zz One.app/Contents/MacOS/one' \
+  '  Executable Path: /usr/libexec/zzsys' '12 : /opt/zz/bin/node ' 'svc|/Library/Zz/Three.app/Contents/MacOS/x|1|2|t|UNUSED' \
+  'svc|com.example.bundle|0|2|t|UNUSED' '            URL: file:///Applications/Bad%0Aname.app/' '            URL: /Applications/../etc/x.app' '            URL: /System/Applications/Zz.app' '  Executable Path: /System/Applications/Zz.app/Contents/MacOS/zz' | /bin/bash "${fa}" 0)"
+check "app paths: .app bundles from BTM, TCC and firewall lines, decoded, deduplicated; system, plist, bundle-id and odd paths dropped" test "${ap}" = "/Applications/Zz One.app
+/Applications/Zz Two.app
+/opt/zz/bin/node
+/Library/Zz/Three.app"
+ap1="$(printf '%s\n' '/opt/zz/run.sh' '/Applications/Zz.app/Contents/MacOS/zz' | /bin/bash "${fa}" 1)"
+check "app paths: launch targets keep only paths inside an .app" test "${ap1}" = "/Applications/Zz.app"
+check "app scan: a TCC-named app outside /Applications is scanned" has "${B2}" "### app: ${T}/extra/Extra.app"
+check "app scan: a firewall entry for a missing app is a stale record" has "${B2}" "STALE: path does not exist (stale record)"
+check "app scan: the stale entry names its path" has "${B2}" "### app: ${T}/gone/Old.app"
+check "app scan: an app already scanned is not scanned twice" test "$(grep -c -F "### app: ${SYS}/Applications/Bar.app" "${B2}")" = "1"
+check "app scan: a launch target inside an .app reaches the app scan as its bundle" has "${B2}" "### app: ${T}/apps2/Inner.app"
+check "app scan: a TCC system binary is not scanned" lacks "${B2}" "### app: /usr/libexec/zzhelper"
 
 echo "== probe output prefix"
 # The block a probe prints for uptime: its output lines (or "(no output)"), minus the exit and verdict lines.
