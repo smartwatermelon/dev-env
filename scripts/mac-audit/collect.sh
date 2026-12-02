@@ -99,6 +99,8 @@ sub() {
 CAP=""
 CAP_RC=0
 CAP_MISSING=0
+# The tool is the indirect object of exec, so perl never hands a single argument with shell metacharacters to a shell.
+EXEC_PL="alarm shift; exec { \$ARGV[0] } @ARGV; print STDERR \"cannot execute: \$!\\n\"; exit 127"
 # capture SECS CMD...: run CMD with stdout+stderr in CAP, status in CAP_RC. 142 = timed out.
 capture() {
   local tmo="$1"
@@ -125,7 +127,7 @@ capture() {
     as_user_capture "${tmo}" "$@"
     return 0
   fi
-  CAP="$("${PERL_BIN}" -e 'alarm shift; exec @ARGV; print STDERR "cannot execute: $!\n"; exit 127' "${tmo}" "$@" 2>&1 </dev/null)"
+  CAP="$("${PERL_BIN}" -e "${EXEC_PL}" "${tmo}" "$@" 2>&1 </dev/null)"
   CAP_RC=$?
   return 0
 }
@@ -149,8 +151,8 @@ as_user_capture() {
       *) tool="" ;;
     esac
   fi
-  if [ -z "${tool}" ] || ! valid_uid "${TU_UID}" || ! valid_uid "${TU_GID}" || [ "${TU_UID}" -lt 500 ]; then
-    CAP="per-user probe refused: no system path for $1, or no valid target uid"
+  if [ -z "${tool}" ] || ! valid_uid "${TU_UID}" || ! valid_uid "${TU_GID}" || [ "${TU_UID}" -lt 500 ] || [ "${TU_GID}" -lt 1 ]; then
+    CAP="per-user probe refused: no system path for $1, or no valid target uid or gid"
     CAP_RC=126
     return 0
   fi
@@ -288,6 +290,7 @@ apply_filter() {
     f_presence) f_presence ;;
     f_authkeys) f_authkeys ;;
     f_envkeys) f_envkeys ;;
+    f_gui_env) f_gui_env ;;
     f_fingerprint) f_fingerprint ;;
     f_args) f_args ;;
     *) cat ;;
@@ -373,7 +376,7 @@ probe() {
   [ "${CAP_RC}" = "0" ] && return 0
   first="${out}"
   case "${filter}" in
-    "" | f_presence | f_authkeys | f_envkeys | f_fingerprint | f_args) ;;
+    "" | f_presence | f_authkeys | f_envkeys | f_gui_env | f_fingerprint | f_args) ;;
     *) first="$(printf '%s\n' "${CAP}" | f_redact)" ;;
   esac
   first="${first%%"${NL}"*}"
@@ -456,6 +459,16 @@ f_presence() { awk 'NF && !/not found|Error/ { found = 1 } END { print (found ? 
 f_envkeys() {
   awk '{ i = index($0, " = "); k = substr($0, 1, i - 1)
     if (i && k !~ /^[ ]*PATH$/) print k " (value not printed)"; else print }'
+}
+# launchctl print gui/UID: "key => value" lines keep the key, not the value. Other lines in an environment block are dropped.
+f_gui_env() {
+  awk '
+    /environment = \{[ \t]*$/ { print; env = 1; next }
+    env && /^[ \t]*\}[ \t]*$/ { print; env = 0; next }
+    { i = index($0, " =\076 ")
+      if (i) print substr($0, 1, i - 1) " =\076 (value not printed)"
+      else if (env) print "(line not printed)"
+      else print }'
 }
 # The comment becomes a stable djb2 hash (8 hex digits), so keys can be told apart without printing the comment.
 f_authkeys() {
@@ -743,7 +756,7 @@ sub "launchd jobs of this process's domain (the system domain when run as root)"
 p launchctl list
 if [ -n "${TU_UID}" ]; then
   sub "launchd gui domain of uid ${TU_UID} (the user's LaunchAgents as loaded)"
-  p launchctl print "gui/${TU_UID}"
+  pf f_gui_env launchctl print "gui/${TU_UID}"
 fi
 
 # f_wcheck: stat lines "uid gid mode name" in; one line per entry a non-root user can change; "!unparsed" if none parsed.
@@ -1115,8 +1128,15 @@ pr "${SSHD_BIN}" -T
 sub "authorized_keys: key type, comment hash and fingerprint; key bodies and comments are never printed"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
-  pf f_authkeys cat -- "${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
-  pf f_fingerprint ssh-keygen -l -f "${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
+  ak="${SCAN_HOMES[${i}]}/.ssh/authorized_keys"
+  if [ -L "${ak}" ] || { [ -e "${ak}" ] && [ ! -f "${ak}" ]; }; then
+    SKIP_WHY="authorized_keys is not a regular file (a symlink or special file); not read"
+    skipped cat -- "${ak}"
+    skipped ssh-keygen -l -f "${ak}"
+  else
+    pf f_authkeys cat -- "${ak}"
+    pf f_fingerprint ssh-keygen -l -f "${ak}"
+  fi
   i=$((i + 1))
 done
 sub "names in ~/.ssh (listing only; private key contents are never read)"

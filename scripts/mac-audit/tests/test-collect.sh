@@ -2,6 +2,13 @@
 # Tests for collect.sh. Hermetic: PATH holds only logging stubs and wrappers around harmless text tools.
 set -uo pipefail
 unset CDPATH
+# EUID-GUARD-BEGIN
+# As root collect.sh sets HARDEN=1 and ignores the BIN stubs, so the real tools would run. Refuse before anything else.
+if [ "${EUID}" = "0" ]; then
+  echo "refusing to run the mac-audit tests as root (EUID 0): the stubs are ignored and real tools would run" >&2
+  exit 1
+fi
+# EUID-GUARD-END
 here="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script="${here}/../collect.sh"
 
@@ -123,7 +130,7 @@ echo "up 1 day"
 EOS
 mkstub dscacheutil <<'EOS'
 case "$*" in
-  "-q user") printf "name: tester\npassword: *\nuid: %s\ngid: %s\ndir: %s\nshell: /bin/zsh\n\n" "${STUB_UID:-${TEST_RUID}}" "${TEST_RGID}" "${HOME}" ;;
+  "-q user") printf "name: tester\npassword: *\nuid: %s\ngid: %s\ndir: %s\nshell: /bin/zsh\n\n" "${STUB_UID:-${TEST_RUID}}" "${STUB_GID:-${TEST_RGID}}" "${HOME}" ;;
   *) printf "name: admin\npassword: *\ngid: 80\nusers: root tester\n" ;;
 esac
 EOS
@@ -203,6 +210,7 @@ EOS
 mkstub launchctl <<'EOS'
 case "$1 $2" in
   "print-disabled system") [ -z "${STUB_PD_FAIL:-}" ] || { echo "boom-pd"; exit 5; }; printf '\tdisabled services = {\n\t\t"com.openssh.sshd" => enabled\n\t\t"com.apple.screensharing" => disabled\n\t\t"com.openssh.sshd-x" => disabled\n\t}\n' ;;
+  "print gui/"*) printf 'gui/501 = {\n\ttype = gui\n\tenvironment = {\n\t\tPATH => /usr/bin\n\t\tHARMLESS_NAME => GUISECRETVAL\n\t\tMULTI => first\n\t\tGUISECRETCONT\n\t}\n\tservices = {\n\t\t0 0 com.t.svc\n\t}\n}\n' ;;
   *system/com.apple.smbd) echo 'Bad request.'; echo 'Could not find service "com.apple.smbd" in domain for system'; exit 113 ;;
   *) echo "state = running" ;;
 esac
@@ -279,7 +287,7 @@ ALLOW="${T}/allow.txt"
 sed "s|__T__|${TRE}|g" >"${ALLOW}" <<'EOA'
 awk~.*
 grep~-E~[^~]*
-perl~-e~alarm shift; exec @ARGV; print STDERR "cannot execute: \$!\\n"; exit 127~[0-9]+(~.*)?
+perl~-e~alarm shift; exec \{ \$ARGV\[0\] \} @ARGV; print STDERR "cannot execute: \$!\\n"; exit 127~[0-9]+(~.*)?
 id~-un
 id~-u
 hostname
@@ -732,10 +740,85 @@ dur=$((SECONDS - base))
 check "prefix: 3000-line probe output stays fast under /bin/bash 3.2 (${dur}s over ${base}s)" test "${dur}" -lt 5
 check "prefix: all 3000 lines carry the prefix" test "$(uptime_block "${T}/pf.txt" | grep -c '^| line ')" = "3000"
 
+echo "== reviewer fixes: gui env values, gid 0, authorized_keys file type, exec form, EUID guard"
+check "gui domain: environment values never printed" bash -c "! grep -qE 'GUISECRETVAL|GUISECRETCONT' '${B1}'"
+check "gui domain: environment key kept, value dropped" has "${B1}" "|         HARMLESS_NAME => (value not printed)"
+check "gui domain: a multi-line value's continuation line is dropped" has "${B1}" "| (line not printed)"
+check "gui domain: non-environment lines stay" has "${B1}" "|     type = gui"
+check "gui domain: the service list stays" has "${B1}" "com.t.svc"
+: >"${LOG}"
+BG="${T}/bg.txt"
+STUB_GID=0 MAC_AUDIT_TEST_DROP=1 run "${BG}" --offline
+check "gid 0 target: the per-user probe is refused" has "${BG}" "per-user probe refused"
+check "gid 0 target: the tool never ran" lacks "${BG}" "| stub-bioutil -r STUB_LOG"
+check "gid 0 target: the tool was never logged as dropped" lacks "${LOG}" "~0~${HOMEDIR}~${BIN}/bioutil~-r"
+check "exec of the tool is the indirect-object form in both paths" bash -c "grep -c 'exec { .\$ARGV\[0\] } @ARGV' '${script}' | grep -qx 2 && ! grep -q 'exec @ARGV' '${script}'"
+# authorized_keys: a symlink or a non-regular file is skipped, never read.
+AK="${HOMEDIR}/.ssh/authorized_keys"
+mv "${AK}" "${T}/ak.real"
+ln -s "${T}/ak.real" "${AK}"
+: >"${LOG}"
+BL="${T}/bl.txt"
+run "${BL}" --offline
+check "authorized_keys symlink: skipped with a reason" has "${BL}" "SKIPPED: authorized_keys is not a regular file"
+check "authorized_keys symlink: cat never ran on it" lacks "${LOG}" "cat~--~${HOMEDIR}/.ssh/authorized_keys"
+check "authorized_keys symlink: ssh-keygen never ran on it" lacks "${LOG}" "ssh-keygen~-l~-f~${HOMEDIR}/.ssh/authorized_keys"
+rm "${AK}"
+mkdir "${AK}"
+: >"${LOG}"
+run "${BL}" --offline
+check "authorized_keys directory: skipped with a reason" has "${BL}" "SKIPPED: authorized_keys is not a regular file"
+check "authorized_keys directory: cat never ran on it" lacks "${LOG}" "cat~--~${HOMEDIR}/.ssh/authorized_keys"
+rmdir "${AK}"
+mv "${T}/ak.real" "${AK}"
+: >"${LOG}"
+run "${BL}" --offline
+check "authorized_keys regular file: still read" has "${LOG}" "cat~--~${HOMEDIR}/.ssh/authorized_keys"
+# The EUID guard: run the guard block of each entry script with EUID replaced by 0; it must refuse.
+for guarded in "${here}/run-tests.sh" "${here}/test-collect.sh"; do
+  sed -n '/^# EUID-GUARD-BEGIN$/,/^# EUID-GUARD-END$/p' "${guarded}" | sed "s/\${EUID}/0/" >"${T}/guard.sh"
+  check "EUID guard is present in ${guarded##*/}" test -s "${T}/guard.sh"
+  guard_out="$(/bin/bash "${T}/guard.sh" 2>&1)"
+  guard_rc=$?
+  check "EUID guard in ${guarded##*/} refuses at EUID 0 with a message and a non-zero exit" test "${guard_rc}" != "0" -a -n "${guard_out}"
+  check "EUID guard in ${guarded##*/} comes before the temp dir is made" bash -c "[ \$(grep -n '^# EUID-GUARD-END\$' '${guarded}' | cut -d: -f1) -lt \$(grep -nE '^(T=|for t in)' '${guarded}' | head -1 | cut -d: -f1) ]"
+done
+printf 'if [ "1" = "0" ]; then exit 1; fi\n' >"${T}/guard-ok.sh"
+
 echo "== static safety checks on collect.sh"
 code="${T}/code.txt"
 grep -vE '^[[:space:]]*#' "${script}" >"${code}"
-check "no rm/mv/cp/kill/tccutil/security/eval in command position" bash -c "! grep -nE '(^|[;&|(]|\\\$\\()[[:space:]]*(p|pr|pf)?[[:space:]]*(rm|mv|cp|ln|dd|kill|killall|pkill|tccutil|security|eval|install)[[:space:]]' '${code}'"
+# A forbidden verb is bad in command position or up to four tokens after a probe wrapper. Each bad_* returns 0 on a find.
+WRAP='(p|pr|pf|pu|probe|capture|as_user_capture|"\$\{[a-z_]+\}")'
+VERBS='(rm|mv|cp|ln|dd|kill|killall|pkill|tccutil|security|eval|install)'
+bad_verbs() { grep -qE "(^|[;&|(]|\\\$\\()[[:space:]]*${VERBS}[[:space:]]|(^|[[:space:];&|(])${WRAP}([[:space:]]+[^[:space:]]+){0,4}[[:space:]]+${VERBS}([[:space:]]|\$)" "$1"; }
+bad_launchctl() { grep -oE 'launchctl[[:space:]]+[^[:space:]]+' "$1" | awk '$2 != "|" && $2 !~ /^(print|print-disabled|list)$/ { bad = 1 } END { exit !bad }'; }
+bad_plistbuddy() { grep -E 'PLISTBUDDY_BIN[^|;]* -c ' "$1" | grep -vE -- ' -c "Print ' | grep -q .; }
+bad_crontab() { grep -E 'crontab([[:space:]]+[^[:space:]]+)*[[:space:]]+-[a-zA-Z]*[re]' "$1" | grep -q .; }
+sample="${T}/sample.txt"
+for bad_line in 'rm x' 'p rm x' 'pf f_args rm x' 'pu rm x' 'probe "" 20 rm x' 'capture 5 rm x' 'as_user_capture 5 cp a b' "\"\${fn}\" rm x" 'x; pr kill 1' 'p env mv a b'; do
+  printf '%s\n' "${bad_line}" >"${sample}"
+  check "forbidden-verb check catches: ${bad_line}" bad_verbs "${sample}"
+done
+printf '%s\n' 'p ls -la -- /x' "pf f_args \"\${PLISTBUDDY_BIN}\" -c \"Print :A\" f" 'capture 5 stat -f %u /dev/console' 'probe "" 20 uptime' "\"\${fn}\" sqlite3 -noinit x" >"${sample}"
+clean() { ! "$@"; }
+check "forbidden-verb check passes clean wrapper lines" clean bad_verbs "${sample}"
+printf '%s\n' 'p launchctl bootout system/x' >"${sample}"
+check "launchctl check catches a sample with bootout" bad_launchctl "${sample}"
+printf '%s\n' 'p launchctl kickstart -k system/x' >"${sample}"
+check "launchctl check catches a sample with kickstart" bad_launchctl "${sample}"
+printf '%s\n' "p \"\${PLISTBUDDY_BIN}\" -c \"Set :A b\" \"\${f}\"" >"${sample}"
+check "PlistBuddy check catches a sample with Set" bad_plistbuddy "${sample}"
+printf '%s\n' "pf f_args \"\${PLISTBUDDY_BIN}\" -c \"Delete :A\" \"\${f}\"" >"${sample}"
+check "PlistBuddy check catches a sample with Delete" bad_plistbuddy "${sample}"
+printf '%s\n' 'p crontab -r' >"${sample}"
+check "crontab check catches a sample with -r" bad_crontab "${sample}"
+printf '%s\n' 'p crontab -u root -e' >"${sample}"
+check "crontab check catches a sample with -e" bad_crontab "${sample}"
+check "no rm/mv/cp/kill/tccutil/security/eval/install in command position or after a probe wrapper" clean bad_verbs "${code}"
+check "launchctl only with print, print-disabled or list" clean bad_launchctl "${code}"
+check "PlistBuddy -c only with Print" clean bad_plistbuddy "${code}"
+check "crontab never with -r or -e" clean bad_crontab "${code}"
 check "no kill, tee, mktemp, mkfifo, chmod, chown, touch in any form" bash -c "! grep -nwE 'kill|killall|pkill|tccutil|tee|mktemp|mkfifo|chmod|chown|touch' '${code}'"
 check "no defaults write/delete/import" bash -c "! grep -nE 'defaults[^|]* (write|delete|import|rename)' '${code}'"
 check "no bash -c or sh -c" bash -c "! grep -nE '(bash|sh|zsh) -c' '${code}'"
