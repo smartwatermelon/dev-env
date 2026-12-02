@@ -19,13 +19,14 @@ BIN="${T}/bin"
 SYS="${T}/sys"
 HOMEDIR="${T}/home/tester"
 LOG="${T}/calls.log"
-mkdir -p "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
+mkdir -p "${T}/scripts" "${T}/wwdir" "${BIN}" "${HOMEDIR}/.ssh" "${HOMEDIR}/Applications/Foo.app" "${HOMEDIR}/Library/LaunchAgents" \
   "${SYS}/Applications/Bar.app" "${SYS}/Applications/Phoneish.app" "${SYS}/Library/LaunchDaemons" "${SYS}/etc/pam.d" "${SYS}/etc/ssh" "${SYS}/etc/sudoers.d"
 
 # Per-user probes drop to the target uid; the stubs report the real uid and gid so a drop in the tests is a no-op.
 TEST_RUID="$(id -u)"
 TEST_RGID="$(id -g)"
-export TEST_RUID TEST_RGID
+TEST_T="${T}"
+export TEST_RUID TEST_RGID TEST_T
 pass=0
 fail=0
 ok() {
@@ -75,11 +76,29 @@ EOS
 mkstub bioutil <<'EOS'
 echo "stub-bioutil $* STUB_LOG=${STUB_LOG:-unset} PATH=${PATH} uid=$(/usr/bin/id -u)"
 EOS
+# stat: invented owners and modes; the scripts dir and run.sh belong to uid 501, wwdir is world-writable and sticky.
 mkstub stat <<'EOS'
 case "$*" in
-  "-f %u /dev/console") echo "${TEST_RUID}" ;;
-  *) echo "stub-stat $*" ;;
+  "-f %u /dev/console") echo "${TEST_RUID}"; exit 0 ;;
+  *) ;;
 esac
+seen=0
+for a in "$@"; do
+  if [ "${seen}" = "1" ]; then
+    case "${a}" in
+      "${TEST_T}/scripts" | "${TEST_T}/scripts/"*) echo "501 20 100755 ${a}" ;;
+      "${TEST_T}/wwdir") echo "0 0 41777 ${a}" ;;
+      "${TEST_T}/grpdir") echo "0 80 40775 ${a}" ;;
+      *statfail*) echo "stat: ${a}: stat: No such file or directory" >&2; failed=1 ;;
+      *) echo "0 0 40755 ${a}" ;;
+    esac
+  fi
+  [ "${a}" = "--" ] && seen=1
+done
+exit "${failed:-0}"
+EOS
+mkstub head <<'EOS'
+case "$4" in *.sh) printf '#!' ;; *) printf 'xx' ;; esac
 EOS
 mkstub lsof <<'EOS'
 case "$*" in
@@ -115,6 +134,37 @@ mkstub sshd <<'EOS'
 echo "port 22"
 EOS
 mkstub PlistBuddy <<'EOS'
+case "$3" in
+  *com.t.wrap.plist)
+    case "$2" in
+      "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+      "Print :ProgramArguments:0") echo /bin/bash; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    /bin/bash\n    %s/scripts/run.sh\n    --token\n    WRAPSECRET\n    /no such/inline cmd\n    /zz/tool --token=GLUEDSECRET\n    http://zz.example/x\n}\n' "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.lockf.plist)
+    case "$2" in
+      "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+      "Print :ProgramArguments:0") echo /usr/bin/lockf; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    /usr/bin/lockf\n    -k\n    %s/wwdir/lock\n    %s/bin/tool\n}\n' "${TEST_T}" "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.prog.plist)
+    case "$2" in
+      "Print :Program") echo /bin/zsh; exit 0 ;;
+      "Print :BundleProgram") echo Contents/MacOS/zz; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    zsh\n    %s/statfail/x.sh\n}\n' "${TEST_T}"; exit 0 ;;
+      *) ;;
+    esac ;;
+  *com.t.bare.plist)
+    case "$2" in
+      "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
+      "Print :ProgramArguments:0") echo /bin/sh; exit 0 ;;
+      "Print :ProgramArguments") printf 'Array {\n    /bin/sh\n    -c\n    echo hi\n}\n'; exit 0 ;;
+      *) ;;
+    esac ;;
+  *) ;;
+esac
 case "$2" in
   "Print :Program") echo "Print: Entry, \":Program\", Does Not Exist" >&2; exit 1 ;;
   "Print :ProgramArguments:0") echo /usr/bin/stubprog ;;
@@ -175,6 +225,12 @@ printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE-KEY-BYTES\n' >"${HOMEDIR
 printf 'auth sufficient pam_tid.so\n' >"${SYS}/etc/pam.d/sudo"
 printf -- 'Port 22\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODY1\nPEMBODY2\n-----END OPENSSH PRIVATE KEY-----\nAfterPem yes\n' >"${SYS}/etc/ssh/sshd_config"
 : >"${SYS}/Library/LaunchDaemons/com.t.daemon.plist"
+: >"${SYS}/Library/LaunchDaemons/com.t.wrap.plist"
+: >"${SYS}/Library/LaunchDaemons/com.t.bare.plist"
+: >"${HOMEDIR}/Library/LaunchAgents/com.t.prog.plist"
+: >"${HOMEDIR}/Library/LaunchAgents/com.t.lockf.plist"
+printf '#!/bin/sh\n' >"${T}/scripts/run.sh"
+: >"${T}/wwdir/lock"
 : >"${HOMEDIR}/Library/LaunchAgents/com.t.agent.plist"
 : >"${HOMEDIR}/Library/LaunchAgents/forge
 ## end
@@ -226,8 +282,10 @@ stat~-f~%u~/dev/console
 perl~-e~my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/tester~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
 launchctl~list
 launchctl~print~system/com\.(openssh\.sshd|apple\.(screensharing|smbd|RemoteDesktop\.PrivilegedHelper))
-PlistBuddy~-c~Print :(Label|Program|ProgramArguments:0|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
-codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app|/usr/bin/stubprog)
+PlistBuddy~-c~Print :(Label|Program|BundleProgram|ProgramArguments:0|ProgramArguments|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
+stat~-f~%u %g %p %N~--(~/[^~]*)+
+head~-c~2~--~__T__/[^~]*
+codesign~-dv~--verbose=2~--~(__T__/[^~]*\.app|/usr/bin/stubprog|__T__/wwdir/lock|__T__/bin/tool|__T__/statfail/x\.sh)
 spctl~--status
 spctl~--assess~--no-cache~-vv~--~__T__/[^~]*\.app
 ls~-la~--(~__T__/[^~]*)+
@@ -310,7 +368,30 @@ check "failed presence probe never prints the value, even in its verdict" lacks 
 check "PEM block body never printed" lacks "${B1}" "PEMBODY"
 check "PEM block replaced by a marker" has "${B1}" "[REDACTED: PEM block]"
 check "line after a PEM block is kept" has "${B1}" "| AfterPem yes"
-check "plist arguments after index 0 never read or printed" lacks "${B1}" "ARGSECRET"
+check "plist arguments after index 0 never read or printed (not a wrapper)" lacks "${B1}" "ARGSECRET"
+check "wrapper: all arguments are shown" has "${B1}" "|     ${T}/scripts/run.sh"
+check "wrapper: a secret in its arguments is still masked" lacks "${B1}" "WRAPSECRET"
+check "wrapper: a glued --token=VALUE never reaches a NOTE line" lacks "${B1}" "GLUEDSECRET"
+check "wrapper: a URL argument is not treated as a path" lacks "${B1}" "codesign -dv --verbose=2 -- http"
+check "wrapper: the masked value keeps its place" has "${B1}" "|     [REDACTED: value after a secret-named flag]"
+check "wrapper: is named, not signed" has "${B1}" "NOTE: /bin/bash is an interpreter or wrapper"
+check "wrapper: the wrapper binary is not codesigned" lacks "${B1}" "codesign -dv --verbose=2 -- /bin/bash"
+check "wrapper: the wrapper binary itself is write-checked" has "${B1}" "\$ stat -f %u\\ %g\\ %p\\ %N -- /bin/bash /bin /"
+check "wrapper: the script target gets a write check of each parent" has "${B1}" "\$ stat -f %u\\ %g\\ %p\\ %N -- ${T}/scripts/run.sh ${T}/scripts "
+check "wrapper in a LaunchDaemon: user-owned script is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts/run.sh (owner uid 501)"
+check "wrapper in a LaunchDaemon: user-owned parent is a FINDING" has "${B1}" "FINDING: writable by non-root: ${T}/scripts (owner uid 501)"
+check "script target: no unsigned FINDING, a script NOTE instead" has "${B1}" "NOTE: script: scripts carry no code signature"
+check "script target never codesigned" lacks "${LOG}" "codesign~-dv~--verbose=2~--~${T}/scripts/run.sh"
+check "wrapper: an argument with spaces that is not a path is a NOTE" has "${B1}" "NOTE: argument is not an existing path (maybe an inline command): /no such/inline cmd"
+check "lockf: lock file and command both checked; sticky world-writable dir is a NOTE in an agent" has "${B1}" "NOTE: writable by non-root: ${T}/wwdir (anyone can write (sticky))"
+check "lockf: the command after the lock file is codesigned" has "${LOG}" "codesign~-dv~--verbose=2~--~${T}/bin/tool"
+check "sh -c with no path: target not determined" has "${B1}" "NOTE: no absolute path among the arguments; the real target is not determined"
+check "a root-owned chain reports no write access" has "${B1}" "WRITE CHECK: no non-root write access found"
+check "BundleProgram is read" has "${LOG}" "PlistBuddy~-c~Print :BundleProgram~"
+check "BundleProgram set: a note says it is not checked" has "${B1}" "NOTE: BundleProgram is relative to its app bundle"
+check "Program set, argv[0] a bare name: the path at index 1 is still checked" has "${B1}" "-- ${T}/statfail/x.sh ${T}/statfail "
+check "a failed stat never gives the clean write-check line" has "${B1}" "WRITE CHECK: incomplete: stat exit 1"
+check "a failed stat: no clean line right after it" test "$(grep -A3 -F -- "-- ${T}/statfail/x.sh" "${B1}" | grep -c 'no non-root write access')" = "0"
 check "plist environment values never printed" bash -c "! grep -qE 'ENVSECRET|ENVPLAIN' '${B1}'"
 check "plist environment keys shown" hasre "${B1}" "^\|  *API_TOKEN \(value not printed\)$"
 check "plist environment PATH value shown (load-path risk)" has "${B1}" "PATH = /usr/bin:/ZZpathdir/bin"
@@ -528,6 +609,49 @@ check "redact: PEM block dropped, neighbours kept" test "$(redact "${pem}")" = "
 b"
 pem2="$(printf -- '-----BEGIN EC PRIVATE KEY-----\nNOEND1\nNOEND2')"
 check "redact: unterminated PEM drops the rest" test "$(redact "${pem2}")" = "[REDACTED: PEM block]"
+
+echo "== NOPASSWD path filter"
+fn="${T}/fn.sh"
+{ sed -n '/^f_nopasswd() {/,/^}/p' "${script}"; echo f_nopasswd; } >"${fn}"
+np="$(printf '%s\n' '# x ALL=(ALL) NOPASSWD: /usr/bin/commented' 'u ALL=(ALL) NOPASSWD: /opt/zz/bin/tool, /usr/bin/two --flag' \
+  '%g ALL = (root) NOPASSWD: SETENV: /usr/local/zz/run.sh arg' 'v ALL=(ALL) ALL' 'w ALL=(ALL) NOPASSWD: ALL' 'x ALL=(ALL) NOPASSWD: /opt/zz/bin/tool' '#599 ALL=(ALL) NOPASSWD: /opt/zz/uid-spec' 'm ALL=(ALL) NOPASSWD: /opt/zz/nopw, PASSWD: /opt/zz/needspw, /opt/zz/alsopw' 'y ALL=(ALL) NOPASSWD: /Applications/Zz\ Tool.app/Contents/MacOS/zz -x, ZZ_CMNDS' | /bin/bash "${fn}")"
+check "nopasswd: paths once each, tags skipped, comments ignored, aliases and ALL reported" test "${np}" = "path /opt/zz/bin/tool
+path /usr/bin/two
+path /usr/local/zz/run.sh
+skip ALL
+path /opt/zz/uid-spec
+path /opt/zz/nopw
+path /Applications/Zz Tool.app/Contents/MacOS/zz
+skip ZZ_CMNDS"
+check "without root, the NOPASSWD check says it found nothing" has "${B1}" "NOTE: no NOPASSWD command paths found (or sudoers not readable)"
+
+echo "== argument filter"
+fg="${T}/fg.sh"
+{ sed -n '/^f_args() {/,/^}/p' "${script}"; echo f_args; } >"${fg}"
+ag="$(printf '%s\n' 'Array {' '    /bin/bash' '    -p' '    /x/run.sh' '    --token' '    /x/tokfile' '    --api-key' '    ZZS3' '    --pass' '}' | /bin/bash "${fg}")"
+check "args: -p is not a secret flag; any value after a secret flag is masked, path or not; a closing brace is never masked" test "${ag}" = "Array {
+    /bin/bash
+    -p
+    /x/run.sh
+    --token
+    [REDACTED: value after a secret-named flag]
+    --api-key
+    [REDACTED: value after a secret-named flag]
+    --pass
+}"
+
+echo "== write-check filter"
+fw="${T}/fw.sh"
+{ sed -n '/^f_wcheck() {/,/^}/p' "${script}"; echo f_wcheck; } >"${fw}"
+wc_out="$(printf '%s\n' '0 0 100755 /a/root-file' '0 80 40775 /a/group dir' '0 0 41777 /tmp' '501 20 100644 /a/user file' '0 0 40777 /ww' 'stat: /gone: No such file' | /bin/bash "${fw}")"
+check "wcheck: root-owned 755 is fine; group, sticky, owner and world cases flagged" test "${wc_out}" = "/a/group dir (group gid 80 can write)
+/tmp (anyone can write (sticky))
+/a/user file (owner uid 501)
+/ww (anyone can write)"
+wc_wheel="$(printf '%s\n' '0 0 40775 /wheel-group-writable' | /bin/bash "${fw}")"
+check "wcheck: group write by gid 0 (wheel) is not flagged" test -z "${wc_wheel}"
+wc_none="$(printf '%s\n' 'odd output' | /bin/bash "${fw}")"
+check "wcheck: no parsable stat line is reported, never read as clean" test "${wc_none}" = "!unparsed"
 
 echo "== probe output prefix"
 # The block a probe prints for uptime: its output lines (or "(no output)"), minus the exit and verdict lines.

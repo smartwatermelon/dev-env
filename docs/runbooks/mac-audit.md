@@ -72,6 +72,19 @@ When a probe does not succeed, it adds one verdict line:
 - `NO MATCH: ...`, `SKIPPED: ...`, `SKIPPED AS ROOT: run by hand without sudo`.
 - `CHECK BY HAND: ...`: no proven way to read it.
 
+## Launch items and NOPASSWD commands
+
+For each LaunchDaemon and LaunchAgent plist the script prints `Label`, `Program`, `BundleProgram`, `ProgramArguments:0`, `RunAtLoad`, `KeepAlive` and the environment keys. Then it checks the program:
+
+- **A plain program** gets a write check, then `codesign -dv`.
+- **An interpreter or wrapper** (`bash`, `sh`, `zsh` and other shells, `lockf`, `open`, `env`, `osascript`, `python*`, `perl*`, `ruby`, `node`, `caffeinate`, `nohup`, `arch`, `nice`, `xargs`, `timeout`, `time`, `sudo`, `su`, `taskpolicy`, `sandbox-exec`, `xcrun`, `script`, `launchctl`, `chroot`) gets the write check but is not signed. The script prints the whole `ProgramArguments` array instead. An element that follows a flag named like a secret (`--token`, `--password`, `--api-key` and the like) prints as `[REDACTED: value after a secret-named flag]`, even when it looks like a path. The arguments pass the redaction filter before they are parsed, so `--token=VALUE` inside one element is masked too. Element 0 is argv[0] and is skipped. Every later element that is an absolute path gets the same checks as a plain program, so for `lockf` both the lock file and the command are checked. An element with spaces that is not an existing path is noted as a possible inline command. If no element is a path, the bundle says the real target is not determined.
+- **A script** (its first two bytes are `#!`, read with `head -c 2`) is not passed to `codesign`: scripts carry no signature. The bundle prints a `NOTE: script` line instead of an "unsigned" finding.
+- **The write check** runs one `stat -f '%u %g %p %N' --` on the path and each parent directory up to `/`. An entry is reported when a non-root user can change it: its owner is not root, or it is group-writable by a group other than gid 0, or anyone can write it. Each such entry prints as `FINDING: writable by non-root: ...` for a LaunchDaemon (that code runs as root) and as `NOTE: ...` for a LaunchAgent. A clean chain prints `WRITE CHECK: no non-root write access found`. If `stat` fails (a missing path, a timeout), the bundle prints `WRITE CHECK: incomplete` and never the clean line. So does a run where no `stat` line could be parsed. The check does not read ACLs and does not follow symlinks. Both are unverified gaps.
+
+As root, each command path in a `NOPASSWD:` sudoers entry (tags such as `SETENV:` are skipped; a later `PASSWD:` tag ends the list) gets the same write check, always as `FINDING`. A space escaped with a backslash in a path is kept. An entry that is not a path (a `Cmnd_Alias` name or `ALL`) gets a `NOTE` saying it was not checked.
+
+`BundleProgram` is printed with a `NOTE` that it is not checked here: it is relative to its app bundle.
+
 ## What it never does
 
 - Opens, creates, truncates, chmods or chowns a file. It has no output redirection except to stderr and `/dev/null`, and no heredoc (bash 3.2 backs a heredoc with a temp file). The tests take a snapshot of their temp dir before and after a run, and check that nothing changed.
@@ -80,7 +93,7 @@ When a probe does not succeed, it adds one verdict line:
 - Writes the Gatekeeper cache (`spctl --no-cache`) or rescans the update catalog (`softwareupdate --no-scan`). `--` goes before paths for `codesign`, `spctl`, `ls`, `cat`, `grep` and `sqlite3`. `PlistBuddy` rejects `--` (it reads it as a file name), so it gets an absolute path from a glob instead.
 - Prints secrets:
   - `authorized_keys` shows the key type, whether the line has options, and `comment=hash:<8 hex digits>`: a djb2 hash of the comment, stable across runs, so keys can be told apart without printing the comment. `ssh-keygen -l -f` adds each key's bits, fingerprint and type; its comment is dropped. `~/.ssh` is listed by name only.
-  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, except for an interpreter or wrapper (see "Launch items"). `EnvironmentVariables` shows keys only, except `PATH`, whose value is printed because a user-writable entry is a load-path risk.
+  - LaunchAgent and LaunchDaemon plists show `ProgramArguments` index 0 only, except for an interpreter or wrapper (see "Launch items and NOPASSWD commands"). `EnvironmentVariables` shows keys only, except `PATH`, whose value is printed because a user-writable entry is a load-path risk.
   - Every probe's output, crontab lines included, passes a redaction filter. The filter drops whole PEM blocks, from `BEGIN` to `END`. It also replaces these values with `[REDACTED]`: the value after a key named like password, passphrase, psk, token, secret, key, auth, bearer, credential or pass (followed by `=` or `:`), an `Authorization:` header, a `--flag VALUE` or `--flag=VALUE` for those names, and URL userinfo (`://user:pass@`). Plain values (`0`, `1`, `yes`, `no`, `true`, `false`, `*`) are kept, and so is a lone `(` or `{`, which opens a plist array or dict (so `AutoInstallProductKeys = (` is not masked). An `sshd -T` `PerSourcePenalties` line is exempt from the key rule (`noauth:` is a counter).
   - Also masked as `[REDACTED]`, with the label, the key type and the line kept (the audit needs to know a key or signature exists, not whose):
     - The Mac's serial number, Hardware UUID, Provisioning UDID and ECID (`Unique Chip ID (ECID)` in `bputil -d`).
@@ -123,6 +136,8 @@ Each of these prints `NOT DETERMINED` when it finds nothing, because the key or 
 | launch-items | `launchctl print-disabled system`, `... gui/<uid>`, `launchctl list`, `launchctl print gui/<uid>` | no (denied here) |
 | host header | `stat -f %u /dev/console` (console owner uid) | no (new) |
 | launch-items | `ls -la` of the three LaunchDaemons/Agents dirs, `PlistBuddy -c "Print :Label/Program/ProgramArguments:0/RunAtLoad/KeepAlive/EnvironmentVariables"` (environment keys only), `codesign -dv --verbose=2 -- <program>` | yes |
+| launch-items | `PlistBuddy -c "Print :BundleProgram"`, `PlistBuddy -c "Print :ProgramArguments"` (wrappers only), `stat -f '%u %g %p %N' -- <path and parents>`, `head -c 2 -- <target>` | no (new; `stat -f` and `head -c` are read-only per their man pages) |
+| sudo-ssh | write check (`stat`) of each `NOPASSWD:` command path | no (new; needs root to read sudoers) |
 | launch-items | `crontab -l`, `crontab -l -u root` and `crontab -l -u <user>` (root), `ls -la /var/at/tabs` (root), `/etc/crontab`, `/etc/periodic/*`, loginwindow `LoginHook`/`LogoutHook` | partly (crontab denied here; hooks yes; `/var/at/tabs` needs root) |
 | extensions-profiles | `systemextensionsctl list`, `kmutil showloaded --no-kernel-components --list-only`, `profiles list` | no (denied here) |
 | extensions-profiles | `scutil --nc list`, `networksetup -listallnetworkservices` | yes (names only) |

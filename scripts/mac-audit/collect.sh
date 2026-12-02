@@ -289,6 +289,7 @@ apply_filter() {
     f_authkeys) f_authkeys ;;
     f_envkeys) f_envkeys ;;
     f_fingerprint) f_fingerprint ;;
+    f_args) f_args ;;
     *) cat ;;
   esac
 }
@@ -372,7 +373,7 @@ probe() {
   [ "${CAP_RC}" = "0" ] && return 0
   first="${out}"
   case "${filter}" in
-    "" | f_presence | f_authkeys | f_envkeys | f_fingerprint) ;;
+    "" | f_presence | f_authkeys | f_envkeys | f_fingerprint | f_args) ;;
     *) first="$(printf '%s\n' "${CAP}" | f_redact)" ;;
   esac
   first="${first%%"${NL}"*}"
@@ -400,6 +401,8 @@ pr() {
     emit "\$ $(shown_cmd "$@")"
     emit "# exit: n/a"
     emit "NOT READABLE (needs root)"
+    CAP=""
+    CAP_RC=126
   fi
 }
 byhand() {
@@ -465,6 +468,33 @@ f_authkeys() {
       for (i = 1; i <= length(c); i++) h = (h * 33 + ord[substr(c, i, 1)]) % 4294967296
       printf "type=%s comment=%s options=%s\n", $t, (c == "" ? "-" : sprintf("hash:%08x", h)), (1 < t ? "yes (not printed)" : "no")
     }'
+}
+# f_args: PlistBuddy array lines; the element after a flag named like a secret (--token, ...) is masked, path or not.
+f_args() {
+  awk '
+    { e = $0; sub(/^[ ]+/, "", e)
+      if (hide && e != "}") { print "    [REDACTED: value after a secret-named flag]"; hide = 0; next }
+      hide = (tolower(e) ~ /^--?[a-z0-9_-]*(password|passphrase|psk|token|secret|key|auth|bearer|credential|pass)[a-z0-9_-]*$/)
+      print }'
+}
+# f_nopasswd: sudoers text in; "path P" per NOPASSWD command path, "skip X" per entry that is not a path (alias, ALL).
+f_nopasswd() {
+  awk '
+    /^[ \t]*#([^0-9]|$)/ { next }
+    { i = index($0, "NOPASSWD:"); if (!i) next
+      n = split(substr($0, i + 9), c, ",")
+      for (k = 1; k <= n; k++) {
+        x = c[k]
+        sub(/^[ \t]+/, "", x)
+        stop = 0
+        while (match(x, /^[A-Z_]+:[ \t]*/)) { if (substr(x, 1, 7) == "PASSWD:") stop = 1; x = substr(x, RLENGTH + 1) }
+        if (stop) break
+        gsub(/\\ /, "\003", x)
+        split(x, w, /[ \t]/)
+        gsub(/\003/, " ", w[1])
+        if (w[1] ~ /[[:cntrl:]]/ || w[1] == "" || seen[w[1]]++) continue
+        print ((w[1] ~ /^\//) ? "path " : "skip ") w[1]
+      } }'
 }
 # ssh-keygen -l: bits, fingerprint and key type only; the comment (field 3 up to the last) is dropped.
 f_fingerprint() { awk 'NF { if ($2 ~ /^(SHA256|MD5):/) print $1 " " $2 " " $NF; else print "unparsed line (not printed)" }'; }
@@ -678,14 +708,92 @@ if [ -n "${TU_UID}" ]; then
   p launchctl print "gui/${TU_UID}"
 fi
 
-# plist_summary FILE: Label, Program, ProgramArguments index 0, RunAtLoad, KeepAlive, env keys, and its signature.
+# f_wcheck: stat lines "uid gid mode name" in; one line per entry a non-root user can change; "!unparsed" if none parsed.
+f_wcheck() {
+  awk '
+    $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-7]+$/ { next }
+    { np++; m = substr($3, length($3) - 3); why = ""
+      if ($1 != 0) why = "owner uid " $1
+      if (index("2367", substr(m, 3, 1)) && $2 != 0) why = why (why == "" ? "" : ", ") "group gid " $2 " can write"
+      if (index("2367", substr(m, 4, 1))) why = why (why == "" ? "" : ", ") "anyone can write" (index("1357", substr(m, 1, 1)) ? " (sticky)" : "")
+      if (why == "") next
+      n = $0
+      sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", n)
+      gsub(/[[:cntrl:]]/, "?", n)
+      print n " (" why ")" }
+    END { if (!np) print "!unparsed" }'
+}
+# wcheck TAG PATH: stat PATH and each parent directory; TAG (FINDING or NOTE) leads each line a non-root user can change.
+wcheck() {
+  local tag="$1" t="$2" d out line
+  local -a chain
+  case "${t}" in
+    */../* | */./* | */.. | */.)
+      emit "NOTE: path has . or .. parts; write check skipped"
+      return 0
+      ;;
+    /*) ;;
+    *) return 0 ;;
+  esac
+  d="${t}"
+  chain=()
+  while [ -n "${d}" ]; do
+    chain[${#chain[@]}]="${d}"
+    d="${d%/*}"
+  done
+  chain[${#chain[@]}]=/
+  probe "" "${TIMEOUT}" stat -f '%u %g %p %N' -- "${chain[@]}"
+  [ "${PLAN_ONLY}" = "1" ] && return 0
+  out="$(printf '%s\n' "${CAP}" | f_wcheck)"
+  [ "${CAP_RC}" = "0" ] || emit "WRITE CHECK: incomplete: stat exit ${CAP_RC}, so any line below covers only the entries it read"
+  if [ "${out}" = "!unparsed" ]; then
+    [ "${CAP_RC}" = "0" ] && emit "WRITE CHECK: incomplete: no stat line could be parsed"
+    return 0
+  fi
+  if [ -z "${out}" ]; then
+    [ "${CAP_RC}" = "0" ] && emit "WRITE CHECK: no non-root write access found on the path or its parent directories (ACLs not read; symlinks not followed)"
+    return 0
+  fi
+  set -f
+  IFS="${NL}"
+  for line in ${out}; do
+    emit "${tag}: writable by non-root: ${line}"
+  done
+  unset IFS
+  set +f
+}
+# target_check TAG PATH: write check, then a script note or a code signature check.
+target_check() {
+  local tag="$1" t="$2"
+  wcheck "${tag}" "${t}"
+  LAUNCH_PATHS="${LAUNCH_PATHS}${t}${NL}"
+  if [ -f "${t}" ]; then
+    capture "${TIMEOUT}" head -c 2 -- "${t}"
+    if [ "${CAP_RC}" = "0" ] && [ "${CAP}" = "#!" ]; then
+      emit "NOTE: script: scripts carry no code signature, so codesign is not run; see the write check above"
+      return 0
+    fi
+  fi
+  probe f_codesign "${APP_TIMEOUT}" codesign -dv --verbose=2 -- "${t}"
+}
+# Program paths that only start another program; their arguments name the real target.
+is_wrapper() {
+  case "${1##*/}" in
+    bash | sh | zsh | dash | ksh | csh | tcsh | lockf | open | env | osascript | python | python[0-9]* | perl | perl[0-9]* | ruby | node) return 0 ;;
+    caffeinate | nohup | arch | nice | xargs | timeout | time | sudo | su | taskpolicy | sandbox-exec | xcrun | script | launchctl | chroot) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# plist_summary FILE: Label, Program, BundleProgram, ProgramArguments:0, RunAtLoad, KeepAlive, env keys, then the target.
 plist_summary() {
-  local f="$1" k prog
+  local f="$1" k prog args a n=0 m=0
   sub "plist: ${f}"
-  for k in Label Program ProgramArguments:0 RunAtLoad KeepAlive; do
+  for k in Label Program BundleProgram ProgramArguments:0 RunAtLoad KeepAlive; do
     p "${PLISTBUDDY_BIN}" -c "Print :${k}" "${f}"
   done
   pf f_envkeys "${PLISTBUDDY_BIN}" -c "Print :EnvironmentVariables" "${f}"
+  capture "${TIMEOUT}" "${PLISTBUDDY_BIN}" -c "Print :BundleProgram" "${f}"
+  [ "${CAP_RC}" = "0" ] && emit "NOTE: BundleProgram is relative to its app bundle; it is not write-checked or signed here"
   capture "${TIMEOUT}" "${PLISTBUDDY_BIN}" -c "Print :Program" "${f}"
   prog=""
   if [ "${CAP_RC}" = "0" ]; then
@@ -699,15 +807,57 @@ plist_summary() {
     /*) ;;
     *) prog="" ;;
   esac
-  if [ -n "${prog}" ]; then
-    probe f_codesign "${APP_TIMEOUT}" codesign -dv --verbose=2 -- "${prog}"
-  else
+  if [ -z "${prog}" ]; then
     N_PROBES=$((N_PROBES + 1))
     emit "\$ (codesign skipped: no absolute Program or ProgramArguments:0 in the plist)"
     emit "# exit: n/a"
-    emit "NOT READABLE: no program path to check"
+    emit "NOT READABLE: no program path to check (see BundleProgram above)"
     N_NOTREAD=$((N_NOTREAD + 1))
+    return 0
   fi
+  if ! is_wrapper "${prog}"; then
+    target_check "${PL_TAG}" "${prog}"
+    return 0
+  fi
+  # The wrapper binary itself gets the write check (a user-owned python3 in a daemon runs as root), not codesign.
+  wcheck "${PL_TAG}" "${prog}"
+  esc "${prog}"
+  emit "NOTE: ${ESC} is an interpreter or wrapper: all its arguments are shown, and each path argument is checked instead"
+  pf f_args "${PLISTBUDDY_BIN}" -c "Print :ProgramArguments" "${f}"
+  [ "${CAP_RC}" = "0" ] || return 0
+  # Parse the redacted, filtered list, so no masked value reaches a NOTE line or a path.
+  args="$(printf '%s\n' "${CAP}" | f_redact)"
+  args="$(printf '%s\n' "${args}" | f_args)"
+  set -f
+  IFS="${NL}"
+  for a in ${args}; do
+    unset IFS
+    a="${a#    }"
+    case "${a}" in
+      "Array {" | "}") ;;
+      *)
+        n=$((n + 1))
+        # Index 0 is argv[0] (the wrapper or its name); only later elements can name the target.
+        [ "${n}" = "1" ] && continue
+        case "${a}" in
+          /*)
+            m=$((m + 1))
+            if [ -e "${a}" ] || [ "${a}" = "${a#* }" ]; then
+              target_check "${PL_TAG}" "${a}"
+            else
+              esc "${a}"
+              emit "NOTE: argument is not an existing path (maybe an inline command): ${ESC}"
+            fi
+            ;;
+          *) ;;
+        esac
+        ;;
+    esac
+    IFS="${NL}"
+  done
+  unset IFS
+  set +f
+  [ "${m}" -gt 0 ] || emit "NOTE: no absolute path among the arguments; the real target is not determined"
 }
 scan_plist_dir() {
   local d="$1" f
@@ -718,7 +868,11 @@ scan_plist_dir() {
     plist_summary "${f}"
   done
 }
+# Root daemons: a target a non-root user can change is a FINDING (code that runs as root). Agents run as a user: NOTE.
+LAUNCH_PATHS=""
+PL_TAG=FINDING
 scan_plist_dir "${SR}/Library/LaunchDaemons"
+PL_TAG=NOTE
 scan_plist_dir "${SR}/Library/LaunchAgents"
 i=0
 while [ "${i}" -lt "${#SCAN_NAMES[@]}" ]; do
@@ -875,11 +1029,31 @@ p AssetCacheManagerUtil status
 section sudo-ssh
 sub "sudoers"
 pr cat -- "${SR}/etc/sudoers"
+SUDO_RAW="${CAP}"
 p ls -la -- "${SR}/etc/sudoers.d"
 for f in "${SR}"/etc/sudoers.d/*; do
   [ -e "${f}" ] || continue
   pr cat -- "${f}"
+  SUDO_RAW="${SUDO_RAW}${NL}${CAP}"
 done
+sub "NOPASSWD commands: write check of each path and its parents (a user who can change one runs it as root)"
+NOPW="$(printf '%s\n' "${SUDO_RAW}" | f_nopasswd)"
+[ -n "${NOPW}" ] || emit "NOTE: no NOPASSWD command paths found (or sudoers not readable)"
+set -f
+IFS="${NL}"
+for f in ${NOPW}; do
+  unset IFS
+  case "${f}" in
+    "path "*) wcheck FINDING "${f#path }" ;;
+    *)
+      esc "${f#skip }"
+      emit "NOTE: NOPASSWD entry is not a path (an alias or ALL), so it is not write-checked: ${ESC}"
+      ;;
+  esac
+  IFS="${NL}"
+done
+unset IFS
+set +f
 sub "PAM for sudo (is pam_tid present)"
 p cat -- "${SR}/etc/pam.d/sudo"
 p cat -- "${SR}/etc/pam.d/sudo_local"
