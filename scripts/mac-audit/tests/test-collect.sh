@@ -309,7 +309,7 @@ sqlite3~-noinit~-safe~-readonly~-header~-separator~\|~-cmd~\.timeout 3000~--~fil
 launchctl~print-disabled~(system|gui/[0-9]+)
 launchctl~print~gui/[0-9]+
 stat~-f~%u~/dev/console
-perl~-e~my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/tester~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
+perl~-e~sub kgroups_only \{ [^~]* my \(\$t, \$u, \$g, \$h\) = [^~]*~[0-9]+~[0-9]+~[0-9]+~__T__/home/tester~__T__/bin/(bioutil~-(r|c)|defaults~-currentHost~read~com\.apple\.Bluetooth~PrefKeyServicesEnabled|sqlite3~-noinit~-safe~-readonly~[^~]*~[^~]*~[^~]*~[^~]*~[^~]*~--~file:__T__/home/tester/Library/Application Support/com\.apple\.TCC/TCC\.db\?mode=ro~SELECT [^~]*)
 launchctl~list
 launchctl~print~system/com\.(openssh\.sshd|apple\.(screensharing|smbd|RemoteDesktop\.PrivilegedHelper))
 PlistBuddy~-c~Print :(Label|Program|BundleProgram|ProgramArguments:0|ProgramArguments|RunAtLoad|KeepAlive|EnvironmentVariables)~__T__/[^~]*\.plist
@@ -709,7 +709,7 @@ check "app scan: a TCC system binary is not scanned" lacks "${B2}" "### app: /us
 echo "== probe output prefix"
 # The block a probe prints for uptime: its output lines (or "(no output)"), minus the exit and verdict lines.
 uptime_block() {
-  awk '/^\$ uptime$/{f=1;next} f&&/^# exit/{next} f&&(/^\| /||/^\(no output\)$/){print;next} f{exit}' "$1"
+  LC_ALL=C awk '/^\$ uptime$/{f=1;next} f&&/^# exit/{next} f&&(/^\| /||/^\(no output\)$/){print;next} f{exit}' "$1"
 }
 mkstub uptime <<'EOS'
 cat "${T_DATA}"
@@ -728,6 +728,20 @@ prefix_case "prefix: backslashes kept" 'a\\\\b \\\\n\\\\t\n' '| a\\\\b \\\\n\\\\
 prefix_case "prefix: percent signs kept" '100%s %d\n' '| 100%s %d\n'
 prefix_case "prefix: leading dashes kept" '-n\n--help\n-e x\n' '| -n\n| --help\n| -e x\n'
 prefix_case "prefix: no trailing newline on the last line" 'a\nb' '| a\n| b\n'
+# macOS awk dies on U+202F (codesign Timestamp lines) and on invalid UTF-8 when the locale is UTF-8; the script must stay in the C locale.
+utf8_case() { # desc, printf format for the stub output, expected block (printf format)
+  local d="$1" fmt="$2" want="$3" got
+  printf '%b' "${fmt}" >"${T}/uptime.data"
+  LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 T_DATA="${T}/uptime.data" run "${T}/pf.txt" --offline
+  got="$(uptime_block "${T}/pf.txt"; echo x)"
+  check "${d}" test "${got}" = "$(printf '%b' "${want}"; echo x)"
+  check "${d}: no awk warning on stderr" bash -c "! grep -qiE 'towc|multibyte|input record number' '${T}/stderr.txt'"
+}
+utf8_case "utf8: U+202F in the second line, later lines kept" \
+  'Timestamp=Dec 1, 2025 at 3:40:12\xe2\x80\xafPM\nInfo.plist entries=20\nTeamIdentifier=Q6L2SF6YDW\n' \
+  '| Timestamp=Dec 1, 2025 at 3:40:12\xe2\x80\xafPM\n| Info.plist entries=20\n| TeamIdentifier=Q6L2SF6YDW\n'
+utf8_case "utf8: invalid bytes in the second line, later lines kept" \
+  'one\nbad \xff\xfe name\nthree\n' '| one\n| bad \xff\xfe name\n| three\n'
 # The whole run takes a few seconds on its own; time it once with a tiny probe and subtract that.
 printf 'one\n' >"${T}/uptime.data"
 SECONDS=0
@@ -835,6 +849,41 @@ check "no sqlite3 immutable" lacks "${code}" "immutable"
 check "spctl assessment never writes the cache" bash -c "! grep -E 'spctl --assess' '${code}' | grep -v -- '--no-cache' | grep -q ."
 check "softwareupdate only lists with --no-scan" bash -c "! grep -E '(p|probe|skipped)[^#]*softwareupdate ' '${code}' | grep -v -- '-l --no-scan' | grep -q ."
 check "script uses /bin/bash 3.2-safe shebang" test "$(head -1 "${script}")" = "#!/bin/bash"
+
+echo "== root group check: the kernel group list, not perl \$)"
+{ grep '^KGROUPS_PL=' "${script}"; echo "printf '%s' \"\${KGROUPS_PL}\""; } >"${T}/kg.sh"
+kg="$(/bin/bash "${T}/kg.sh")"
+check "KGROUPS_PL is defined on one line" test -n "${kg}"
+check "DROP_PL starts with KGROUPS_PL and checks it as root" has "${script}" "DROP_PL=\"\${KGROUPS_PL} my "
+check "the root group check calls kgroups_only" has "${script}" "die \\\"supplementary groups not dropped\\\\n\\\" if \\\$r && !kgroups_only(\\\$g);"
+check "the root group check no longer reads \$)" lacks "${script}" "split(\\\" \\\", \\\$))"
+# syscall 79 is getgroups only on macOS; the Linux CI runner skips the live predicate checks.
+if [ "$(uname -s)" = "Darwin" ] && [ "$(id -G | wc -w)" -gt 1 ]; then
+  check "known bad: a process with several kernel groups is rejected" clean /usr/bin/perl -e "${kg} exit(kgroups_only(\$ARGV[0]) ? 0 : 1)" "${TEST_RGID}"
+  check "known bad: a gid the process does not hold is rejected" clean /usr/bin/perl -e "${kg} exit(kgroups_only(\$ARGV[0]) ? 0 : 1)" 4294967
+fi
+
+echo "== drop diagnostic (root-only, read-only)"
+diag="${here}/drop-diagnostic.sh"
+diag_out="$(SUDO_UID=501 /bin/bash "${diag}" 2>&1)"
+diag_rc=$?
+check "diagnostic refuses to run as non-root" test "${diag_rc}" = "1"
+check "diagnostic says why it refused" bash -c "printf '%s' \"\$1\" | grep -q '^refusing: run as root'" _ "${diag_out}"
+check "diagnostic ran no perl as non-root" bash -c "! printf '%s' \"\$1\" | grep -q 'target uid'" _ "${diag_out}"
+sed -n '/^# DIAG-GUARD-BEGIN$/,/^# DIAG-GUARD-END$/p' "${diag}" | sed "s/\${EUID}/0/" >"${T}/dguard.sh"
+check "diagnostic guard block is present" test -s "${T}/dguard.sh"
+for su in "" abc 0 499 "5 01" 9999999999; do
+  check "diagnostic guard refuses SUDO_UID='${su}'" clean env SUDO_UID="${su}" /bin/bash "${T}/dguard.sh"
+done
+check "diagnostic guard accepts SUDO_UID=501 at EUID 0" env SUDO_UID=501 /bin/bash "${T}/dguard.sh"
+dcode="${T}/dcode.txt"
+grep -vE '^[[:space:]]*#' "${diag}" >"${dcode}"
+check "diagnostic: no forbidden verb" clean bad_verbs "${dcode}"
+check "diagnostic: no exec, system, open, backticks, unlink or kill" bash -c "! grep -nwE 'exec|system|open|sysopen|unlink|kill|rename|mkdir|rmdir' '${dcode}' && ! grep -n '\`' '${dcode}'"
+check "diagnostic: perl never opens a file (no open, print FH or select)" bash -c "! grep -nwE 'open|select|syswrite|FH' '${dcode}'"
+check "diagnostic: shell lines redirect only to stderr" bash -c "! sed '/^PL=\"/,/\"\$/d' '${dcode}' | sed 's/>&2//g' | grep -n '>'"
+check "diagnostic: only /usr/bin/perl and /usr/bin/id are run by path" bash -c "! grep -oE '/(usr/)?s?bin/[a-z]+' '${dcode}' | grep -vxE '/usr/bin/(perl|id)|/bin/bash' | grep -q ."
+check "diagnostic: shebang is /bin/bash" test "$(head -1 "${diag}")" = "#!/bin/bash"
 
 echo "== ${pass} passed, ${fail} failed"
 [ "${fail}" = "0" ]
