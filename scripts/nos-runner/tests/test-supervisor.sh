@@ -1372,6 +1372,10 @@ check_eq "no token: phase kept" drain req phase
 printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
 STUB_LS_FAIL=1 sup once || true
 check "container down: beat renewed" test "$(req beat)" -gt 1
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+NOS_GW='' sup once || true
+check_not "check off: an old request is removed, not renewed" test -e "${REQ}"
+check "check off: logged" grep -q 'gateway check is off (NOS_GW is empty); removing the old rebuild request' "${S}/sup.err"
 
 echo "-- rebuild_never_pages_while_it_can_help"
 reset

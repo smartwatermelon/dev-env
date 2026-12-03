@@ -629,6 +629,12 @@ req_end() {
 # gw_beat: renew beat= on every pass, before any check or the token. The beat means "this supervisor still runs".
 gw_beat() {
   req_load || return 0
+  # Check and rebuild switched off: an old request must not hold the macOS runner on fresh beats.
+  if [[ -z "${NOS_GW}" ]]; then
+    log "gateway check is off (NOS_GW is empty); removing the old rebuild request"
+    req_end
+    return 0
+  fi
   if [[ "${REQ_ID}" =~ ^[0-9]+$ && "${REQ_AT}" =~ ^[0-9]+$ ]]; then req_put "${REQ_PHASE}" "${REQ_AT}"; fi
 }
 # gw_tries: rebuilds started in the last NOS_GW_REPAIR_WINDOW_S (GW_TRIES_FILE holds one epoch per line).
