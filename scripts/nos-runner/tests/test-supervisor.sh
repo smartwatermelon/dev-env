@@ -4,7 +4,8 @@ set -uo pipefail
 unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
-unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S
+unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
+unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -237,6 +238,23 @@ cat >"${BIN}/sleep-stub" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"${S}/sleep.argv"
 STUB
+# ifconfig stub: 192.168.64.1 unless STUB_NO_GW (then a decoy 192.168.64.10 that must not count).
+
+# 192.168.65.1 (macOS gateway) only with STUB_PEER_GW. STUB_IFCONFIG_FAIL makes it fail.
+cat >"${BIN}/ifconfig" <<STUB
+#!/usr/bin/env bash
+echo "ifconfig" >>"${S}/ifconfig.argv"
+[[ -z "\${STUB_IFCONFIG_FAIL:-}" ]] || exit 1
+printf 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\\n\\tinet 127.0.0.1 netmask 0xff000000\\n'
+if [[ -z "\${STUB_NO_GW:-}" ]]; then
+  printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255\\n'
+else
+  printf 'en9: flags=8863<UP> mtu 1500\\n\\tinet 192.168.64.10 netmask 0xffffff00 broadcast 192.168.64.255\\n'
+fi
+if [[ -n "\${STUB_PEER_GW:-}" ]]; then
+  printf 'bridge101: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\\n'
+fi
+STUB
 chmod +x "${BIN}"/*
 
 export PATH="${BIN}:${PATH}"
@@ -244,6 +262,7 @@ export CONTAINER_BIN="${BIN}/container" CURL_BIN="${BIN}/curl" DF_BIN="${BIN}/df
 export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" LAUNCHCTL_BIN="${BIN}/launchctl" SLEEP_BIN="${BIN}/sleep-stub"
 export NOS_STATE_DIR="${S}/state" NOS_PF_OK_FILE="${S}/pf.ok" NOS_DISK_PATH="${S}" NTFY_TOPIC=stubtopic
 export NOS_INTERVAL=60
+export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net"
 
 # reset [VAR_VALUE]: fresh state; pf ok file fresh; the org variable set (default mimolette).
 reset() {
@@ -1221,6 +1240,199 @@ end_pid HUP
 check_not "run removes the obsolete token-alerted mark" test -e "${S}/state/token-alerted"
 check_not "run removes the obsolete subnet-alerted mark" test -e "${S}/state/subnet-alerted"
 check_not "run removes the obsolete variable-write-alerted mark" test -e "${S}/state/variable-write-alerted"
+
+# --- Gateway check and ordered rebuild (incident 2026-12-02).
+REQ="${S}/net/rebuild-request"
+ACK="${S}/net/macos-ack"
+GL="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+L_GATEWAY="NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
+req() { sed -n "s/^$1=//p" "${REQ}" 2>/dev/null; }
+stops() { count '^stop mimolette-' "${S}/container.argv"; }
+# nogw [ENV=VAL...]: one pass with no Linux gateway on any host interface.
+nogw() { env STUB_NO_GW=1 "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true; }
+# ack_released: the macOS supervisor's answer to the current request, beat now.
+ack_released() { printf 'req=%s\nstate=released\nbeat=%s\n' "$(req id)" "$(date +%s)" >"${ACK}"; }
+
+echo "-- gateway_missing_detected: VMs listed and no gateway for NOS_GW_MISS_PASSES passes -> rebuild request"
+reset
+mkdir -p "${S}/state"
+# An attempt older than the 24-hour window does not count.
+echo "$(($(date +%s) - 90000))" >"${S}/state/gw-attempts"
+sup once
+check_eq "detect: two slots up" 2 runs
+nogw
+nogw
+check_not "detect: no request after two passes" test -e "${REQ}"
+check_eq "detect: miss count 2" 2 cat "${S}/state/gw-miss"
+check_eq "detect: nothing stopped yet" 0 stops
+nogw
+check "detect: request written on the third pass" test -e "${REQ}"
+check_eq "detect: phase drain" drain req phase
+check "detect: beat written" grep -qE '^beat=[0-9]{10,}$' "${REQ}"
+check_eq "detect: both Linux VMs stopped" 2 stops
+check_eq "detect: one attempt in the window" 1 count "^$(req id)\$" "${S}/state/gw-attempts"
+check "detect: logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs' "${S}/sup.err"
+check "detect: decoy 192.168.64.10 did not count as the gateway" grep -q 'gateway 192.168.64.1 is on no host interface while Linux VMs run (pass 3 of 3)' "${S}/sup.err"
+check "detect: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "${S}/state/incident"
+check_eq "detect: no push" 0 count . "${S}/ntfy.log"
+check_eq "detect: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
+
+echo "-- ordered_rebuild: waits for the macOS runner, then Linux starts first, then the request ends"
+nogw STUB_PEER_GW=1
+check_eq "order: still drain while the macOS gateway is up and no answer" drain req phase
+check_eq "order: no Linux start while waiting" 2 runs
+check "order: runners deleted during drain" grep -qE '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
+check "order: wait logged" grep -q 'waiting for the macOS runner to end its VM' "${S}/sup.err"
+nogw STUB_PEER_GW=1
+check_eq "order: still no Linux start on the next pass" 2 runs
+ack_released
+nogw STUB_PEER_GW=1
+check_eq "order: phase start after the macOS answer" start req phase
+check_eq "order: the Linux VMs start in that pass" 4 runs
+check "order: logged" grep -q 'Linux VMs stopped and the macOS runner answered released; starting the Linux VMs first' "${S}/sup.err"
+nogw STUB_PEER_GW=1
+check "order: request kept while the gateway is not back" test -e "${REQ}"
+sup once
+check_not "order: request removed once the gateway is back" test -e "${REQ}"
+check "order: logged" grep -q 'gateway 192.168.64.1 is back; the macOS runner may start again' "${S}/sup.err"
+check_not "order: incident ended" test -e "${S}/state/incident"
+check_eq "order: no push for a repaired fault" 0 count . "${S}/ntfy.log"
+check_eq "order: no extra starts" 4 runs
+
+echo "-- ordered_rebuild_peer_gateway_gone: no answer, but no host interface holds 192.168.65.1 -> go on"
+reset
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+nogw
+check_eq "peer gone: phase start" start req phase
+check "peer gone: logged" grep -q 'no host interface holds the macOS gateway 192.168.65.1' "${S}/sup.err"
+check_eq "peer gone: Linux VMs started" 2 runs
+reset
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+printf 'req=1700000000\nstate=released\nbeat=%s\n' "$(($(date +%s) - 600))" >"${ACK}"
+nogw STUB_PEER_GW=1
+check_eq "old answer: an answer older than 120 s does not count" drain req phase
+
+echo "-- ordered_rebuild_waits_for_deregistration: a runner GitHub will not delete blocks the start"
+reset
+sup once
+nogw NOS_GW_MISS_PASSES=1
+nogw STUB_DELETE_BUSY=1
+check_eq "422: still drain" drain req phase
+check "422: logged" grep -q "waiting until slot 1's runner is deleted at GitHub" "${S}/sup.err"
+check_eq "422: no start" 2 runs
+nogw
+check_eq "422: deleted, macOS gateway absent, start" start req phase
+
+echo "-- ordered_rebuild_timeouts: a drain or a start past its limit ends the try and frees the macOS runner"
+reset
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"
+nogw STUB_PEER_GW=1 NOS_GW_DRAIN_MAX_S=50
+check_not "drain limit: request removed" test -e "${REQ}"
+check "drain limit: logged" grep -q 'did not let go within 50 s; this try failed' "${S}/sup.err"
+reset
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=start\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"
+nogw NOS_GW_UP_S=50
+check_not "up limit: request removed" test -e "${REQ}"
+check "up limit: logged" grep -q 'not back 50 s after the Linux start; this try failed' "${S}/sup.err"
+reset
+mkdir -p "${S}/net"
+printf 'garbage\n' >"${REQ}"
+sup once
+check_not "garbled request: removed" test -e "${REQ}"
+
+echo "-- no_false_detection: GitHub down, ifconfig failing, or no VM listed -> no rebuild"
+reset
+sup once
+for _ in 1 2 3 4; do STUB_RUNNER_GET_FAIL=1 STUB_JIT_CODE=503 sup once || true; done
+check_not "outage: gateway present, GitHub failing: no request" test -e "${REQ}"
+check_not "outage: no miss counted" test -e "${S}/state/gw-miss"
+for _ in 1 2 3 4; do STUB_IFCONFIG_FAIL=1 sup once || true; done
+check_not "ifconfig fails: no request" test -e "${REQ}"
+check "ifconfig fails: logged" grep -q 'ifconfig failed; gateway check skipped this pass' "${S}/sup.err"
+reset
+for _ in 1 2 3 4; do nogw STUB_RUN_EXITS=1; done
+check_not "no VM listed: no request" test -e "${REQ}"
+check_not "no VM listed: no miss counted" test -e "${S}/state/gw-miss"
+reset
+for _ in 1 2 3 4; do nogw NOS_GW=''; done
+check_not "NOS_GW empty: check off" test -e "${REQ}"
+check_not "NOS_GW empty: no ifconfig call" test -e "${S}/ifconfig.argv"
+
+echo "-- beat_without_token_or_checks: the request's beat is renewed even when the token or a self-check fails"
+reset
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+STUB_TOKEN_FAIL=1 sup once || true
+check "no token: beat renewed" test "$(req beat)" -gt 1
+check_eq "no token: phase kept" drain req phase
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+STUB_LS_FAIL=1 sup once || true
+check "container down: beat renewed" test "$(req beat)" -gt 1
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+NOS_GW='' sup once || true
+check_not "check off: an old request is removed, not renewed" test -e "${REQ}"
+check "check off: logged" grep -q 'gateway check is off (NOS_GW is empty); removing the old rebuild request' "${S}/sup.err"
+
+echo "-- rebuild_never_pages_while_it_can_help"
+reset
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+nogw STUB_PEER_GW=1
+age_incident 3700
+nogw STUB_PEER_GW=1
+check_eq "no page during a rebuild past the hour" 0 count . "${S}/ntfy.log"
+
+echo "-- attempt_limit_and_single_page: NOS_GW_REPAIR_MAX rebuilds in the window -> give up, one L-GATEWAY page"
+reset
+mkdir -p "${S}/state"
+t_now="$(date +%s)"
+printf '%s\n%s\n' "$((t_now - 7200))" "$((t_now - 3600))" >"${S}/state/gw-attempts"
+sup once
+nogw
+nogw
+nogw
+check_not "limit: no request" test -e "${REQ}"
+check "limit: give-up marker" test -e "${S}/state/gw-gave-up"
+check "limit: logged" grep -q 'still missing after 2 ordered rebuilds in 86400 s; giving up until it is back' "${S}/sup.err"
+check "limit: cause gateway" grep -qx 'cause=gateway' "${S}/state/incident"
+check_eq "limit: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_eq "limit: no page inside the hour" 0 count . "${S}/ntfy.log"
+check "limit: Linux VMs left running" test "$(stops)" -eq 0
+age_incident 3700
+nogw
+check_eq "limit: one page after the hour" 1 count . "${S}/ntfy.log"
+check "limit: L-GATEWAY text" grep -qxF -- "${L_GATEWAY}" "${S}/ntfy.msg"
+check_eq "limit: L-GATEWAY link" "${GL}" cat "${S}/ntfy.click"
+check_eq "limit: priority 4" 4 cat "${S}/ntfy.prio"
+check "limit: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-GATEWAY$' "${S}/sup.err"
+nogw
+before="$(runs)"
+# Slot 1's VM exits; after the give-up its slot is still started again.
+grep -v '^mimolette-1-' "${S}/running" >"${S}/running.tmp" || true
+cat "${S}/running.tmp" >"${S}/running"
+nogw
+check "limit: VMs still started after giving up, so a returning gateway is seen" test "$(runs)" -gt "${before}"
+check_eq "limit: still one page" 1 count . "${S}/ntfy.log"
+check_not "limit: no rebuild after giving up" test -e "${REQ}"
+sup once
+check_not "limit: give-up cleared when the gateway is back" test -e "${S}/state/gw-gave-up"
+check_eq "limit: then L-OK" 2 count . "${S}/ntfy.log"
+check "limit: L-OK text" grep -qxF 'NOS Linux runners: fixed. Runners start again.' "${S}/ntfy.msg"
+
+echo "-- stop_removes_the_rebuild_request"
+reset
+bg_run
+wait_runs 2
+mkdir -p "${S}/net"
+printf 'id=1700000000\nphase=start\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+end_pid TERM
+check_not "stop: request removed on SIGTERM" test -e "${REQ}"
+check "stop: logged" grep -q 'ordered rebuild request removed, so the macOS runner goes on' "${S}/sup.err"
+check "stop: the RM_BIN stub removed it" grep -qF "${REQ}" "${S}/rm.argv"
 
 # --- A8: the supervisor reloads the updater's job when install.sh (run by the updater) leaves the marker.
 UPD_MARK_REL="state/pending/load-com.nightowlstudio.nos-runner-update"

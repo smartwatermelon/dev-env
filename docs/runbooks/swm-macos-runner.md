@@ -302,6 +302,8 @@ The log is `~/Library/Logs/swm-macos-runner.log`. Key lines:
 - `runner ... is up; failing since N min, clock reset`: a runner came up and ended the incident.
 - `reloaded com.smartwatermelon.swm-macos-runner-update because its plist changed` / `updater plist changed but ... is running; reload waits for a later pass`: section 3a.
 - `sweep: removing leftover VM ...`: it deleted a VM an earlier run left. Normal after a stop.
+- `the Linux runners' gateway 192.168.64.1 is on no host interface; waiting up to 600 s ...`, `... did not come within 600 s; starting the macOS VM anyway`,
+  `the Linux runners asked for an ordered network rebuild (request N)`, `network rebuild requested and runner N idle ...`: the start order rule and the rebuild hand-off (section 13).
 - `stopping on SIGTERM`: someone stopped the job.
 
 ## 8. Cleanup of the spike files and the internal image copy
@@ -419,3 +421,42 @@ TART_HOME=/Volumes/extra-vieille/Caches/tart tart list
 The scripts have no cleanup command. They already remove what is theirs to remove: each pass deletes leftover `mimolette-macos-*` VMs,
 and a good image build deletes the older `swm-macos-runner-*` images. What is left is the current runner image, the base image Tart pulled,
 and anything else on the volume. Free space by hand. If you delete the current runner image, the next pass builds it again (about 15 minutes, section 4).
+
+## 13. Start order: the Linux runners' network first
+
+The NOS Linux runners and this runner share MIMOLETTE. macOS gives the first host bridge (`bridge100`) to whichever VM network
+starts first. On 2026-12-02 both networks had no VM for a few seconds and this runner's VM started first. It took `bridge100`,
+and from then on the Linux VMs had no gateway (192.168.64.1) and no DNS. A hand-run rebuild on 2026-12-03 fixed it:
+both pools stopped, the Linux runners started first, then this one. Details and the manual steps:
+`docs/runbooks/nos-runner.md`, section 13.
+
+**The rule.** Just before a Tart VM boots (`tart run` for a job VM, or the image build), the supervisor checks the host's
+interface addresses (`ifconfig`; it does not depend on a bridge name). It boots the VM only when an interface holds
+`SWM_LINUX_GW` (192.168.64.1). If the address does not come within `SWM_LINUX_GW_WAIT_S` (600 s), it boots the VM anyway,
+for example when the Linux supervisor is stopped on purpose. It then writes `~/.local/state/swm-macos-runner/linux-gw-gave-up`
+and does not wait again until it sees the address. The wait never fails the pass. If `ifconfig` fails, it does not wait.
+A value of `SWM_LINUX_GW_WAIT_S` that is not whole seconds is logged and treated as 600, so a typo cannot turn the rule off.
+
+**Turn it off** when the Linux runners no longer run on this machine. Either put this line in `~/.config/nos-runner/env` and run
+`install.sh` (section 3), which writes it into the plist:
+
+```text
+SWM_LINUX_GW_WAIT_S=0
+```
+
+or set `SWM_LINUX_GW_WAIT_S=0` (or an empty `SWM_LINUX_GW`) in `scripts/swm-macos-runner/config.sh` and let the updater install it.
+`install.sh` takes only `SWM_<NAME>_S=<seconds>` lines, so the address can be changed only in `config.sh`.
+The rebuild hand-off below stays on: with no Linux supervisor on this machine, no request is written.
+
+**The rebuild hand-off.** When the Linux supervisor finds its gateway missing, it writes a rebuild request to
+`~/.local/state/runner-net/rebuild-request` and renews its `beat=` every pass. This supervisor then:
+
+- During a job, checks every `SWM_UPDATE_IDLE_CHECK_S` (300 s) and deletes its runner at GitHub. GitHub refuses (HTTP 422)
+  while the runner runs a job, so the job is never cut short; it tries again later. On success it ends the VM, as for an update.
+- Before the next VM boots, answers `state=released` in `~/.local/state/runner-net/macos-ack` and holds until the request is gone.
+  The Linux supervisor removes it once 192.168.64.1 is back, or when its try runs out of time.
+- Ignores a request whose `beat=` is `SWM_NET_STALE_S` (1200 s) old or more, so a crashed Linux supervisor cannot hold this runner.
+  A hold lasts at most `SWM_NET_HOLD_MAX_S` (3600 s). After that the supervisor ignores that request for good
+  (its id is in `~/.local/state/swm-macos-runner/rebuild-capped`): it holds no later VM start and ends no later runner.
+
+While it holds, this runner is offline, so the watchdog may move `SWM_MACOS_RUNNER` to `macos-latest` and back, with no alert.
