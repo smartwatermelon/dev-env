@@ -298,6 +298,8 @@ net_gate() {
     log "SWM_LINUX_GW_WAIT_S='${wait_s}' is not whole seconds; using 600"
     wait_s=600
   fi
+  # Base 10: bash reads 010 as octal and refuses 08.
+  wait_s=$((10#${wait_s}))
   t0="$(now)"
   while running; do
     t="$(now)"

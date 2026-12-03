@@ -55,6 +55,14 @@ question):
   Raise as its own question; do not build silently.
 - A permanent fix for M-HUNG, so the SWM macOS runners never wait for a
   click on MIMOLETTE's screen (Andrew, 2026-12-01).
+- L-GATEWAY (proposed 2026-12-03, not approved): the NOS Linux runners'
+  VMs have no gateway and the automatic ordered rebuild gave up
+  (`nos-runner.md` section 13). Proposed text: "NOS Linux runners: the job
+  VMs have no network gateway on MIMOLETTE, and the automatic rebuild did
+  not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to
+  restart both runners, Linux first." Built to page under A2 (after 1 hour
+  of failure, and only after the give-up); paging at the give-up instead
+  would change A2 and A3.
 
 ## Acceptance tests (replay of 2026-12-01)
 

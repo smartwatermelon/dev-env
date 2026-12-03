@@ -1233,6 +1233,10 @@ reset
 STUB_GW_AFTER=1 SWM_LINUX_GW_WAIT_S=10m sup once
 check "bad value: logged" grep -q "SWM_LINUX_GW_WAIT_S='10m' is not whole seconds; using 600" "${S}/sup.err"
 check_is "bad value: still waited for the gateway" "ifconfig no|ifconfig yes|run|" "$(netorder)"
+reset
+STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=08 sup once
+check_not "leading zero: no arithmetic error" grep -q 'value too great for base' "${S}/sup.err"
+check "leading zero: 08 is 8 s" grep -q 'waiting up to 8 s' "${S}/sup.err"
 
 echo "-- rebuild_idle_runner: a request while the runner idles -> runner DELETEd, VM ended"
 reset

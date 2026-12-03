@@ -769,6 +769,7 @@ gw_rebuild() {
   case "${REQ_PHASE}" in
     drain)
       req_put drain "${REQ_AT}"
+      # A failed try returns 0 on purpose: both runners go on as before it, and the next detection counts toward the limit.
       if ((t - REQ_AT >= NOS_GW_DRAIN_MAX_S)); then
         log "ordered rebuild ${REQ_ID}: the macOS runner did not let go within ${NOS_GW_DRAIN_MAX_S} s; this try failed"
         req_end

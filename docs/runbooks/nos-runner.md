@@ -489,7 +489,8 @@ does not prove that start order is the only factor.
      job), so a job is never cut short. The wait is at most `NOS_GW_DRAIN_MAX_S` (25200 s, over the 6-hour job limit).
   2. `start`: it starts the Linux VMs. When 192.168.64.1 is on a host interface, it deletes the request, and the macOS
      runner starts its VM. The wait is at most `NOS_GW_UP_S` (600 s).
-  A try that runs out of time deletes the request, so the macOS runner goes on. A stopped Linux supervisor deletes the
+  A try that runs out of time deletes the request. Both runners then go on as before the try: the Linux VMs start
+  again in that pass, and if the gateway is still missing, the next detection counts toward the limit. A stopped Linux supervisor deletes the
   request on SIGTERM. If it crashes, the macOS runner ignores a request with no new beat for 1200 s.
 - **Limit.** At most 2 rebuilds in 24 hours (`NOS_GW_REPAIR_MAX`, `NOS_GW_REPAIR_WINDOW_S`; the starts are in
   `~/.local/state/nos-runner/gw-attempts`). When the gateway is missing again after that, the supervisor gives up:
