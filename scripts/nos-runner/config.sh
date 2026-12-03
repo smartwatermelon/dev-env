@@ -32,6 +32,21 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # curl calls cap at 30 s (ntfy 20 s) and container calls at 60 s. A normal shutdown takes a few seconds.
 : "${NOS_STATE_DIR:=${HOME}/.local/state/nos-runner}"
+
+# Gateway check and ordered rebuild (incident 2026-12-02). NOS_GW: the Linux VMs' gateway; empty turns both off.
+
+# NOS_PEER_GW: the macOS runner's gateway on this host; empty means there is no macOS runner to wait for.
+: "${NOS_GW=192.168.64.1}"
+: "${NOS_PEER_GW=192.168.65.1}"
+# Shared with the macOS supervisor (SWM_NET_DIR): this job's rebuild request and the macOS runner's answer.
+: "${NOS_NET_DIR:=${HOME}/.local/state/runner-net}"
+# Passes in a row with a Linux VM listed and no gateway before a rebuild; then at most NOS_GW_REPAIR_MAX rebuilds per window.
+: "${NOS_GW_MISS_PASSES:=3}"
+: "${NOS_GW_REPAIR_MAX:=2}"
+: "${NOS_GW_REPAIR_WINDOW_S:=86400}"
+# Longest wait for the macOS runner to let go (over its 6-hour job limit); longest wait for the gateway after the restart.
+: "${NOS_GW_DRAIN_MAX_S:=25200}"
+: "${NOS_GW_UP_S:=600}"
 : "${NOS_PF_OK_FILE:=/var/run/nos-runner-pf.ok}"
 : "${NOS_DISK_PATH:=${HOME}}"
 : "${NTFY_BASE:=https://ntfy.sh}"

@@ -322,6 +322,11 @@ The pages:
 - **L-START**: any other failure: starts keep failing, or the updater reload keeps failing. Link: section 9.
   "NOS Linux runners: new runners keep failing to start. Jobs move to GitHub-hosted runners. Read the log: tail -n
   100 ~/Library/Logs/nos-runner.log"
+- **L-GATEWAY** (text proposed 2026-12-03, not yet approved): the job VMs have no gateway, and the automatic ordered
+  rebuild gave up (section 13). Link: section 13.
+  "NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs
+  move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
+  Passes while a rebuild can still help count for the 1-hour clock (cause `gw-repair`) but never page.
 - **L-OK**, quiet: the first good pass after a page. "NOS Linux runners: fixed. Runners start again."
 
 **Updater:** LU-STALE after 24 hours with no good pass, and LU-OK after it (section 5).
@@ -388,6 +393,8 @@ Key lines to look for:
   from GitHub, and the next pass with a working `container ls` stops the VM.
 - `no IPv4 address in container ls yet`: a VM has no IP yet. Normal for a few seconds after a start.
 - `ntfy delivery failed`: an alert did not send. Check the topic and the network.
+- `gateway 192.168.64.1 is on no host interface while Linux VMs run (pass N of 3)`, `ordered rebuild …`,
+  `giving up until it is back`: the gateway check and the ordered rebuild (section 13).
 - `updater plist changed: reloading com.nightowlstudio.nos-runner-update`: the supervisor reloads the updater (section 5).
   `cannot reload com.nightowlstudio.nos-runner-update`: that reload failed; the next pass tries again.
 - `git update failed; will retry` (update log): the fetch or the fast-forward failed, so the clone is behind. The updater retries. Both updaters take the lock file `~/.local/state/dev-env-clone.lock` for their git step and wait up to 60 s for each other; `git update failed: the clone lock stayed busy for 60 s` means the other updater held it that long (a lock over 300 s old is broken). If it repeats, run `git -C ~/.local/share/dev-env fetch origin` and `git -C ~/.local/share/dev-env merge --ff-only origin/main` by hand to see the error.
@@ -416,6 +423,9 @@ What is verified, and what is not:
 - The same fault is in the supervisor log on 2026-11-16 and on 2026-11-30. On 2026-11-30 it started at 10:39 and lasted about 25 hours.
 - Not verified: why the service stops answering, and that `container system start` is enough every time.
   If it does not help, there is no tested next step yet. Read the supervisor log (section 9).
+- A different fault looks the same from inside a job (no DNS, no network) while the service still answers: the job VMs
+  have no gateway (section 13). On 2026-12-02 a `container system stop` and `start` brought the Linux VMs back for less
+  than an hour; the next macOS VM replacement broke them again. For that fault, use section 13, not this section.
 
 ## 11. A job VM is on the wrong network
 
@@ -444,3 +454,95 @@ Removing old tags by hand is the only cleanup this runbook names; no command for
 Keep the tag named in `~/.local/libexec/nos-runner/image.tag`: the supervisor runs that one.
 
 When free space is 20 GB or more again, the next pass starts the slots.
+
+## 13. The job VMs have no gateway
+
+The two runner pools on MIMOLETTE each have a VM network: the Linux runners on 192.168.64.0/24 (gateway 192.168.64.1),
+the macOS runner on 192.168.65.0/24 (gateway 192.168.65.1). macOS gives the first host bridge (`bridge100`) to whichever
+network starts first. The healthy layout is Linux on `bridge100` and macOS on `bridge101`.
+
+What happened on 2026-12-02 (incident log `2026-12-02-nos-failover-stuck.md`, kept outside this repo): at 15:34 both networks had no VM for a few seconds, and the macOS VM started first. It took
+`bridge100`. From then on no host interface held 192.168.64.1, so the Linux VMs had no gateway and no DNS. The supervisor
+still saw them as healthy: a VM ran, had a 192.168.64.x address, and its runner was registered. Replacing the Linux VMs
+alone did not repair it.
+
+The repair that worked (by hand, 2026-12-03 08:41 to 08:45 PST, one run): stop both pools' VMs until no `bridge1xx` and no
+`vmenet*` interface is left, start the Linux runners, check that 192.168.64.1 is back, then start the macOS runner. A
+later macOS VM replacement did not break it. No `container system` restart and no MIMOLETTE restart were needed. One run
+does not prove that start order is the only factor.
+
+**What the supervisors do about it.**
+
+- **Prevent.** The macOS supervisor starts no VM until a host interface holds 192.168.64.1, for at most 600 s. See
+  `docs/runbooks/swm-macos-runner.md`, section 13, for the rule and how to turn it off.
+- **Detect.** Each pass, the Linux supervisor reads the host's interface addresses (`ifconfig`). When its VMs are
+  listed and no interface holds `NOS_GW` (192.168.64.1) on 3 passes in a row (`NOS_GW_MISS_PASSES`), the gateway is
+  missing. A GitHub or internet outage does not change the host's addresses, so it never counts. A pass with no Linux VM
+  listed counts neither way.
+- **Repair (ordered rebuild).** The Linux supervisor writes a request to `~/.local/state/runner-net/rebuild-request`
+  (`id=`, `phase=`, `at=`, `beat=`) and stops all its VMs. Every pass renews `beat=`, also one where the token or a
+  self-check fails. Then:
+  1. `drain`: it waits until no `mimolette-*` VM is listed, every slot's runner is deleted at GitHub, and the macOS
+     runner holds no VM. That is true when the macOS supervisor answered `released` in
+     `~/.local/state/runner-net/macos-ack` in the last 120 s, or when no host interface holds 192.168.65.1
+     (`NOS_PEER_GW`). The macOS runner ends its VM only when its runner is idle (GitHub refuses the delete during a
+     job), so a job is never cut short. The wait is at most `NOS_GW_DRAIN_MAX_S` (25200 s, over the 6-hour job limit).
+  2. `start`: it starts the Linux VMs. When 192.168.64.1 is on a host interface, it deletes the request, and the macOS
+     runner starts its VM. The wait is at most `NOS_GW_UP_S` (600 s).
+  A try that runs out of time deletes the request, so the macOS runner goes on. A stopped Linux supervisor deletes the
+  request on SIGTERM. If it crashes, the macOS runner ignores a request with no new beat for 1200 s.
+- **Limit.** At most 2 rebuilds in 24 hours (`NOS_GW_REPAIR_MAX`, `NOS_GW_REPAIR_WINDOW_S`; the starts are in
+  `~/.local/state/nos-runner/gw-attempts`). When the gateway is missing again after that, the supervisor gives up:
+  it writes `~/.local/state/nos-runner/gw-gave-up`, sets `NOS_RUNNER` to `ubuntu-latest` (a hold stays), and keeps
+  starting its VMs as usual, so it sees the gateway when it comes back. The give-up ends by itself then.
+- **Page.** L-GATEWAY (section 8), once, after 1 hour of failed passes and only after the give-up. While a rebuild can
+  still help, nothing pages.
+
+Settings are in `scripts/nos-runner/config.sh`. The Linux supervisor's plist carries no knobs, so change a value there
+and let the updater install it. `NOS_GW=` (empty) turns the check and the rebuild off. `NOS_GW_REPAIR_MAX=0` keeps the
+check but never rebuilds: the first detection gives up and the page follows after 1 hour.
+
+**Page L-GATEWAY: the manual ordered rebuild.** On MIMOLETTE, in a GUI login session:
+
+1. Hold both pools, so no job waits for a runner while it is down:
+
+   ```bash
+   gh variable set NOS_RUNNER --org nightowlstudiollc --body ubuntu-24.04
+   gh variable set SWM_MACOS_RUNNER --org smartwatermelon --visibility all --body macos-26
+   ```
+
+   Agents cannot write org variables: run these in your own terminal. Without the hold, the Linux supervisor's SIGTERM
+   in step 3 sets `NOS_RUNNER` to `ubuntu-latest` (section 5).
+2. Wait until the macOS runner runs no job (the org runners page shows `mimolette-macos` idle). Its bootout ends a job.
+3. Stop both supervisors, macOS first, as on 2026-12-03:
+
+   ```bash
+   launchctl bootout "gui/$(id -u)/com.smartwatermelon.swm-macos-runner"
+   launchctl bootout "gui/$(id -u)/com.nightowlstudio.nos-runner"
+   ```
+
+4. Check that no VM bridge is left. This prints nothing when all are gone (it can take a few seconds):
+
+   ```bash
+   ifconfig | grep -E '^(bridge1[0-9]{2}|vmenet[0-9]+):'
+   ```
+
+5. Start the Linux supervisor alone, wait for its VMs (about 30 s), and check that the gateway is back:
+
+   ```bash
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.nightowlstudio.nos-runner.plist
+   ifconfig | grep 'inet 192.168.64.1 '
+   ```
+
+6. Start the macOS supervisor. Check that 192.168.64.1 is still there and 192.168.65.1 is on a second bridge:
+
+   ```bash
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.smartwatermelon.swm-macos-runner.plist
+   ifconfig | grep -E 'inet 192\.168\.6[45]\.1 '
+   ```
+
+7. Release both holds (section 6 here, and section 6 of `docs/runbooks/swm-macos-runner.md`).
+
+The 2026-12-03 run used `launchctl bootout`, `bootstrap` and `kickstart -k` on these two jobs; the command lines above
+are built from the labels in this runbook, not copied from that run. To let the automatic rebuild try again before
+24 hours pass, delete `~/.local/state/nos-runner/gw-attempts`.

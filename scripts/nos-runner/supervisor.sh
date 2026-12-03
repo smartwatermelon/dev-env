@@ -22,6 +22,8 @@ RM_BIN="${RM_BIN:-rm}"
 JQ_BIN="${JQ_BIN:-$(_default_jq)}"
 LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-launchctl}"
 SLEEP_BIN="${SLEEP_BIN:-sleep}"
+# Read only: the host's interface addresses (the VM gateways).
+IFCONFIG_BIN="${IFCONFIG_BIN:-/sbin/ifconfig}"
 # The only job the supervisor ever reloads. Its own label is never passed to launchctl.
 UPD_LABEL="com.nightowlstudio.nos-runner-update"
 
@@ -47,6 +49,18 @@ START_FAILED=0
 GH_SIDE=0
 RELOAD_FAILED=0
 INCIDENT_FILE="${NOS_STATE_DIR}/incident"
+# Gateway check and ordered rebuild: this job writes NET_REQ (id=, phase=, at=, beat=); the macOS supervisor answers in NET_ACK.
+NET_REQ="${NOS_NET_DIR}/rebuild-request"
+NET_ACK="${NOS_NET_DIR}/macos-ack"
+GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
+GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
+GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
+GW_BAD=0
+GW_WAIT_LOGGED=""
+PEER_WHY=""
+REQ_ID=""
+REQ_PHASE=""
+REQ_AT=""
 STOP=0
 RESTART=0
 SLEEP_PID=""
@@ -571,6 +585,237 @@ tend_slots() {
   done
 }
 
+# --- Gateway check and ordered rebuild (incident 2026-12-02) ---
+
+# macOS gives the host bridge to whichever VM network starts first. The macOS one took it: no NOS_GW, no Linux DNS.
+
+# The proven repair: stop both runners' VMs, start the Linux VMs first, then the macOS VM.
+
+# The signal is the host's own addresses, so a GitHub or internet outage never counts.
+
+# host_has ADDR: 0 when a host interface holds IPv4 ADDR, 1 when none does, 2 when ifconfig fails. Names no interface.
+host_has() {
+  local out
+  out="$("${IFCONFIG_BIN}" 2>/dev/null)" || return 2
+  awk -v a="$1" '$1 == "inet" && $2 == a { f = 1 } END { exit !f }' <<<"${out}"
+}
+
+# req_load: read NET_REQ into REQ_ID, REQ_PHASE (drain | start) and REQ_AT (when the phase began). 1 when there is none.
+req_load() {
+  local k v
+  REQ_ID=""
+  REQ_PHASE=""
+  REQ_AT=""
+  [[ -f "${NET_REQ}" ]] || return 1
+  while IFS='=' read -r k v; do
+    case "${k}" in
+      id) REQ_ID="${v}" ;;
+      phase) REQ_PHASE="${v}" ;;
+      at) REQ_AT="${v}" ;;
+      *) ;;
+    esac
+  done <"${NET_REQ}"
+}
+# req_put PHASE AT: write the request with beat= now. The macOS runner ignores a request whose beat is old (SWM_NET_STALE_S).
+req_put() {
+  REQ_PHASE="$1"
+  REQ_AT="$2"
+  printf 'id=%s\nphase=%s\nat=%s\nbeat=%s\n' "${REQ_ID}" "$1" "$2" "$(now)" >"${NET_REQ}" || log "cannot write ${NET_REQ}"
+}
+req_end() {
+  "${RM_BIN}" -f "${NET_REQ}"
+  GW_WAIT_LOGGED=""
+}
+# gw_beat: renew beat= on every pass, before any check or the token. The beat means "this supervisor still runs".
+gw_beat() {
+  req_load || return 0
+  if [[ "${REQ_ID}" =~ ^[0-9]+$ && "${REQ_AT}" =~ ^[0-9]+$ ]]; then req_put "${REQ_PHASE}" "${REQ_AT}"; fi
+}
+# gw_tries: rebuilds started in the last NOS_GW_REPAIR_WINDOW_S (GW_TRIES_FILE holds one epoch per line).
+gw_tries() {
+  local t
+  t="$(now)"
+  if [[ ! -f "${GW_TRIES_FILE}" ]]; then
+    echo 0
+    return 0
+  fi
+  awk -v t="${t}" -v w="${NOS_GW_REPAIR_WINDOW_S}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_TRIES_FILE}"
+}
+# gw_wait_log MSG: log a rebuild wait once, not on every pass.
+gw_wait_log() {
+  [[ "${GW_WAIT_LOGGED}" != "$1" ]] || return 0
+  GW_WAIT_LOGGED="$1"
+  log "$1"
+}
+# peer_released: the macOS runner holds no VM network: it answered "released" to this request in the last 120 s,
+
+# or no host interface holds its gateway, or no macOS runner is set. It answers every SWM_NET_POLL_S while it holds.
+peer_released() {
+  local k v req="" st="" beat=""
+  if [[ -z "${NOS_PEER_GW}" ]]; then
+    PEER_WHY="no macOS runner is set (NOS_PEER_GW is empty)"
+    return 0
+  fi
+  if [[ -f "${NET_ACK}" ]]; then
+    while IFS='=' read -r k v; do
+      case "${k}" in
+        req) req="${v}" ;;
+        state) st="${v}" ;;
+        beat) beat="${v}" ;;
+        *) ;;
+      esac
+    done <"${NET_ACK}"
+  fi
+  if [[ "${req}" == "${REQ_ID}" && "${st}" == released && "${beat}" =~ ^[0-9]+$ ]] && (($(now) - beat < 120)); then
+    PEER_WHY="the macOS runner answered released"
+    return 0
+  fi
+  # Its gateway goes when its VM stops (seen 2026-12-03 08:41:50). A runner on old code never answers; this covers it.
+  host_has "${NOS_PEER_GW}"
+  if [[ $? -eq 1 ]]; then
+    PEER_WHY="no host interface holds the macOS gateway ${NOS_PEER_GW}"
+    return 0
+  fi
+  return 1
+}
+# slot_id_left: true (and prints the slot) while a slot still has a runner id to deregister. A start would skip it.
+slot_id_left() {
+  local n
+  for ((n = 1; n <= NOS_SLOTS; n += 1)); do
+    slot_load "${n}"
+    if [[ -n "${SL_ID}" ]]; then
+      echo "${n}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# gw_step (after a good self-check): the gateway check, and the rebuild. Returns 1 when nothing may start this pass.
+
+# GW_BAD=1 counts the pass for the 1-hour clock. CAUSE gw-repair (a rebuild can still help) never pages.
+
+# CAUSE gateway (NOS_GW_REPAIR_MAX rebuilds in the window did not help) pages after 1 hour, as any cause.
+gw_step() {
+  local rc miss ours tries
+  [[ -n "${NOS_GW}" ]] || return 0
+  host_has "${NOS_GW}"
+  rc=$?
+  if req_load; then
+    gw_rebuild "${rc}"
+    return
+  fi
+  if [[ "${rc}" -eq 2 ]]; then
+    log "ifconfig failed; gateway check skipped this pass"
+    return 0
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
+    if [[ -e "${GW_MISS_FILE}" ]]; then "${RM_BIN}" -f "${GW_MISS_FILE}"; fi
+    if [[ -e "${GW_GAVE_UP}" ]]; then
+      log "gateway ${NOS_GW} is on a host interface again; rebuild give-up cleared"
+      "${RM_BIN}" -f "${GW_GAVE_UP}"
+    fi
+    return 0
+  fi
+  if [[ -e "${GW_GAVE_UP}" ]]; then
+    GW_BAD=1
+    CAUSE=gateway
+    # As for a failed self-check, jobs go to GitHub-hosted runners. The VMs keep running, so a returning gateway is seen.
+    set_ubuntu "gateway ${NOS_GW} is missing and the ordered rebuild gave up" || true
+    return 0
+  fi
+  ours="$(listed_ours)" || ours=""
+  # With no Linux VM there is no gateway to expect: no evidence either way. VMs exited after 32 to 155 s on 2026-12-02.
+  [[ -n "${ours}" ]] || return 0
+  miss="$(cat "${GW_MISS_FILE}" 2>/dev/null)" || miss=0
+  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+  miss=$((miss + 1))
+  echo "${miss}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
+  GW_BAD=1
+  CAUSE=gw-repair
+  log "gateway ${NOS_GW} is on no host interface while Linux VMs run (pass ${miss} of ${NOS_GW_MISS_PASSES})"
+  [[ "${miss}" -ge "${NOS_GW_MISS_PASSES}" ]] || return 0
+  "${RM_BIN}" -f "${GW_MISS_FILE}"
+  tries="$(gw_tries)" || tries=0
+  [[ "${tries}" =~ ^[0-9]+$ ]] || tries=0
+  if [[ "${tries}" -ge "${NOS_GW_REPAIR_MAX}" ]]; then
+    log "gateway ${NOS_GW} still missing after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; giving up until it is back"
+    : >"${GW_GAVE_UP}" || log "cannot write ${GW_GAVE_UP}"
+    CAUSE=gateway
+    set_ubuntu "gateway ${NOS_GW} is missing and the ordered rebuild gave up" || true
+    return 0
+  fi
+  REQ_ID="$(now)"
+  echo "${REQ_ID}" >>"${GW_TRIES_FILE}" || log "cannot write ${GW_TRIES_FILE}"
+  req_put drain "${REQ_ID}"
+  log "ordered rebuild ${REQ_ID} (try $((tries + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs; the macOS runner ends its VM when idle"
+  stop_all_slots
+  return 1
+}
+
+# gw_rebuild HOST_RC: one pass of the rebuild. drain: stop and deregister the Linux VMs; wait for the macOS VM to go.
+
+# start: the Linux VMs start first; the request ends once NOS_GW is back. Each phase has a time limit.
+gw_rebuild() {
+  local hrc="$1" t n
+  t="$(now)"
+  GW_BAD=1
+  CAUSE=gw-repair
+  if [[ ! "${REQ_ID}" =~ ^[0-9]+$ || ! "${REQ_AT}" =~ ^[0-9]+$ ]]; then
+    log "garbled ${NET_REQ}; removed"
+    req_end
+    return 0
+  fi
+  case "${REQ_PHASE}" in
+    drain)
+      req_put drain "${REQ_AT}"
+      if ((t - REQ_AT >= NOS_GW_DRAIN_MAX_S)); then
+        log "ordered rebuild ${REQ_ID}: the macOS runner did not let go within ${NOS_GW_DRAIN_MAX_S} s; this try failed"
+        req_end
+        return 0
+      fi
+      stop_all_slots
+      refresh_ls
+      if [[ "${LS_OK}" -ne 1 || -n "$(listed_ours)" ]]; then
+        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs to stop"
+        return 1
+      fi
+      if n="$(slot_id_left)"; then
+        gw_wait_log "ordered rebuild ${REQ_ID}: waiting until slot ${n}'s runner is deleted at GitHub"
+        return 1
+      fi
+      if ! peer_released; then
+        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the macOS runner to end its VM (it may be running a job)"
+        return 1
+      fi
+      req_put start "${t}"
+      log "ordered rebuild ${REQ_ID}: Linux VMs stopped and ${PEER_WHY}; starting the Linux VMs first"
+      return 0
+      ;;
+    start)
+      if [[ "${hrc}" -eq 0 ]]; then
+        log "ordered rebuild ${REQ_ID}: gateway ${NOS_GW} is back; the macOS runner may start again"
+        req_end
+        GW_BAD=0
+        CAUSE=""
+        return 0
+      fi
+      if ((t - REQ_AT >= NOS_GW_UP_S)); then
+        log "ordered rebuild ${REQ_ID}: gateway ${NOS_GW} not back ${NOS_GW_UP_S} s after the Linux start; this try failed"
+        req_end
+        return 0
+      fi
+      req_put start "${REQ_AT}"
+      return 0
+      ;;
+    *)
+      log "garbled ${NET_REQ} (phase '${REQ_PHASE}'); removed"
+      req_end
+      return 0
+      ;;
+  esac
+}
+
 # pass_body: one pass. Returns 1 on a failed self-check, token or slot check (CAUSE set), or when a signal cut it short.
 pass_body() {
   local ok=1
@@ -598,6 +843,9 @@ pass_body() {
     return 1
   fi
   deregister_pending
+  # A rebuild in its drain phase starts nothing, and restarts nothing it just stopped.
+  if ! gw_step; then return 1; fi
+  running || return 1
   restart_stale_slots
   running || return 1
   if ! slots_ok; then
@@ -638,8 +886,15 @@ inc_load() {
 }
 
 # page_text CAUSE: set PAGE_KIND, PAGE_MSG and PAGE_CLICK. Texts and links are the approved v2 table, word for word.
+
+# Except L-GATEWAY: its text is PROPOSED (2026-12-03) and not yet approved by Andrew.
 page_text() {
   case "$1" in
+    gateway)
+      PAGE_KIND=L-GATEWAY
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+      PAGE_MSG="NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
+      ;;
     firewall)
       PAGE_KIND=L-FIREWALL
       PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#9-logs"
@@ -688,7 +943,8 @@ incident_bad() {
     INC_SINCE="${t}"
     log "incident opened (cause ${1}); one page after ${after} s of failed passes"
   fi
-  if [[ "${INC_PAGED}" -ne 1 ]] && ((t - INC_SINCE >= after)); then
+  # gw-repair: an ordered rebuild can still help, so no page yet; the page waits for cause gateway (the rebuilds gave up).
+  if [[ "${INC_PAGED}" -ne 1 && "$1" != gw-repair ]] && ((t - INC_SINCE >= after)); then
     page_text "$1"
     notify 4 "${PAGE_KIND}" "${PAGE_MSG}" "${PAGE_CLICK}"
     # Only a page ntfy accepted counts. A refused or unsent page (no topic) leaves paged=0, so the next failed pass tries again.
@@ -754,15 +1010,19 @@ cmd_once() {
     log "cannot create ${NOS_STATE_DIR}"
     return 1
   }
+  (umask 077 && mkdir -p "${NOS_NET_DIR}") || log "cannot create ${NOS_NET_DIR}; no rebuild request can be written"
+  # A failed self-check or token must not let the macOS runner start mid-rebuild; its hold has its own cap.
+  gw_beat
   CAUSE=""
   START_FAILED=0
   GH_SIDE=0
   RELOAD_FAILED=0
+  GW_BAD=0
   reload_updater
   running || return 1
   pass_body || rc=1
   running || return 1
-  if [[ "${rc}" -ne 0 || "${START_FAILED}" -eq 1 || "${RELOAD_FAILED}" -eq 1 ]]; then
+  if [[ "${rc}" -ne 0 || "${START_FAILED}" -eq 1 || "${RELOAD_FAILED}" -eq 1 || "${GW_BAD}" -eq 1 ]]; then
     # The v2 table has no reload text: A8 says a failed reload pages with the L-START text, so its cause is "start".
     if [[ -z "${CAUSE}" ]]; then CAUSE=start; fi
     incident_bad "${CAUSE}"
@@ -804,6 +1064,11 @@ cmd_run() {
   if [[ "${STOP}" -eq 0 ]]; then
     log "restarting on SIGHUP: no failover, slot state kept"
     exit 0
+  fi
+  # A stop mid-rebuild must not hold the macOS runner: drop the request (its beat would also go stale).
+  if [[ -f "${NET_REQ}" ]]; then
+    "${RM_BIN}" -f "${NET_REQ}"
+    log "stopping: ordered rebuild request removed, so the macOS runner goes on"
   fi
   HAVE_TOKEN=0
   if ensure_token; then HAVE_TOKEN=1; fi

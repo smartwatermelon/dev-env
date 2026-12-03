@@ -26,8 +26,8 @@ if [[ "${rule}" == "${want}" ]]; then _pass "anchor rule matches the spec's anch
 echo "-- links"
 links="$(grep -ohE "${BASE}[A-Za-z0-9_./-]+#[a-z0-9_-]+" "${HERE}/../supervisor.sh" "${HERE}/../update.sh" | sort -u)"
 n="$(printf '%s\n' "${links}" | grep -c . || true)"
-# 7 supervisor causes share 6 distinct links, plus the updater's link to section 5 (also L-IMAGE's): 6 in all.
-if [[ "${n}" -eq 6 ]]; then _pass "6 distinct links found"; else _fail "links found: ${n}, want 6"; fi
+# 8 supervisor causes share 7 distinct links, plus the updater's link to section 5 (also L-IMAGE's): 7 in all.
+if [[ "${n}" -eq 7 ]]; then _pass "7 distinct links found"; else _fail "links found: ${n}, want 7"; fi
 while IFS= read -r url; do
   [[ -n "${url}" ]] || continue
   rest="${url#"${BASE}"}"
@@ -37,11 +37,11 @@ while IFS= read -r url; do
     _fail "${url}: no file ${file}"
     continue
   fi
-  if anchors "${REPO}/${file}" | grep -qxF -- "${anchor}"; then _pass "${file}#${anchor}"; else _fail "${url}: no heading for #${anchor}"; fi
+  if grep -qxF -- "${anchor}" <<<"$(anchors "${REPO}/${file}")"; then _pass "${file}#${anchor}"; else _fail "${url}: no heading for #${anchor}"; fi
 done <<<"${links}"
 
 echo "-- a missing heading fails"
-if anchors "${REPO}/docs/runbooks/nos-runner.md" | grep -qxF -- "13-no-such-section"; then
+if grep -qxF -- "99-no-such-section" <<<"$(anchors "${REPO}/docs/runbooks/nos-runner.md")"; then
   _fail "known-bad anchor was found"
 else
   _pass "known-bad anchor is not found"
