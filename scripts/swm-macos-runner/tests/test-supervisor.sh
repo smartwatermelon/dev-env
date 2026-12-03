@@ -1222,6 +1222,7 @@ check_is "hold cap: the VM booted" 1 "$(booted)"
 check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 1 s; going on' "${S}/sup.err"
 
 check "hold cap: request id remembered" grep -qx 1700000000 "${S}/state/rebuild-capped"
+check "hold cap: released answer withdrawn" grep -qx 'state=capped' "${ACK}"
 /bin/rm -f "${GWLOG}"
 STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=3 SWM_NET_HOLD_MAX_S=1 sup once
 check_is "hold cap: the same request holds no later VM start" "ifconfig yes|run|" "$(netorder)"

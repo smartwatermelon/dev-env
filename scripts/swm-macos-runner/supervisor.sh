@@ -316,6 +316,8 @@ net_gate() {
       if req_live; then
         log "rebuild request ${held} still open after ${SWM_NET_HOLD_MAX_S} s; going on, and ignoring it from now on"
         printf '%s\n' "${held}" >"${REQ_CAPPED}" || log "cannot write ${REQ_CAPPED}"
+        # Withdraw "released": the Linux side must not start on it while this VM boots.
+        printf 'req=%s\nstate=capped\nbeat=%s\n' "${held}" "${t}" >"${NET_ACK}" || log "cannot write ${NET_ACK}"
       else
         log "rebuild request ${held} ended"
       fi
