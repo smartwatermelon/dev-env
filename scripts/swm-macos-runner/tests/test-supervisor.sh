@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# supervisor.sh under /bin/bash, stub tart, curl, security, openssl, df, rm, kill, build, launchctl, id, date: slot, sweep, alerts.
+# supervisor.sh under /bin/bash, stub tart, curl, security, openssl, df, rm, kill, build, launchctl, id, date, ifconfig.
 set -uo pipefail
 unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN NOS_API_STATUS_FILE GITHUB_API_URL TART_HOME NTFY_BASE NTFY_TOPIC JQ_BIN
@@ -1220,6 +1220,19 @@ took="${SECONDS}"
 check "hold cap: ended within the bound" test "${took}" -lt 8
 check_is "hold cap: the VM booted" 1 "$(booted)"
 check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 1 s; going on' "${S}/sup.err"
+
+check "hold cap: request id remembered" grep -qx 1700000000 "${S}/state/rebuild-capped"
+/bin/rm -f "${GWLOG}"
+STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=3 SWM_NET_HOLD_MAX_S=1 sup once
+check_is "hold cap: the same request holds no later VM start" "ifconfig yes|run|" "$(netorder)"
+check_not "hold cap: the same request ends no later runner" grep -q 'network rebuild requested and runner' "${S}/sup.err"
+check "hold cap: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
+
+echo "-- gate_bad_wait_value: a typo in SWM_LINUX_GW_WAIT_S waits the default, never switches the rule off"
+reset
+STUB_GW_AFTER=1 SWM_LINUX_GW_WAIT_S=10m sup once
+check "bad value: logged" grep -q "SWM_LINUX_GW_WAIT_S='10m' is not whole seconds; using 600" "${S}/sup.err"
+check_is "bad value: still waited for the gateway" "ifconfig no|ifconfig yes|run|" "$(netorder)"
 
 echo "-- rebuild_idle_runner: a request while the runner idles -> runner DELETEd, VM ended"
 reset

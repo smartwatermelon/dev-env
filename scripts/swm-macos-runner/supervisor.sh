@@ -57,6 +57,8 @@ NET_REQ="${SWM_NET_DIR}/rebuild-request"
 NET_ACK="${SWM_NET_DIR}/macos-ack"
 # Set once a gateway wait ran out; no later pass waits again until the gateway is seen.
 GW_GAVE_UP="${SWM_STATE_DIR}/linux-gw-gave-up"
+# The id of a request that outlived SWM_NET_HOLD_MAX_S: it holds no later VM and ends no later runner.
+REQ_CAPPED="${SWM_STATE_DIR}/rebuild-capped"
 REQ_ID=""
 STALE_LOGGED=""
 NOS_TOKEN=""
@@ -269,6 +271,11 @@ req_live() {
     STALE_LOGGED="${REQ_ID}"
     return 1
   fi
+  if [[ "$(cat "${REQ_CAPPED}" 2>/dev/null || true)" == "${REQ_ID}" ]]; then
+    if [[ "${STALE_LOGGED}" != "capped-${REQ_ID}" ]]; then log "rebuild request ${REQ_ID} already held a VM start for ${SWM_NET_HOLD_MAX_S} s; ignored"; fi
+    STALE_LOGGED="capped-${REQ_ID}"
+    return 1
+  fi
 }
 
 # psleep SECS: a sleep that SIGTERM ends at once.
@@ -285,7 +292,12 @@ psleep() {
 
 # 2. Wait up to SWM_LINUX_GW_WAIT_S for a host interface with SWM_LINUX_GW. When it runs out, start anyway, once.
 net_gate() {
-  local t t0 held="" gw_dl=0 rc
+  local t t0 held="" gw_dl=0 rc wait_s="${SWM_LINUX_GW_WAIT_S}"
+  # A typo must not switch the rule off: anything but whole seconds waits the default.
+  if [[ ! "${wait_s}" =~ ^[0-9]+$ ]]; then
+    log "SWM_LINUX_GW_WAIT_S='${wait_s}' is not whole seconds; using 600"
+    wait_s=600
+  fi
   t0="$(now)"
   while running; do
     t="$(now)"
@@ -299,10 +311,15 @@ net_gate() {
       continue
     fi
     if [[ -n "${held}" ]]; then
-      if req_live; then log "rebuild request ${held} still open after ${SWM_NET_HOLD_MAX_S} s; going on"; else log "rebuild request ${held} ended"; fi
+      if req_live; then
+        log "rebuild request ${held} still open after ${SWM_NET_HOLD_MAX_S} s; going on, and ignoring it from now on"
+        printf '%s\n' "${held}" >"${REQ_CAPPED}" || log "cannot write ${REQ_CAPPED}"
+      else
+        log "rebuild request ${held} ended"
+      fi
       held=""
     fi
-    [[ -n "${SWM_LINUX_GW}" && "${SWM_LINUX_GW_WAIT_S}" =~ ^[0-9]+$ && "${SWM_LINUX_GW_WAIT_S}" -gt 0 ]] || return 0
+    [[ -n "${SWM_LINUX_GW}" && "${wait_s}" -gt 0 ]] || return 0
     host_has "${SWM_LINUX_GW}"
     rc=$?
     if [[ "${rc}" -eq 0 ]]; then
@@ -319,11 +336,11 @@ net_gate() {
       return 0
     fi
     if [[ "${gw_dl}" -eq 0 ]]; then
-      gw_dl=$((t + SWM_LINUX_GW_WAIT_S))
-      log "the Linux runners' gateway ${SWM_LINUX_GW} is on no host interface; waiting up to ${SWM_LINUX_GW_WAIT_S} s so their network starts first"
+      gw_dl=$((t + wait_s))
+      log "the Linux runners' gateway ${SWM_LINUX_GW} is on no host interface; waiting up to ${wait_s} s so their network starts first"
     fi
     if [[ "${t}" -ge "${gw_dl}" ]]; then
-      log "the Linux runners' gateway ${SWM_LINUX_GW} did not come within ${SWM_LINUX_GW_WAIT_S} s; starting the macOS VM anyway"
+      log "the Linux runners' gateway ${SWM_LINUX_GW} did not come within ${wait_s} s; starting the macOS VM anyway"
       : >"${GW_GAVE_UP}" || log "cannot write ${GW_GAVE_UP}"
       return 0
     fi
