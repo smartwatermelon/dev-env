@@ -27,6 +27,8 @@ _default_bin() {
 : "${LAUNCHCTL_BIN:=launchctl}"
 : "${ID_BIN:=id}"
 : "${RM_BIN:=rm}"
+# Read only: the host's interface addresses (the Linux runners' gateway).
+: "${IFCONFIG_BIN:=/sbin/ifconfig}"
 # Page after this long of continuous failure (A2); the clock is SL_SINCE in the slot file, so a restart keeps it.
 : "${SWM_PAGE_AFTER_S:=3600}"
 # build-image.sh reads these from the environment.
@@ -50,6 +52,13 @@ UPD_LABEL=com.smartwatermelon.swm-macos-runner-update
 : "${SWM_UPD_PLIST:=${HOME}/Library/LaunchAgents/${UPD_LABEL}.plist}"
 : "${SWM_RELOAD_WAIT_S:=30}"
 RUNBOOK=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-macos-runner.md
+# The Linux supervisor writes NET_REQ (id=, phase=, at=, beat=) while it rebuilds; this job answers in NET_ACK.
+NET_REQ="${SWM_NET_DIR}/rebuild-request"
+NET_ACK="${SWM_NET_DIR}/macos-ack"
+# Set once a gateway wait ran out; no later pass waits again until the gateway is seen.
+GW_GAVE_UP="${SWM_STATE_DIR}/linux-gw-gave-up"
+REQ_ID=""
+STALE_LOGGED=""
 NOS_TOKEN=""
 TOKEN_AT=0
 SL_NAME=""
@@ -228,6 +237,101 @@ update_wait() {
   return 1
 }
 
+# host_has ADDR: 0 when a host interface holds IPv4 ADDR, 1 when none does, 2 when ifconfig fails. Names no interface.
+host_has() {
+  local out
+  out="$("${IFCONFIG_BIN}" 2>/dev/null)" || return 2
+  awk -v a="$1" '$1 == "inet" && $2 == a { f = 1 } END { exit !f }' <<<"${out}"
+}
+
+# req_live: true when the Linux supervisor's rebuild request exists and its beat is under SWM_NET_STALE_S old. Sets REQ_ID.
+req_live() {
+  local k v beat=""
+  REQ_ID=""
+  [[ -f "${NET_REQ}" ]] || return 1
+  while IFS='=' read -r k v; do
+    case "${k}" in
+      id) REQ_ID="${v}" ;;
+      beat) beat="${v}" ;;
+      *) ;;
+    esac
+  done <"${NET_REQ}"
+  if [[ ! "${REQ_ID}" =~ ^[0-9]+$ || ! "${beat}" =~ ^[0-9]+$ ]]; then
+    if [[ "${STALE_LOGGED}" != garbled ]]; then log "ignoring ${NET_REQ}: no numeric id= or beat="; fi
+    STALE_LOGGED=garbled
+    return 1
+  fi
+  if (($(now) - beat >= SWM_NET_STALE_S)); then
+    # A crashed or stopped Linux supervisor stops the beat; the macOS runner then goes on alone.
+    if [[ "${STALE_LOGGED}" != "${REQ_ID}" ]]; then
+      log "rebuild request ${REQ_ID} has had no beat for ${SWM_NET_STALE_S} s or more; ignored"
+    fi
+    STALE_LOGGED="${REQ_ID}"
+    return 1
+  fi
+}
+
+# psleep SECS: a sleep that SIGTERM ends at once.
+psleep() {
+  sleep "$1" &
+  SLEEP_PID=$!
+  if running; then wait "${SLEEP_PID}" 2>/dev/null; else kill "${SLEEP_PID}" 2>/dev/null; fi
+  SLEEP_PID=""
+}
+
+# net_gate: run just before a Tart VM boots (job VM or image build). Never fails the pass; returns 1 only on SIGTERM.
+
+# 1. A live rebuild request: answer "released" and hold (at most SWM_NET_HOLD_MAX_S), so the Linux network starts first.
+
+# 2. Wait up to SWM_LINUX_GW_WAIT_S for a host interface with SWM_LINUX_GW. When it runs out, start anyway, once.
+net_gate() {
+  local t t0 held="" gw_dl=0 rc
+  t0="$(now)"
+  while running; do
+    t="$(now)"
+    if req_live && ((t - t0 < SWM_NET_HOLD_MAX_S)); then
+      if [[ "${held}" != "${REQ_ID}" ]]; then
+        log "the Linux runners asked for an ordered network rebuild (request ${REQ_ID}); no macOS VM starts until it ends"
+      fi
+      held="${REQ_ID}"
+      printf 'req=%s\nstate=released\nbeat=%s\n' "${REQ_ID}" "${t}" >"${NET_ACK}" || log "cannot write ${NET_ACK}"
+      psleep "${SWM_NET_POLL_S}"
+      continue
+    fi
+    if [[ -n "${held}" ]]; then
+      if req_live; then log "rebuild request ${held} still open after ${SWM_NET_HOLD_MAX_S} s; going on"; else log "rebuild request ${held} ended"; fi
+      held=""
+    fi
+    [[ -n "${SWM_LINUX_GW}" && "${SWM_LINUX_GW_WAIT_S}" =~ ^[0-9]+$ && "${SWM_LINUX_GW_WAIT_S}" -gt 0 ]] || return 0
+    host_has "${SWM_LINUX_GW}"
+    rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
+      if [[ -e "${GW_GAVE_UP}" || "${gw_dl}" -gt 0 ]]; then log "the Linux runners' gateway ${SWM_LINUX_GW} is on a host interface; going on"; fi
+      if [[ -e "${GW_GAVE_UP}" ]]; then "${RM_BIN}" -f "${GW_GAVE_UP}"; fi
+      return 0
+    fi
+    if [[ "${rc}" -eq 2 ]]; then
+      log "ifconfig failed; cannot check for the Linux runners' gateway, so not waiting"
+      return 0
+    fi
+    if [[ -e "${GW_GAVE_UP}" ]]; then
+      log "the Linux runners' gateway ${SWM_LINUX_GW} is still on no host interface; not waiting again until it is back"
+      return 0
+    fi
+    if [[ "${gw_dl}" -eq 0 ]]; then
+      gw_dl=$((t + SWM_LINUX_GW_WAIT_S))
+      log "the Linux runners' gateway ${SWM_LINUX_GW} is on no host interface; waiting up to ${SWM_LINUX_GW_WAIT_S} s so their network starts first"
+    fi
+    if [[ "${t}" -ge "${gw_dl}" ]]; then
+      log "the Linux runners' gateway ${SWM_LINUX_GW} did not come within ${SWM_LINUX_GW_WAIT_S} s; starting the macOS VM anyway"
+      : >"${GW_GAVE_UP}" || log "cannot write ${GW_GAVE_UP}"
+      return 0
+    fi
+    psleep "${SWM_NET_POLL_S}"
+  done
+  return 1
+}
+
 pf_ok_fresh() {
   local hit
   [[ -f "${SWM_PF_OK_FILE}" ]] || return 1
@@ -248,6 +352,8 @@ self_checks() {
   fi
   if [[ -n "${SWM_IMAGE}" ]] && grep -qxF -- "${SWM_IMAGE}" <<<"${VMS}"; then return 0; fi
   running || return 1
+  # The build boots a Tart VM too, so it waits at the same gate as a job VM.
+  net_gate || return 1
   log "image ${SWM_IMAGE:-<unset>} is missing; building it"
   ABORT_OK=1
   bounded "${SWM_BUILD_LIMIT_S}" /bin/bash "${SWM_BUILD_BIN}" || {
@@ -291,6 +397,8 @@ start_vm() {
   slot_save
   tt "${SWM_CLONE_LIMIT_S}" clone "${SWM_IMAGE}" "${VM}" || set_fail start "tart clone failed" || return 1
   running || return 1
+  # Checked here, not before the clone (up to 600 s): the VM network comes up with tart run.
+  net_gate || return 1
   : >"${START_MARK}"
   # run stays up until the VM stops: the ip wait bounds its start, wait_run its end.
   "${TART_BIN}" run --no-graphics "${VM}" </dev/null >/dev/null 2>&1 &
@@ -310,13 +418,16 @@ start_vm() {
     set_fail firewall "IPv6 ok file ${SWM_PF_OK_FILE_V6} not renewed within ${SWM_V6_LIMIT_S} s of the VM start" || return 1
 }
 
-# bounded_check: update pending or SWM_IDLE_MAX_S passed: DELETE the runner (422 if busy). 0 = 2xx: end the VM.
+# bounded_check: rebuild request, update pending or SWM_IDLE_MAX_S passed: DELETE the runner (422 if busy). 0 = 2xx: end the VM.
 bounded_check() {
   local why age=0
   # The first tick comes SWM_UPDATE_IDLE_CHECK_S after the handoff: the runner stayed up, so the incident ends.
   runner_up
   [[ -n "${SL_ID}" ]] || return 1
-  if [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
+  if req_live; then
+    # The Linux runners wait for this VM to go; a job is never cut short (GitHub refuses the DELETE with 422).
+    why=rebuild
+  elif [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
     why=update
   else
     [[ "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ && "${SWM_IDLE_MAX_S}" -gt 0 && "${JIT_AT}" -gt 0 ]] || return 1
@@ -328,7 +439,9 @@ bounded_check() {
   API_CODE=000
   # 404 can mean no access, so it is not proof of idle. One slot: no others_up guard as in nos-runner.
   if delete_runner "${SL_ID}" && [[ "${API_CODE}" != 404 ]]; then
-    if [[ "${why}" == update ]]; then
+    if [[ "${why}" == rebuild ]]; then
+      log "network rebuild requested and runner ${SL_ID} idle (DELETE: HTTP ${API_CODE}); ending VM ${VM} so the Linux network starts first"
+    elif [[ "${why}" == update ]]; then
       log "update pending and runner ${SL_ID} idle (DELETE: HTTP ${API_CODE}); ending VM ${VM} so the update installs"
     else
       log "runner ${SL_ID} idle for ${age} s (limit ${SWM_IDLE_MAX_S} s); ending VM ${VM}"
@@ -339,7 +452,9 @@ bounded_check() {
     IDLE_WHY="${why}"
     return 0
   fi
-  if [[ "${why}" == update ]]; then
+  if [[ "${why}" == rebuild ]]; then
+    log "network rebuild requested but runner ${SL_ID} not deleted (HTTP ${API_CODE}; 422 = it runs a job); waiting for the job"
+  elif [[ "${why}" == update ]]; then
     log "update pending but runner ${SL_ID} not deleted (HTTP ${API_CODE}; 422 = it runs a job); waiting for the job"
   elif [[ "${IDLE_REFUSAL_LOGGED}" -eq 0 ]]; then
     # Log once per runner: a busy runner refuses every SWM_UPDATE_IDLE_CHECK_S until its job ends.
@@ -393,7 +508,9 @@ run_job() {
   # Ended idle (pending update or SWM_IDLE_MAX_S): neutral, like the SWM_JOB_MAX_S case below.
   if [[ "${IDLE_ENDED}" -eq 1 ]]; then
     runner_up
-    if [[ "${IDLE_WHY}" == update ]]; then
+    if [[ "${IDLE_WHY}" == rebuild ]]; then
+      log "runner ${VM} ended idle for the Linux network rebuild; not counted"
+    elif [[ "${IDLE_WHY}" == update ]]; then
       log "runner ${VM} ended idle for the pending update; not counted"
     else
       log "runner ${VM} ended idle after SWM_IDLE_MAX_S; not counted"
@@ -535,6 +652,7 @@ cmd_once() {
     log "cannot create ${SWM_STATE_DIR}"
     return 1
   }
+  (umask 077 && mkdir -p "${SWM_NET_DIR}") || log "cannot create ${SWM_NET_DIR}; the rebuild answer cannot be written"
   KIND=""
   REASON=""
   HUNG=0

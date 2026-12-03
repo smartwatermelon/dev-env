@@ -53,6 +53,20 @@ export TART_HOME
 : "${SWM_PF_OK_FILE_V6:=/var/run/swm-tart-pf-v6.ok}"
 : "${SWM_DISK_PATH:=${TART_HOME}}"
 
+# Start order (incident 2026-12-02): a macOS network started first can take the host bridge the Linux runners need.
+
+# So no macOS VM starts until a host interface holds SWM_LINUX_GW (the Linux gateway), for at most SWM_LINUX_GW_WAIT_S.
+
+# 0 (or an empty SWM_LINUX_GW) turns the wait off, for when the Linux runners live on another machine.
+: "${SWM_LINUX_GW=192.168.64.1}"
+: "${SWM_LINUX_GW_WAIT_S:=600}"
+# Shared with the Linux supervisor (NOS_NET_DIR): its rebuild request, and this supervisor's answer.
+: "${SWM_NET_DIR:=${HOME}/.local/state/runner-net}"
+# Poll step; a request with no Linux heartbeat for SWM_NET_STALE_S is ignored; at most SWM_NET_HOLD_MAX_S of hold per VM start.
+: "${SWM_NET_POLL_S:=5}"
+: "${SWM_NET_STALE_S:=1200}"
+: "${SWM_NET_HOLD_MAX_S:=3600}"
+
 : "${NTFY_BASE:=https://ntfy.sh}"
 : "${SHA256SUM_BIN:=sha256sum}"
 : "${SHASUM_BIN:=shasum}"

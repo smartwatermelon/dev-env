@@ -3,7 +3,7 @@
 set -uo pipefail
 unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN NOS_API_STATUS_FILE GITHUB_API_URL TART_HOME NTFY_BASE NTFY_TOPIC JQ_BIN
-unset GH_APP_KEY_SERVICE GH_APP_KEY_ACCOUNT TART_BIN CURL_BIN DF_BIN RM_BIN KILL_BIN LAUNCHCTL_BIN ID_BIN
+unset GH_APP_KEY_SERVICE GH_APP_KEY_ACCOUNT TART_BIN CURL_BIN DF_BIN RM_BIN KILL_BIN LAUNCHCTL_BIN ID_BIN IFCONFIG_BIN
 for v in $(env | sed -n 's/^\(SWM_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "${v}"; done
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,6 +73,7 @@ case "${cmd}" in
     echo "$2" >>"${S}/vms" ;;
   run)
     for a in "$@"; do name="${a}"; done
+    echo run >>"${S}/net-order.log"
     : >"${S}/up-${name}"
     echo "$$" >"${S}/run-pid"
     while [[ -f "${S}/up-${name}" || -n "${STUB_RUN_STUCK:-}" ]]; do sleep 0.1; done ;;
@@ -196,6 +197,7 @@ cat >"${BIN}/build" <<'STUB'
 #!/usr/bin/env bash
 echo "build ${SWM_IMAGE:-} ${TART_BIN:-}" >>"${STUB_S}/build.log"
 echo "build" >>"${STUB_S}/order.log"
+echo build >>"${STUB_S}/net-order.log"
 [[ -z "${STUB_BUILD_FAIL:-}" ]] || exit 1
 echo "${SWM_IMAGE}" >>"${STUB_S}/vms"
 STUB
@@ -236,6 +238,27 @@ printf '%s\n' "$*" >>"${STUB_S}/openssl.argv"
 if [[ "$1" == base64 ]]; then base64 | tr -d '\n'; exit 0; fi
 printf 'SIGNATURE'
 STUB
+# ifconfig stub: the Linux gateway 192.168.64.1 is listed unless STUB_NO_GW, or for the first STUB_GW_AFTER calls.
+
+# Without it, a decoy 192.168.64.10 is listed: it must not count. Each call logs "ifconfig yes|no" to net-order.log.
+cat >"${BIN}/ifconfig" <<'STUB'
+#!/usr/bin/env bash
+S="${STUB_S}"
+n=$(($(cat "${S}/ifconfig.n" 2>/dev/null || echo 0) + 1))
+echo "${n}" >"${S}/ifconfig.n"
+[[ -z "${STUB_IFCONFIG_FAIL:-}" ]] || exit 1
+gw=yes
+[[ -z "${STUB_NO_GW:-}" ]] || gw=no
+if [[ -n "${STUB_GW_AFTER:-}" && "${n}" -le "${STUB_GW_AFTER}" ]]; then gw=no; fi
+echo "ifconfig ${gw}" >>"${S}/net-order.log"
+printf 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n'
+if [[ "${gw}" == yes ]]; then
+  printf 'bridge100: flags=8a63<UP> mtu 1500\n\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255\n'
+else
+  printf 'en9: flags=8863<UP> mtu 1500\n\tinet 192.168.64.10 netmask 0xffffff00 broadcast 192.168.64.255\n'
+fi
+printf 'bridge101: flags=8a63<UP> mtu 1500\n\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\n'
+STUB
 chmod +x "${BIN}"/*
 
 export PATH="${BIN}:${PATH}"
@@ -248,6 +271,7 @@ export SWM_IMAGE="${IMG}" NTFY_TOPIC=stubtopic NTFY_BASE=http://ntfy.stub GITHUB
 export SWM_CLONE_LIMIT_S=2 SWM_IP_LIMIT_S=1 SWM_EXEC_LIMIT_S=2 SWM_STOP_LIMIT_S=2 SWM_DELETE_LIMIT_S=2 SWM_LIST_LIMIT_S=2
 export SWM_DF_LIMIT_S=1 SWM_READY_LIMIT_S=1 SWM_READY_STEP_S=0.2 SWM_V6_LIMIT_S=1 SWM_V6_STEP_S=0.2
 export SWM_JOB_MAX_S=20 SWM_BUILD_LIMIT_S=5 SWM_INTERVAL_S=0.2 SWM_BACKOFF_S=30
+export IFCONFIG_BIN="${BIN}/ifconfig" SWM_NET_DIR="${S}/net" SWM_NET_POLL_S=0.2
 
 # reset: fresh state; both ok files fresh (v6 dated in the future, so newer than any VM start); image present.
 reset() {
@@ -1073,6 +1097,156 @@ check_is "reload works again: fixed notice" "4 2" "$(prios)"
 reset
 sup once
 check_not "no marker: no launchctl call" test -e "${S}/launchctl.argv"
+
+# --- Start order (incident 2026-12-02): the Linux runners' network first, and the ordered rebuild hand-off.
+GWLOG="${S}/net-order.log"
+REQ="${S}/net/rebuild-request"
+ACK="${S}/net/macos-ack"
+netorder() { tr '\n' '|' <"${GWLOG}" 2>/dev/null; }
+booted() { count '^run --no-graphics ' "${S}/tart.argv"; }
+# req_put BEAT_AGE: a rebuild request from the Linux supervisor whose last beat is BEAT_AGE seconds old.
+req_put() {
+  local t
+  t="$(date +%s)"
+  mkdir -p "${S}/net"
+  printf 'id=1700000000\nphase=drain\nat=%s\nbeat=%s\n' "${t}" "$((t - $1))" >"${REQ}"
+}
+
+echo "-- gate_waits_for_linux_gateway: no macOS VM boots until a host interface holds 192.168.64.1"
+reset
+STUB_GW_AFTER=3 sup once
+rc=$?
+check "gate: exit 0" test "${rc}" -eq 0
+check_is "gate: three misses, then the gateway, then tart run" "ifconfig no|ifconfig no|ifconfig no|ifconfig yes|run|" "$(netorder)"
+check "gate: the clone came before the wait" grep -q '^clone ' "${S}/tart.argv"
+check "gate: wait logged" grep -q "gateway 192.168.64.1 is on no host interface; waiting up to 600 s" "${S}/sup.err"
+check "gate: gateway seen logged" grep -q "gateway 192.168.64.1 is on a host interface; going on" "${S}/sup.err"
+check_not "gate: no gave-up marker" test -e "${S}/state/linux-gw-gave-up"
+check_is "gate: a good pass, no fail counted" 0 "$(slot fails)"
+check_is "gate: no push" 0 "$(pushes)"
+
+echo "-- gate_present_no_wait: with the gateway there, one check and no wait"
+reset
+sup once
+check_is "present: one check, then tart run" "ifconfig yes|run|" "$(netorder)"
+check_not "present: no wait logged" grep -q 'waiting up to' "${S}/sup.err"
+
+echo "-- gate_wait_bounded: the gateway never comes; start anyway once, then no wait until it is back"
+reset
+SECONDS=0
+STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=1 sup once
+rc=$?
+took="${SECONDS}"
+check "bounded: exit 0" test "${rc}" -eq 0
+check "bounded: ended within the bound" test "${took}" -lt 8
+check_is "bounded: the VM booted" 1 "$(booted)"
+check "bounded: decoy 192.168.64.10 did not count" grep -q 'did not come within 1 s; starting the macOS VM anyway' "${S}/sup.err"
+check "bounded: gave-up marker" test -e "${S}/state/linux-gw-gave-up"
+check_is "bounded: not a failed pass" 0 "$(slot fails)"
+/bin/rm -f "${GWLOG}"
+SECONDS=0
+STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=100 sup once
+took="${SECONDS}"
+check "bounded: the next pass does not wait again" test "${took}" -lt 8
+check_is "bounded: next pass checks once and boots" "ifconfig no|run|" "$(netorder)"
+check "bounded: not waiting again logged" grep -q 'not waiting again until it is back' "${S}/sup.err"
+sup once
+check_not "bounded: marker removed once the gateway is back" test -e "${S}/state/linux-gw-gave-up"
+
+echo "-- gate_switch_off: SWM_LINUX_GW_WAIT_S=0 or an empty SWM_LINUX_GW turns the wait off"
+reset
+STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=0 sup once
+check_is "off by 0: no ifconfig call, the VM boots" "run|" "$(netorder)"
+check_not "off by 0: no wait logged" grep -q 'Linux runners. gateway' "${S}/sup.err"
+reset
+STUB_NO_GW=1 SWM_LINUX_GW='' sup once
+check_is "off by empty address: no ifconfig call, the VM boots" "run|" "$(netorder)"
+
+echo "-- gate_ifconfig_fails: an unreadable interface list is not a missing gateway"
+reset
+STUB_IFCONFIG_FAIL=1 sup once
+check_is "ifconfig fails: the VM boots" 1 "$(booted)"
+check "ifconfig fails: logged" grep -q 'ifconfig failed; cannot check' "${S}/sup.err"
+
+echo "-- rebuild_hold: a live request -> answer released, no tart run until the request ends"
+reset
+req_put 0
+sup once &
+pid=$!
+wait_for "${ACK}"
+sleep 0.6
+check_is "hold: no VM booted while the request lives" 0 "$(booted)"
+check "hold: answer names the request" grep -qx 'req=1700000000' "${ACK}"
+check "hold: answer says released" grep -qx 'state=released' "${ACK}"
+check "hold: logged" grep -q 'asked for an ordered network rebuild (request 1700000000)' "${S}/sup.err"
+/bin/rm -f "${REQ}"
+wait "${pid}"
+rc=$?
+check "hold: exit 0" test "${rc}" -eq 0
+check_is "hold: the VM booted after the request ended" 1 "$(booted)"
+check "hold: end logged" grep -q 'rebuild request 1700000000 ended' "${S}/sup.err"
+check_is "hold: not a failed pass" 0 "$(slot fails)"
+
+echo "-- rebuild_hold_image_build: a missing image is not built while the request lives"
+reset
+printf 'other-vm\n' >"${S}/vms"
+req_put 0
+sup once &
+pid=$!
+wait_for "${ACK}"
+sleep 0.4
+check_not "hold build: no build while the request lives" test -e "${S}/build.log"
+/bin/rm -f "${REQ}"
+wait "${pid}"
+check "hold build: built after the request ended" test -e "${S}/build.log"
+
+echo "-- rebuild_stale: a request with no Linux beat for SWM_NET_STALE_S is ignored"
+reset
+req_put 5000
+SECONDS=0
+sup once
+took="${SECONDS}"
+check "stale: no hold" test "${took}" -lt 8
+check_is "stale: the VM booted" 1 "$(booted)"
+check_not "stale: no answer written" test -e "${ACK}"
+check "stale: logged" grep -q 'rebuild request 1700000000 has had no beat for 1200 s or more; ignored' "${S}/sup.err"
+
+echo "-- rebuild_hold_bounded: SWM_NET_HOLD_MAX_S caps the hold"
+reset
+req_put 0
+SECONDS=0
+SWM_NET_HOLD_MAX_S=1 sup once
+took="${SECONDS}"
+check "hold cap: ended within the bound" test "${took}" -lt 8
+check_is "hold cap: the VM booted" 1 "$(booted)"
+check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 1 s; going on' "${S}/sup.err"
+
+echo "-- rebuild_idle_runner: a request while the runner idles -> runner DELETEd, VM ended"
+reset
+STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+rc=$?
+check "rebuild idle: exit 0" test "${rc}" -eq 0
+check_is "rebuild idle: runner DELETEd before the VM stop" "tart exec-i|curl DELETE 4242|tart stop|tart delete|" \
+  "$(sed -n '/exec-i/,$p' "${S}/order.log" | tr '\n' '|')"
+check "rebuild idle: logged" grep -q 'network rebuild requested and runner 4242 idle (DELETE: HTTP 204)' "${S}/sup.err"
+check "rebuild idle: not counted" grep -q 'ended idle for the Linux network rebuild; not counted' "${S}/sup.err"
+check_is "rebuild idle: slot cleared, not a failure" "//0/0" "$(slot name)/$(slot id)/$(slot job)/$(slot fails)"
+check_is "rebuild idle: no push" 0 "$(pushes)"
+
+echo "-- rebuild_busy_runner: a request while the runner runs a job -> the job is never cut short"
+reset
+STUB_JOB_HANG=1 STUB_DELETE_BUSY=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=4 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+check "rebuild busy: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
+check "rebuild busy: refusal logged" grep -q 'network rebuild requested but runner 4242 not deleted (HTTP 422' "${S}/sup.err"
+check_not "rebuild busy: not ended idle" grep -q 'ended idle for the Linux network rebuild' "${S}/sup.err"
 
 echo "-- test-alert forms"
 reset
