@@ -185,6 +185,8 @@ slot_load() {
 # Verified on container 1.7.1: `container ls` prints a header, then one VM per row with its name (--name) in column 1.
 listed() { printf '%s\n' "${RUNNING}" | awk -v n="$1" 'NR > 1 && $1 == n { f = 1 } END { exit !f }'; }
 listed_ours() { printf '%s\n' "${RUNNING}" | awk 'NR > 1 && $1 ~ /^mimolette-/ { print $1 }'; }
+# listed_linux: every Linux VM on this network: the runner VMs and the holder.
+listed_linux() { printf '%s\n' "${RUNNING}" | awk -v h="${HOLDER}" 'NR > 1 && ($1 ~ /^mimolette-/ || $1 == h) { print $1 }'; }
 # refresh_ls: LS_OK=1 only when ls exits 0 and its output starts with the ID header; anything else is an apiserver fault.
 refresh_ls() {
   local first="" rest
@@ -206,13 +208,13 @@ pf_ok_fresh() {
   [[ -n "${hit}" ]]
 }
 
-# bad_vm_ip: print "NAME IP" for the first mimolette-* VM whose IPv4 (IP column) is outside 192.168.64.0/24.
+# bad_vm_ip: print "NAME IP" for the first mimolette-* or holder VM whose IPv4 (IP column) is outside 192.168.64.0/24.
 
 # Verified IP form: 192.168.64.3/24. A row with no IPv4 there (no IP yet) is logged, not a failure. No IP column fails.
 bad_vm_ip() {
-  printf '%s\n' "${RUNNING}" | awk '
+  printf '%s\n' "${RUNNING}" | awk -v h="${HOLDER}" '
     NR == 1 { for (i = 1; i <= NF; i++) if ($i == "IP") c = i; if (!c) { print "header no-IP-column"; exit } next }
-    $1 !~ /^mimolette-/ { next }
+    $1 !~ /^mimolette-/ && $1 != h { next }
     $c !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { print $1 > "/dev/stderr"; next }
     $c !~ /^192\.168\.64\.[0-9]+(\/[0-9]+)?$/ { print $1 " " $c; exit }' 2>"${CTR_OUT}.noip"
   local noip=""
@@ -895,7 +897,7 @@ gw_step() {
     return 0
   fi
   # With no Linux VM there is no Linux gateway to expect: no evidence either way.
-  linux="$(listed_ours)" || linux=""
+  linux="$(listed_linux)" || linux=""
   if [[ "${rc}" -eq 1 && -n "${linux}" ]]; then
     fault="gateway ${NOS_GW} is on no host interface while Linux VMs run"
   elif peer_fault; then
@@ -1027,7 +1029,11 @@ pass_body() {
   local_check || ok=0
   if [[ "${LS_OK}" -eq 1 ]]; then reconcile; fi
   # The LAN guard may be off: stop every VM now, before anything that needs the network or a token.
-  if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then stop_all_slots; fi
+  # The holder too: it runs no job code, but a VM that can reach the LAN unguarded is not kept for the layout.
+  if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then
+    stop_all_slots
+    holder_stop "self-check: ${REASON}" || true
+  fi
   running || return 1
   HAVE_TOKEN=0
   if ensure_token; then HAVE_TOKEN=1; fi
@@ -1287,6 +1293,8 @@ cmd_run() {
   refresh_ls
   stop_idle_slots
   deregister_pending
+  # The holder stays up: with no Linux VM, a macOS VM started now would build its network first (drill 2026-12-03).
+  if [[ "${LS_OK}" -eq 1 ]] && listed "${HOLDER}"; then log "stopping: holder ${HOLDER} left running so the Linux network keeps a VM"; fi
   exit 0
 }
 

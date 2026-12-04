@@ -1331,6 +1331,7 @@ wait_runs 2
 end_pid TERM
 check "holder SIGTERM: idle slots stopped" test "$(stops)" -eq 2
 check_eq "holder SIGTERM: holder kept" 0 holder_stops
+check "holder SIGTERM: logged" grep -q 'holder nos-net-holder left running' "${S}/sup.err"
 reset
 bg_run
 wait_runs 2
@@ -1376,6 +1377,21 @@ check_eq "holder off: not started again" 1 holder_runs
 reset
 NOS_HOLDER=0 sup once
 check_eq "holder off from the start: never started" 0 holder_runs
+
+echo "-- holder_stopped_by_the_lan_guard"
+reset
+sup once
+NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
+check_eq "pf stale: holder stopped with the slots" 1 holder_stops
+NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
+check_eq "pf stale: holder not started while it lasts" 1 holder_runs
+sup once
+check_eq "pf back: holder started again" 2 holder_runs
+reset
+NOS_SLOTS=0 sup once
+STUB_VM_IP=10.0.5.2/24 NOS_SLOTS=0 sup once || true
+check "holder off the subnet: is a network fault" grep -q 'VM nos-net-holder 10.0.5.2/24 is outside 192.168.64.0/24' "${S}/sup.err"
+check_eq "holder off the subnet: stopped" 1 holder_stops
 
 echo "-- gateway_missing_detected: VMs listed and no gateway on NOS_GW_MISS_PASSES fault passes -> rebuild request"
 reset
@@ -1610,7 +1626,7 @@ for _ in 1 2 3 4; do STUB_IFCONFIG_FAIL=1 sup once || true; done
 check_not "ifconfig fails: no request" test -e "${REQ}"
 check "ifconfig fails: logged" grep -q 'ifconfig failed; gateway check skipped this pass' "${S}/sup.err"
 reset
-for _ in 1 2 3 4; do nogw STUB_RUN_EXITS=1; done
+for _ in 1 2 3 4; do nogw STUB_RUN_EXITS=1 NOS_HOLDER=0; done
 check_not "no VM listed: no request" test -e "${REQ}"
 check_not "no VM listed: no miss counted" test -e "${S}/state/gw-miss"
 reset
