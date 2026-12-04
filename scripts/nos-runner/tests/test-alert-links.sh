@@ -26,7 +26,9 @@ if [[ "${rule}" == "${want}" ]]; then _pass "anchor rule matches the spec's anch
 echo "-- links"
 links="$(grep -ohE "${BASE}[A-Za-z0-9_./-]+#[a-z0-9_-]+" "${HERE}/../supervisor.sh" "${HERE}/../update.sh" | sort -u)"
 n="$(printf '%s\n' "${links}" | grep -c . || true)"
-# 8 supervisor causes share 7 distinct links, plus the updater's link to section 5 (also L-IMAGE's): 7 in all.
+# 9 supervisor causes share 7 links (L-GATEWAY and L-CANARY both open section 13).
+
+# The updater's link to section 5 is also L-IMAGE's: 7 in all.
 if [[ "${n}" -eq 7 ]]; then _pass "7 distinct links found"; else _fail "links found: ${n}, want 7"; fi
 while IFS= read -r url; do
   [[ -n "${url}" ]] || continue

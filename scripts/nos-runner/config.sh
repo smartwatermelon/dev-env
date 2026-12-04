@@ -59,8 +59,11 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${NOS_HOLDER_CPUS:=1}"
 : "${NOS_HOLDER_MEMORY:=1g}"
 # Canary: every NOS_CANARY_EVERY_S the holder checks its gateway, DNS and GitHub from inside; 0 turns it off.
+
+# NOS_CANARY_FAIL_PASSES failed checks in a row, each while the host reached GitHub, move jobs to GitHub-hosted runners.
 : "${NOS_CANARY_EVERY_S:=60}"
 : "${NOS_CANARY_TIMEOUT_S:=20}"
+: "${NOS_CANARY_FAIL_PASSES:=3}"
 : "${NOS_PF_OK_FILE:=/var/run/nos-runner-pf.ok}"
 : "${NOS_DISK_PATH:=${HOME}}"
 : "${NTFY_BASE:=https://ntfy.sh}"

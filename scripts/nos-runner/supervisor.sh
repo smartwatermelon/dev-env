@@ -893,7 +893,7 @@ EOF
 
 # A failed check counts only when the host itself reaches GitHub. Host failing too: an outage, counted neither way.
 
-# No result counts neither way. This records and logs the result; nothing acts on the count yet.
+# No result counts neither way. NOS_CANARY_FAIL_PASSES counted checks in a row: CAUSE canary, jobs to GitHub-hosted.
 
 # The canary alone never starts a rebuild. Unproven live: `container exec NAME CMD ARGS...` on container 1.7.1.
 canary_step() {
@@ -943,7 +943,7 @@ canary_step() {
       fault)
         miss=$((miss + 1))
         echo "${miss}" >"${CANARY_MISS_FILE}" || log "cannot write ${CANARY_MISS_FILE}"
-        log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h} while the host reaches GitHub (failed check ${miss})"
+        log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h} while the host reaches GitHub (failed check ${miss} of ${NOS_CANARY_FAIL_PASSES})"
         ;;
       outage)
         if [[ "${prev}" != outage ]]; then
@@ -952,6 +952,13 @@ canary_step() {
         ;;
       *) if [[ "${prev}" != unknown ]]; then log "canary: no result from ${HOLDER} (exit ${rc}); not counted"; fi ;;
     esac
+  fi
+  miss="$(cat "${CANARY_MISS_FILE}" 2>/dev/null)" || miss=0
+  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+  if [[ "${miss}" -ge "${NOS_CANARY_FAIL_PASSES}" ]]; then
+    GW_BAD=1
+    CAUSE=canary
+    set_ubuntu "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)" || true
   fi
 }
 
@@ -1191,9 +1198,14 @@ inc_load() {
 
 # page_text CAUSE: set PAGE_KIND, PAGE_MSG and PAGE_CLICK. Texts and links are the approved v2 table, word for word.
 
-# Except L-GATEWAY: its text is PROPOSED (2026-12-03) and not yet approved by Andrew.
+# L-GATEWAY approved 2026-12-03. L-CANARY is PROPOSED (2026-12-03) and not yet approved by Andrew.
 page_text() {
   case "$1" in
+    canary)
+      PAGE_KIND=L-CANARY
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+      PAGE_MSG="NOS Linux runners: a test VM on MIMOLETTE cannot reach GitHub, but MIMOLETTE itself can. Jobs move to GitHub-hosted runners. Follow the runbook."
+      ;;
     gateway)
       PAGE_KIND=L-GATEWAY
       PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
