@@ -458,7 +458,11 @@ start_vm() {
 gw_watch() {
   local rc t
   GW_DOWN=0
-  [[ -n "${SWM_GW}" ]] || return 0
+  if [[ -z "${SWM_GW}" ]]; then
+    # Turned off: a report left from before must not keep the Linux side's fault (and start freeze) alive.
+    if [[ -e "${NET_FAULT}" ]]; then "${RM_BIN}" -f "${NET_FAULT}"; fi
+    return 0
+  fi
   host_has "${SWM_GW}"
   rc=$?
   if [[ "${rc}" -eq 1 ]]; then

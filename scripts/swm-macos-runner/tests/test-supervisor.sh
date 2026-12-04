@@ -1333,6 +1333,11 @@ reset
 STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 SWM_GW='' sup once
 check_not "own gateway off: no report with SWM_GW empty" test -e "${FAULT}"
 reset
+mkdir -p "${S}/net"
+printf 'state=missing\nvm=mimolette-macos-1\nbeat=%s\n' "$(date +%s)" >"${FAULT}"
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 SWM_GW='' sup once
+check_not "own gateway off: a report left from before is removed" test -e "${FAULT}"
+reset
 STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 sup once
 check_not "own gateway present: no report" test -e "${FAULT}"
 
