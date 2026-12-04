@@ -79,6 +79,15 @@ case "\$1" in
       if [[ "\${prev}" == --env-file ]]; then envf="\${a}"; fi
       prev="\${a}"
     done
+    # The holder VM has no env file: its runs are logged apart and fail only with STUB_HOLDER_RUN_FAIL.
+    if [[ "\${name}" == nos-net-holder ]]; then
+      echo "\$*" >>"\${S}/holder.argv"
+      [[ -z "\${STUB_HOLDER_RUN_FAIL:-}" ]] || exit 1
+      [[ ! -f "\${S}/shared" ]] || echo linux >"\${S}/bridge"
+      echo "\${name}" >>"\${S}/running"
+      echo "\${name}"
+      exit 0
+    fi
     echo "\${envf}" >>"\${S}/envfile.paths"
     if [[ -f "\${envf}" ]]; then
       ls -l "\${envf}" | cut -c1-10 >>"\${S}/envfile.mode"
@@ -288,7 +297,8 @@ reset() {
   printf '%s' "${1-mimolette}" >"${S}/var.value"
 }
 sup() { /bin/bash "${SCRIPT}" "$@" 2>>"${S}/sup.err"; }
-runs() { count '^run ' "${S}/container.argv"; }
+# runs: runner-slot VM starts only; the holder VM's starts are counted apart.
+runs() { count '^run .*--name mimolette-' "${S}/container.argv"; }
 # age_incident SECS: move the open incident's start SECS seconds into the past (the 1-hour clock, without waiting).
 age_incident() {
   local old
@@ -325,7 +335,7 @@ check_eq "restarts_slot_after_container_exits: one more run" 3 runs
 last_run="$(grep '^run ' "${S}/container.argv" | tail -n 1)"
 check "restarts_slot_after_container_exits: the new run is slot 1" grep -qE -e '--name mimolette-1-' <<<"${last_run}"
 check "restarts_slot_after_container_exits: old runner deleted" grep -qE '^DELETE .*/orgs/nightowlstudiollc/actions/runners/101 ' "${S}/requests.log"
-check_eq "restarts_slot_after_container_exits: two running" 2 count . "${S}/running"
+check_eq "restarts_slot_after_container_exits: two runner VMs running" 2 count '^mimolette-' "${S}/running"
 
 echo "-- container_run_has_no_mount_or_volume_flags"
 check "container_run_has_no_mount_or_volume_flags: runs were made" grep -q '^run ' "${S}/container.argv"
