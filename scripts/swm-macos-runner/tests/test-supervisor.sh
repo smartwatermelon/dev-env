@@ -1218,11 +1218,12 @@ echo "-- rebuild_hold_bounded: SWM_NET_HOLD_MAX_S caps the hold"
 reset
 req_put 0
 SECONDS=0
-SWM_NET_HOLD_MAX_S=1 sup once
+# 2 s, not 1: with a 1-second clock, a cap of 1 can already be over at the first check, and the hold never starts.
+SWM_NET_HOLD_MAX_S=2 sup once
 took="${SECONDS}"
 check "hold cap: ended within the bound" test "${took}" -lt 8
 check_is "hold cap: the VM booted" 1 "$(booted)"
-check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 1 s; going on' "${S}/sup.err"
+check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 2 s; going on' "${S}/sup.err"
 
 check "hold cap: request id remembered" grep -qx 1700000000 "${S}/state/rebuild-capped"
 check "hold cap: released answer withdrawn" grep -qx 'state=capped' "${ACK}"
