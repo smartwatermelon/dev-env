@@ -1346,6 +1346,18 @@ reset
 STUB_NO_IP=1 sup once
 check_not "no IP, gateway present: no report" test -e "${FAULT}"
 
+echo "-- answers_running_and_stopped: run mode tells the Linux supervisor it may start a VM, and that it stopped"
+reset
+mkdir -p "${S}/net"
+printf 'req=\nstate=stopped\nbeat=1\n' >"${ACK}"
+bg_run
+wait_for "${S}/in-job"
+check "answers: running while it runs" grep -qx 'state=running' "${ACK}"
+end_pid TERM
+check "answers: exited" test "${exited}${rc}" = 00
+check "answers: stopped after SIGTERM" grep -qx 'state=stopped' "${ACK}"
+check "answers: logged" grep -q 'answered stopped to the Linux supervisor' "${S}/sup.err"
+
 echo "-- test-alert forms"
 reset
 printf 'NTFY_TOPIC=stubtopic\n' >"${S}/env"

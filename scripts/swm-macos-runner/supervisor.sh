@@ -766,12 +766,22 @@ cmd_once() {
   return 0
 }
 
+# ack_state STATE: this supervisor's answer outside a hold: running (it may start a VM) or stopped (it exited, VM gone).
+ack_state() {
+  local t
+  t="$(now)"
+  (umask 077 && mkdir -p "${SWM_NET_DIR}") || true
+  printf 'req=\nstate=%s\nbeat=%s\n' "$1" "${t}" >"${NET_ACK}" || log "cannot write ${NET_ACK}"
+}
+
 # On SIGTERM: end the abortable tart call or build at once; the pass then tears the slot down.
 cmd_run() {
   local pause left
   trap 'STOP=1
     [[ -z "${SLEEP_PID}" ]] || kill "${SLEEP_PID}" 2>/dev/null
     [[ "${ABORT_OK}" -ne 1 ]] || abort_bounded' TERM INT
+  # An old "stopped" must not let the Linux side start while this runner may boot a VM.
+  ack_state running
   while running; do
     cmd_once || true
     running || break
@@ -798,7 +808,9 @@ cmd_run() {
     slot_load
     page_due
   done
-  log "stopping on SIGTERM"
+  # The pass ended with teardown, so no VM of this runner is left. The Linux supervisor still checks for tart run.
+  ack_state stopped
+  log "stopping on SIGTERM; answered stopped to the Linux supervisor"
   exit 0
 }
 
