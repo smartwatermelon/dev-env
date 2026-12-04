@@ -257,7 +257,10 @@ if [[ "${gw}" == yes ]]; then
 else
   printf 'en9: flags=8863<UP> mtu 1500\n\tinet 192.168.64.10 netmask 0xffffff00 broadcast 192.168.64.255\n'
 fi
-printf 'bridge101: flags=8a63<UP> mtu 1500\n\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\n'
+# This runner's own gateway 192.168.65.1, unless S/no-mac-gw exists (a file, so a test can flip it during a job).
+if [[ ! -e "${S}/no-mac-gw" ]]; then
+  printf 'bridge101: flags=8a63<UP> mtu 1500\n\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\n'
+fi
 STUB
 chmod +x "${BIN}"/*
 
@@ -1215,16 +1218,18 @@ echo "-- rebuild_hold_bounded: SWM_NET_HOLD_MAX_S caps the hold"
 reset
 req_put 0
 SECONDS=0
-SWM_NET_HOLD_MAX_S=1 sup once
+# 2 s, not 1: with a 1-second clock, a cap of 1 can already be over at the first check, and the hold never starts.
+SWM_NET_HOLD_MAX_S=2 sup once
 took="${SECONDS}"
 check "hold cap: ended within the bound" test "${took}" -lt 8
 check_is "hold cap: the VM booted" 1 "$(booted)"
-check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 1 s; going on' "${S}/sup.err"
+check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 2 s; going on' "${S}/sup.err"
 
 check "hold cap: request id remembered" grep -qx 1700000000 "${S}/state/rebuild-capped"
 check "hold cap: released answer withdrawn" grep -qx 'state=capped' "${ACK}"
 /bin/rm -f "${GWLOG}"
-STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=3 SWM_NET_HOLD_MAX_S=1 sup once
+# SWM_GW empty: the in-job gateway checks would add their own ifconfig lines to the gate's log.
+STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=3 SWM_NET_HOLD_MAX_S=1 SWM_GW='' sup once
 check_is "hold cap: the same request holds no later VM start" "ifconfig yes|run|" "$(netorder)"
 check_not "hold cap: the same request ends no later runner" grep -q 'network rebuild requested and runner' "${S}/sup.err"
 check "hold cap: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
@@ -1265,6 +1270,99 @@ wait "${pid}"
 check "rebuild busy: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
 check "rebuild busy: refusal logged" grep -q 'network rebuild requested but runner 4242 not deleted (HTTP 422' "${S}/sup.err"
 check_not "rebuild busy: not ended idle" grep -q 'ended idle for the Linux network rebuild' "${S}/sup.err"
+
+echo "-- defect_1_request_seen_fast: a request during a job is read every SWM_NET_CHECK_S, not every 300 s"
+# Drill 12:14:58: the Linux side's rebuild request lived about 80 s; the 300 s check never saw it, so the VM ran on.
+reset
+SECONDS=0
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_UPDATE_IDLE_CHECK_S=300 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+took="${SECONDS}"
+check "fast request: ended long before SWM_JOB_MAX_S" test "${took}" -lt 12
+check "fast request: logged" grep -q 'network rebuild requested and runner 4242 idle (DELETE: HTTP 204)' "${S}/sup.err"
+check_not "fast request: did not reach SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
+check "fast request: VM deleted" grep -q '^delete mimolette-macos-' "${S}/tart.argv"
+
+echo "-- rebuild_busy_delete_paced: the first DELETE at once, then only every SWM_UPDATE_IDLE_CHECK_S"
+reset
+STUB_JOB_HANG=1 STUB_DELETE_BUSY=1 SWM_NET_CHECK_S=1 SWM_UPDATE_IDLE_CHECK_S=300 SWM_JOB_MAX_S=5 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+# One paced DELETE during the job, plus teardown's after it (unpaced, one per second, it would be about 6).
+check_is "paced: one DELETE in a 5 s job, plus teardown's" 2 "$(count '^DELETE .*/actions/runners/4242 ' "${S}/requests.log")"
+check "paced: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
+
+echo "-- rebuild_delete_error_not_paced: a failure other than 422 is retried at the next SWM_NET_CHECK_S"
+reset
+STUB_JOB_HANG=1 STUB_DELETE_FAIL=1 SWM_NET_CHECK_S=1 SWM_UPDATE_IDLE_CHECK_S=300 SWM_JOB_MAX_S=5 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+n="$(count '^DELETE .*/actions/runners/4242 ' "${S}/requests.log")"
+check "not paced: a 500 is retried on each check (${n} DELETEs in a 5 s job)" test "${n}" -ge 3
+
+echo "-- defect_2_own_gateway_missing: while the VM runs and no host interface holds 192.168.65.1, report it"
+# Drill 10:55:30: the Linux VMs took the shared bridge; the macOS VM ran on with no gateway, and nothing saw it.
+FAULT="${S}/net/macos-gw-missing"
+reset
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=10 sup once &
+pid=$!
+wait_for "${S}/in-job"
+: >"${S}/no-mac-gw"
+wait_for "${FAULT}"
+check "own gateway: report written" grep -qx 'state=missing' "${FAULT}"
+check "own gateway: report names the VM" grep -qE '^vm=mimolette-macos-[0-9]+$' "${FAULT}"
+b1="$(sed -n 's/^beat=//p' "${FAULT}")"
+sleep 2.5
+b2="$(sed -n 's/^beat=//p' "${FAULT}")"
+check "own gateway: beat renewed while it lasts" test "${b2}" -gt "${b1}"
+/bin/rm -f "${S}/no-mac-gw"
+wait "${pid}"
+check_not "own gateway: report removed once the gateway is back" test -e "${FAULT}"
+check_is "own gateway: missing logged once" 1 "$(count 'gateway 192.168.65.1 is on no host interface while VM' "${S}/sup.err")"
+check "own gateway: back logged" grep -q 'gateway 192.168.65.1 is on a host interface again; fault report removed' "${S}/sup.err"
+check_not "own gateway: the job was not ended for it" grep -q 'ended idle' "${S}/sup.err"
+check_is "own gateway: no push" 0 "$(pushes)"
+reset
+: >"${S}/no-mac-gw"
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 SWM_GW='' sup once
+check_not "own gateway off: no report with SWM_GW empty" test -e "${FAULT}"
+reset
+mkdir -p "${S}/net"
+printf 'state=missing\nvm=mimolette-macos-1\nbeat=%s\n' "$(date +%s)" >"${FAULT}"
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 SWM_GW='' sup once
+check_not "own gateway off: a report left from before is removed" test -e "${FAULT}"
+reset
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 sup once
+check_not "own gateway present: no report" test -e "${FAULT}"
+
+echo "-- no_ip_with_own_gateway_missing: a VM that ran with no IP and no gateway is reported too (2026-12-02 15:34)"
+reset
+: >"${S}/no-mac-gw"
+STUB_NO_IP=1 sup once
+check "no IP, gateway missing: report written" grep -qx 'state=missing' "${FAULT}"
+check_is "no IP, gateway missing: still a failed start" 1 "$(slot fails)"
+reset
+STUB_NO_IP=1 sup once
+check_not "no IP, gateway present: no report" test -e "${FAULT}"
+
+echo "-- answers_running_and_stopped: run mode tells the Linux supervisor it may start a VM, and that it stopped"
+reset
+mkdir -p "${S}/net"
+printf 'req=\nstate=stopped\nbeat=1\n' >"${ACK}"
+bg_run
+wait_for "${S}/in-job"
+check "answers: running while it runs" grep -qx 'state=running' "${ACK}"
+end_pid TERM
+check "answers: exited" test "${exited}${rc}" = 00
+check "answers: stopped after SIGTERM" grep -qx 'state=stopped' "${ACK}"
+check "answers: logged" grep -q 'answered stopped to the Linux supervisor' "${S}/sup.err"
 
 echo "-- test-alert forms"
 reset

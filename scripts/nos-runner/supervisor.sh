@@ -24,6 +24,10 @@ LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-launchctl}"
 SLEEP_BIN="${SLEEP_BIN:-sleep}"
 # Read only: the host's interface addresses (the VM gateways).
 IFCONFIG_BIN="${IFCONFIG_BIN:-/sbin/ifconfig}"
+# Read only: is a `tart run` (the macOS runner's VM) still alive? Exit 0 yes, 1 no, else unknown.
+PGREP_BIN="${PGREP_BIN:-/usr/bin/pgrep}"
+# Stops only the macOS runner's own VM (mimolette-macos-*), and only when its supervisor gave no answer (decision 7).
+TART_BIN="${TART_BIN:-$(_default_bin tart)}"
 # The only job the supervisor ever reloads. Its own label is never passed to launchctl.
 UPD_LABEL="com.nightowlstudio.nos-runner-update"
 
@@ -52,12 +56,50 @@ INCIDENT_FILE="${NOS_STATE_DIR}/incident"
 # Gateway check and ordered rebuild: this job writes NET_REQ (id=, phase=, at=, beat=); the macOS supervisor answers in NET_ACK.
 NET_REQ="${NOS_NET_DIR}/rebuild-request"
 NET_ACK="${NOS_NET_DIR}/macos-ack"
+# The macOS supervisor writes this (state=missing, beat=) while its VM runs and no host interface holds its gateway.
+NET_MAC_FAULT="${NOS_NET_DIR}/macos-gw-missing"
+# The beat of the last macOS report counted, so one report counts once.
+PEER_SEEN_FILE="${NOS_STATE_DIR}/gw-peer-seen"
+# One epoch per fault pass; only those in NOS_GW_MISS_WINDOW_S count.
 GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
+# Holder VM: never a slot. Its name is outside mimolette-*, so reconcile, tend_slots and the idle rule never touch it.
+
+# Two names, so a new image can start beside the old holder (decision 3). HOLDER is the current one (name= in HOLDER_FILE).
+HOLDER_A=nos-net-holder
+HOLDER_B=nos-net-holder-2
+HOLDER="${HOLDER_A}"
+HOLDER_FILE="${NOS_STATE_DIR}/holder"
+# Set while a spare holder on a new image runs beside the current one: name=, image=, started=.
+HOLDER_SWAP_FILE="${NOS_STATE_DIR}/holder-swap"
+# The image of the last failed swap and when (image=, at=): no new try for it until NOS_HOLDER_SWAP_RETRY_S has passed.
+HOLDER_SWAP_TRIED="${NOS_STATE_DIR}/holder-swap-tried"
+# Failed holder tries in a row (a failed start, or an exit within 300 s of its start); cleared after 300 s of uptime.
+HOLDER_TRIES_FILE="${NOS_STATE_DIR}/holder-tries"
+# Set once the L-HOLDER page for the current run of failed tries was delivered.
+HOLDER_PAGED_FILE="${NOS_STATE_DIR}/holder-paged"
+HOLDER_FAILED_PASS=0
+CANARY_FILE="${NOS_STATE_DIR}/canary"
+CANARY_MISS_FILE="${NOS_STATE_DIR}/canary-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
 GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
+# The request id whose macOS runner VM this supervisor stopped: one stop per request, so it never loops.
+MAC_STOPPED_FILE="${NOS_STATE_DIR}/gw-mac-stopped"
+# The request id the L-FOREIGN page went out for: one page per request.
+FOREIGN_PAGED_FILE="${NOS_STATE_DIR}/gw-foreign-paged"
+PEER_FOREIGN=0
+# The request id the L-STUCK page went out for: one page per request.
+STUCK_PAGED_FILE="${NOS_STATE_DIR}/gw-stuck-paged"
+# When a foreign macOS VM last blocked the drain: the L-STUCK clock starts again after it.
+FOREIGN_SEEN_FILE="${NOS_STATE_DIR}/gw-foreign-seen"
+# Set when a canary fault ordered a rebuild; passes stay bad (cause gw-repair) until a good canary check proves the fix.
+CANARY_REBUILD_FILE="${NOS_STATE_DIR}/canary-rebuild"
+# Set when a canary fault found no rebuild try left; cleared by a good canary check.
+CANARY_GAVE_UP="${NOS_STATE_DIR}/canary-gave-up"
 GW_BAD=0
 GW_WAIT_LOGGED=""
 PEER_WHY=""
+PEER_WAIT=""
+PEER_NEW=0
 REQ_ID=""
 REQ_PHASE=""
 REQ_AT=""
@@ -172,6 +214,10 @@ slot_load() {
 # Verified on container 1.7.1: `container ls` prints a header, then one VM per row with its name (--name) in column 1.
 listed() { printf '%s\n' "${RUNNING}" | awk -v n="$1" 'NR > 1 && $1 == n { f = 1 } END { exit !f }'; }
 listed_ours() { printf '%s\n' "${RUNNING}" | awk 'NR > 1 && $1 ~ /^mimolette-/ { print $1 }'; }
+# listed_linux: every Linux VM on this network: the runner VMs and the holder.
+listed_linux() {
+  printf '%s\n' "${RUNNING}" | awk -v a="${HOLDER_A}" -v b="${HOLDER_B}" 'NR > 1 && ($1 ~ /^mimolette-/ || $1 == a || $1 == b) { print $1 }'
+}
 # refresh_ls: LS_OK=1 only when ls exits 0 and its output starts with the ID header; anything else is an apiserver fault.
 refresh_ls() {
   local first="" rest
@@ -193,13 +239,13 @@ pf_ok_fresh() {
   [[ -n "${hit}" ]]
 }
 
-# bad_vm_ip: print "NAME IP" for the first mimolette-* VM whose IPv4 (IP column) is outside 192.168.64.0/24.
+# bad_vm_ip: print "NAME IP" for the first mimolette-* or holder VM (either name) whose IPv4 is outside 192.168.64.0/24.
 
 # Verified IP form: 192.168.64.3/24. A row with no IPv4 there (no IP yet) is logged, not a failure. No IP column fails.
 bad_vm_ip() {
-  printf '%s\n' "${RUNNING}" | awk '
+  printf '%s\n' "${RUNNING}" | awk -v a="${HOLDER_A}" -v b="${HOLDER_B}" '
     NR == 1 { for (i = 1; i <= NF; i++) if ($i == "IP") c = i; if (!c) { print "header no-IP-column"; exit } next }
-    $1 !~ /^mimolette-/ { next }
+    $1 !~ /^mimolette-/ && $1 != a && $1 != b { next }
     $c !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { print $1 > "/dev/stderr"; next }
     $c !~ /^192\.168\.64\.[0-9]+(\/[0-9]+)?$/ { print $1 " " $c; exit }' 2>"${CTR_OUT}.noip"
   local noip=""
@@ -585,13 +631,19 @@ tend_slots() {
   done
 }
 
-# --- Gateway check and ordered rebuild (incident 2026-12-02) ---
+# --- Gateway check, holder VM, canary and ordered rebuild (incident 2026-12-02, drill 2026-12-03) ---
 
-# macOS gives the host bridge to whichever VM network starts first. The macOS one took it: no NOS_GW, no Linux DNS.
+# A macOS VM network built while the Linux network has no VM shares one host bridge with it.
 
-# The proven repair: stop both runners' VMs, start the Linux VMs first, then the macOS VM.
+# Whichever side starts a VM last holds the gateway; the other side's VM runs on with a dead network.
 
-# The signal is the host's own addresses, so a GitHub or internet outage never counts.
+# Any VM stop on either side can remove the bridge for both.
+
+# The only proven repair: both sides at zero VMs at once, then Linux, then macOS.
+
+# The holder VM keeps the Linux network from ever having zero VMs, so that layout cannot begin on this side.
+
+# The gateway signals are the host's own addresses, so a GitHub or internet outage never counts.
 
 # host_has ADDR: 0 when a host interface holds IPv4 ADDR, 1 when none does, 2 when ifconfig fails. Names no interface.
 host_has() {
@@ -647,17 +699,102 @@ gw_tries() {
   fi
   awk -v t="${t}" -v w="${NOS_GW_REPAIR_WINDOW_S}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_TRIES_FILE}"
 }
+# gw_window: NOS_GW_MISS_WINDOW_S, made at least 2 x NOS_GW_MISS_PASSES x NOS_INTERVAL so the count can reach its limit.
+
+# A bad value is logged and replaced by 900. Without the floor, slow passes would freeze VM starts for good.
+gw_window() {
+  local w="${NOS_GW_MISS_WINDOW_S}" floor=0
+  # No leading zeros: bash arithmetic reads 08 as a bad octal number.
+  if [[ ! "${w}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    log "NOS_GW_MISS_WINDOW_S='${w}' is not whole seconds; using 900"
+    w=900
+  fi
+  if [[ "${NOS_INTERVAL}" =~ ^[1-9][0-9]*$ && "${NOS_GW_MISS_PASSES}" =~ ^[1-9][0-9]*$ ]]; then
+    floor=$((2 * NOS_GW_MISS_PASSES * NOS_INTERVAL))
+  fi
+  if ((w < floor)); then
+    log "NOS_GW_MISS_WINDOW_S=${w} is shorter than 2 x ${NOS_GW_MISS_PASSES} passes x ${NOS_INTERVAL} s; using ${floor}"
+    w="${floor}"
+  fi
+  echo "${w}"
+}
+# gw_miss_add: record one fault pass; print how many lie in NOS_GW_MISS_WINDOW_S. Older lines are dropped.
+
+# A clean pass between two fault passes does not reset the count (defect 3 of the 2026-12-03 drill).
+gw_miss_add() {
+  local t w kept=""
+  w="$(gw_window)"
+  t="$(now)"
+  if [[ -f "${GW_MISS_FILE}" ]]; then
+    kept="$(awk -v t="${t}" -v w="${w}" '/^[0-9]+$/ && t - $1 < w' "${GW_MISS_FILE}")" || kept=""
+  fi
+  if [[ -n "${kept}" ]]; then
+    printf '%s\n%s\n' "${kept}" "${t}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
+  else
+    printf '%s\n' "${t}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
+  fi
+  grep -c . "${GW_MISS_FILE}" 2>/dev/null || echo 1
+}
 # gw_wait_log MSG: log a rebuild wait once, not on every pass.
 gw_wait_log() {
   [[ "${GW_WAIT_LOGGED}" != "$1" ]] || return 0
   GW_WAIT_LOGGED="$1"
   log "$1"
 }
-# peer_released: the macOS runner holds no VM network: it answered "released" to this request in the last 120 s,
 
-# or no host interface holds its gateway, or no macOS runner is set. It answers every SWM_NET_POLL_S while it holds.
+# peer_fault: 0 while a macOS report (beat= in the last 120 s) says its VM runs and no host interface holds its gateway.
+
+# The macOS side renews it every SWM_NET_CHECK_S while the fault lasts and removes it once the gateway is back.
+
+# Sets PEER_NEW=1 for a beat not counted before: each report counts once toward the rebuild.
+peer_fault() {
+  local k v st="" beat="" seen="" t
+  PEER_NEW=0
+  [[ -n "${NOS_PEER_GW}" && -f "${NET_MAC_FAULT}" ]] || return 1
+  while IFS='=' read -r k v; do
+    case "${k}" in
+      state) st="${v}" ;;
+      beat) beat="${v}" ;;
+      *) ;;
+    esac
+  done <"${NET_MAC_FAULT}"
+  [[ "${st}" == missing && "${beat}" =~ ^[0-9]+$ ]] || return 1
+  t="$(now)"
+  ((t - beat < 120)) || return 1
+  seen="$(cat "${PEER_SEEN_FILE}" 2>/dev/null)" || seen=""
+  if [[ "${seen}" != "${beat}" ]]; then
+    # Counted only once its beat is on disk: an unwritable file must not count one report on every pass.
+    if printf '%s\n' "${beat}" >"${PEER_SEEN_FILE}"; then PEER_NEW=1; else log "cannot write ${PEER_SEEN_FILE}; report not counted"; fi
+  fi
+  return 0
+}
+# gw_miss_now: fault passes recorded within NOS_GW_MISS_WINDOW_S, without adding one.
+gw_miss_now() {
+  local t w
+  w="$(gw_window)"
+  t="$(now)"
+  if [[ ! -f "${GW_MISS_FILE}" ]]; then
+    echo 0
+    return 0
+  fi
+  awk -v t="${t}" -v w="${w}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_MISS_FILE}"
+}
+
+# peer_released: proof that the macOS runner holds no VM network. Sets PEER_WHY, or PEER_WAIT (and PEER_FOREIGN).
+
+# 1. Its supervisor answered "released" to this request in the last 120 s, or "stopped" (written as it exits).
+
+# 2. No `tart run` process is left (pgrep). A pgrep error is "not proven". Any tart run that is not a runner VM blocks.
+
+# A missing macOS gateway is NOT proof: on 2026-12-03 it vanished while the macOS VM ran on.
+
+# Owner decision 2026-12-04: no answer NOS_PEER_ANSWER_S after the drain began, and only runner VMs: stop them, once.
+
+# No answer and no tart run at all: the macOS supervisor is down or runs older code; the rebuild goes on.
 peer_released() {
-  local k v req="" st="" beat=""
+  local k v req="" st="" beat="" prc=0 t out="" line name runners="" foreign="" answered=0 wait_s="${NOS_PEER_ANSWER_S}"
+  t="$(now)"
+  PEER_FOREIGN=0
   if [[ -z "${NOS_PEER_GW}" ]]; then
     PEER_WHY="no macOS runner is set (NOS_PEER_GW is empty)"
     return 0
@@ -672,17 +809,107 @@ peer_released() {
       esac
     done <"${NET_ACK}"
   fi
-  if [[ "${req}" == "${REQ_ID}" && "${st}" == released && "${beat}" =~ ^[0-9]+$ ]] && (($(now) - beat < 120)); then
+  if [[ "${st}" == stopped ]]; then
+    PEER_WHY="the macOS supervisor answered stopped"
+    answered=1
+  elif [[ "${req}" == "${REQ_ID}" && "${st}" == released && "${beat}" =~ ^[0-9]+$ ]] && ((t - beat < 120)); then
     PEER_WHY="the macOS runner answered released"
+    answered=1
+  fi
+  # Unproven live: BSD pgrep -lf prints "PID ARGS..." and matches this extended regex against the full argument list.
+  out="$("${PGREP_BIN}" -lf '(^|/)tart run( |$)' 2>/dev/null)" || prc=$?
+  if [[ "${prc}" -ne 0 && "${prc}" -ne 1 ]]; then
+    PEER_WAIT="pgrep failed (exit ${prc}), so no macOS VM is not proven; waiting"
+    return 1
+  fi
+  if [[ "${prc}" -eq 0 ]]; then
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] || continue
+      name="${line##* }"
+      # The macOS runner names its VMs mimolette-macos-EPOCH and boots them as the last argument of tart run.
+      if [[ "${name}" =~ ^mimolette-macos-[0-9]+$ ]]; then runners="${runners} ${name}"; else foreign="${line#* }"; fi
+    done <<<"${out}"
+    # pgrep found a process but printed nothing usable: not proven either way, so wait (L-STUCK pages after 10 min).
+    if [[ -z "${runners}" && -z "${foreign}" ]]; then
+      PEER_WAIT="pgrep found a tart run process but printed no usable line; waiting"
+      return 1
+    fi
+  fi
+  # Decision 8: never stopped; it blocks the rebuild until it ends.
+  if [[ -n "${foreign}" ]]; then
+    PEER_FOREIGN=1
+    PEER_WAIT="another macOS VM is running (${foreign}); it is not the runner's, so it is not stopped; waiting for it to end"
+    return 1
+  fi
+  if [[ "${answered}" -eq 1 ]]; then
+    if [[ -z "${runners}" ]]; then
+      PEER_WHY="${PEER_WHY} and no tart run process is left"
+      return 0
+    fi
+    PEER_WAIT="${PEER_WHY}, but a tart run process is still alive; waiting"
+    return 1
+  fi
+  if [[ ! "${wait_s}" =~ ^[1-9][0-9]*$ ]]; then
+    log "NOS_PEER_ANSWER_S='${NOS_PEER_ANSWER_S}' is not a whole number above 0; using 120"
+    wait_s=120
+  fi
+  if [[ ! "${REQ_AT}" =~ ^[0-9]+$ ]] || ((t - REQ_AT < wait_s)); then
+    PEER_WAIT="waiting for the macOS runner to end its VM and answer released (it may be running a job)"
+    return 1
+  fi
+  if [[ -z "${runners}" ]]; then
+    PEER_WHY="the macOS supervisor gave no answer in ${wait_s} s and no tart run process is left (it is down or runs older code)"
     return 0
   fi
-  # Its gateway goes when its VM stops (seen 2026-12-03 08:41:50). A runner on old code never answers; this covers it.
-  host_has "${NOS_PEER_GW}"
-  if [[ $? -eq 1 ]]; then
-    PEER_WHY="no host interface holds the macOS gateway ${NOS_PEER_GW}"
+  if [[ "$(cat "${MAC_STOPPED_FILE}" 2>/dev/null)" == "${REQ_ID}" ]]; then
+    # One stop per request: a VM that came back is not stopped again (a capped macOS hold, or a restart loop).
+    PEER_WAIT="the macOS runner VM (${runners# }) runs again after this supervisor stopped it once for this request; waiting"
+    return 1
+  fi
+  # The once-per-request guard must be on disk before the stop, or a later pass could stop the VM again.
+  if ! printf '%s\n' "${REQ_ID}" >"${MAC_STOPPED_FILE}"; then
+    PEER_WAIT="cannot write ${MAC_STOPPED_FILE}, so the macOS runner VM is not stopped; waiting"
+    return 1
+  fi
+  for name in ${runners}; do
+    log "ordered rebuild ${REQ_ID}: the macOS supervisor gave no answer in ${wait_s} s; stopping the macOS runner VM ${name} (a job on it is lost)"
+    bounded 60 "${TART_BIN}" stop "${name}" || log "tart stop ${name} failed"
+  done
+  prc=0
+  "${PGREP_BIN}" -lf '(^|/)tart run( |$)' >/dev/null 2>&1 || prc=$?
+  if [[ "${prc}" -eq 1 ]]; then
+    PEER_WHY="the macOS supervisor gave no answer in ${wait_s} s, this supervisor stopped the macOS runner VM (${runners# }), and no tart run process is left"
     return 0
   fi
+  PEER_WAIT="stopped the macOS runner VM (${runners# }), but a tart run process is still alive (pgrep exit ${prc}); waiting"
   return 1
+}
+# foreign_alert: a foreign tart run blocks the rebuild. Jobs go to GitHub-hosted runners; one L-FOREIGN page per request.
+foreign_alert() {
+  now >"${FOREIGN_SEEN_FILE}" || log "cannot write ${FOREIGN_SEEN_FILE}"
+  set_ubuntu "another macOS VM blocks the ordered rebuild" || true
+  [[ "$(cat "${FOREIGN_PAGED_FILE}" 2>/dev/null)" != "${REQ_ID}" ]] || return 0
+  # Text approved 2026-12-04.
+  notify 4 L-FOREIGN "NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners." \
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then printf '%s\n' "${REQ_ID}" >"${FOREIGN_PAGED_FILE}" || log "cannot write ${FOREIGN_PAGED_FILE}"; fi
+}
+# stuck_alert T: a drain still waiting after NOS_GW_DRAIN_PAGE_S is stuck. Jobs move; one L-STUCK page per request.
+stuck_alert() {
+  local lim="${NOS_GW_DRAIN_PAGE_S}" from="${REQ_AT}" seen
+  if [[ ! "${lim}" =~ ^[1-9][0-9]*$ ]]; then
+    log "NOS_GW_DRAIN_PAGE_S='${NOS_GW_DRAIN_PAGE_S}' is not a whole number above 0; using 600"
+    lim=600
+  fi
+  seen="$(cat "${FOREIGN_SEEN_FILE}" 2>/dev/null)" || seen=""
+  if [[ "${seen}" =~ ^[1-9][0-9]*$ ]] && ((seen > from)); then from="${seen}"; fi
+  (($1 - from >= lim)) || return 0
+  set_ubuntu "the ordered rebuild is stuck in its drain" || true
+  [[ "$(cat "${STUCK_PAGED_FILE}" 2>/dev/null)" != "${REQ_ID}" ]] || return 0
+  # Text: owner asked for this page 2026-12-04 (no silent stall); short for phone screens.
+  notify 4 L-STUCK "NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners." \
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then printf '%s\n' "${REQ_ID}" >"${STUCK_PAGED_FILE}" || log "cannot write ${STUCK_PAGED_FILE}"; fi
 }
 # slot_id_left: true (and prints the slot) while a slot still has a runner id to deregister. A start would skip it.
 slot_id_left() {
@@ -697,14 +924,423 @@ slot_id_left() {
   return 1
 }
 
-# gw_step (after a good self-check): the gateway check, and the rebuild. Returns 1 when nothing may start this pass.
+# --- Holder VM ---
+
+# holder_stop WHY: stop the holder when it is listed. 0 once it is gone.
+holder_stop() {
+  local n rc=0 any=0
+  for n in "${HOLDER_A}" "${HOLDER_B}"; do
+    if listed "${n}"; then any=1; fi
+    holder_stop_one "${n}" "$1" || rc=1
+  done
+  [[ "${rc}" -eq 0 ]] || return 1
+  # As before decision 3: with no holder listed, the state stays (holder_tend reads started= to spot an early exit).
+  [[ "${any}" -eq 1 ]] || return 0
+  "${RM_BIN}" -f "${HOLDER_FILE}" "${HOLDER_SWAP_FILE}"
+}
+# holder_stop_one NAME WHY: stop one holder VM when it is listed. 0 once it is gone.
+holder_stop_one() {
+  listed "$1" || return 0
+  log "holder: stopping $1: $2"
+  if ! ctr stop "$1"; then
+    refresh_ls
+    if [[ "${LS_OK}" -ne 1 ]] || listed "$1"; then
+      log "holder: container stop $1 failed; will retry"
+      return 1
+    fi
+  fi
+}
+# holder_pick: HOLDER from name= in HOLDER_FILE; a missing or unknown name is HOLDER_A (state from before decision 3).
+holder_pick() {
+  local n
+  n="$(sed -n 's/^name=//p' "${HOLDER_FILE}" 2>/dev/null)" || n=""
+  if [[ "${n}" == "${HOLDER_B}" ]]; then HOLDER="${HOLDER_B}"; else HOLDER="${HOLDER_A}"; fi
+}
+# holder_other NAME: the other holder name.
+holder_other() { if [[ "$1" == "${HOLDER_A}" ]]; then echo "${HOLDER_B}"; else echo "${HOLDER_A}"; fi; }
+# holder_set NAME IMAGE STARTED: make NAME the holder (HOLDER_FILE first, so a crash leaves it named).
+holder_set() {
+  printf 'started=%s\nimage=%s\nname=%s\n' "$3" "$2" "$1" >"${HOLDER_FILE}" || log "cannot write ${HOLDER_FILE}"
+  HOLDER="$1"
+}
+# holder_fix: settle a swap cut short (crash, signal) and never keep two holders without a swap in progress.
+
+# Both listed with a swap file: the swap goes on. The spare alone: it becomes the holder. No spare: the swap is dropped.
+holder_fix() {
+  local k v sn="" si="" st="" other
+  if [[ -f "${HOLDER_SWAP_FILE}" ]]; then
+    while IFS='=' read -r k v; do
+      case "${k}" in
+        name) sn="${v}" ;;
+        image) si="${v}" ;;
+        started) st="${v}" ;;
+        *) ;;
+      esac
+    done <"${HOLDER_SWAP_FILE}"
+    if [[ "${sn}" != "${HOLDER_A}" && "${sn}" != "${HOLDER_B}" ]] || [[ "${sn}" == "${HOLDER}" ]]; then
+      # Garbled, or the spare was already made the holder before the crash.
+      "${RM_BIN}" -f "${HOLDER_SWAP_FILE}"
+    elif ! listed "${sn}"; then
+      log "holder: spare ${sn} is gone; image swap dropped, ${HOLDER} kept"
+      "${RM_BIN}" -f "${HOLDER_SWAP_FILE}"
+    elif ! listed "${HOLDER}"; then
+      log "holder: ${HOLDER} is gone while spare ${sn} runs; ${sn} is now the holder"
+      [[ "${st}" =~ ^[0-9]+$ ]] || st="$(now)"
+      holder_set "${sn}" "${si:-unknown}" "${st}"
+      "${RM_BIN}" -f "${HOLDER_SWAP_FILE}"
+    else
+      return 0
+    fi
+  fi
+  other="$(holder_other "${HOLDER}")"
+  listed "${other}" || return 0
+  if listed "${HOLDER}"; then
+    holder_stop_one "${other}" "a second holder with no swap in progress" || true
+  else
+    log "holder: ${other} runs and ${HOLDER} does not; ${other} is now the holder"
+    holder_set "${other}" unknown "$(now)"
+  fi
+}
+# holder_start: the runner image with sleep as its command. No env file, no JIT, no token: it is never a runner.
+
+# Unproven live: --entrypoint /bin/sleep (smoke.sh uses the same flag with /bin/bash on this image).
+holder_start() {
+  local t rc=0
+  running || return 1
+  t="$(now)"
+  ctr run -d --rm --name "${HOLDER}" -c "${NOS_HOLDER_CPUS}" -m "${NOS_HOLDER_MEMORY}" \
+    --entrypoint /bin/sleep "${NOS_IMAGE}" infinity || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    holder_fail holder-start "container run ${HOLDER} failed (rc ${rc})"
+    return 1
+  fi
+  holder_set "${HOLDER}" "${NOS_IMAGE}" "${t}"
+  RUNNING="${RUNNING}"$'\n'"${HOLDER}"
+  log "holder: started ${HOLDER} (image ${NOS_IMAGE})"
+}
+# holder_limit: NOS_HOLDER_START_TRIES as a whole number above 0, else 3.
+holder_limit() {
+  if [[ "${NOS_HOLDER_START_TRIES}" =~ ^[1-9][0-9]*$ ]]; then echo "${NOS_HOLDER_START_TRIES}"; else echo 3; fi
+}
+# holder_tries: the failed tries counted in the current run (0 when none).
+holder_tries() {
+  local n
+  n="$(cat "${HOLDER_TRIES_FILE}" 2>/dev/null)" || n=0
+  [[ "${n}" =~ ^[0-9]+$ ]] || n=0
+  echo "${n}"
+}
+# holder_fail KIND WHY: count one failed try (at most one per pass). At the limit: one L-HOLDER page per run.
+
+# Owner decision 2026-12-04: retry every pass; runner VMs wait until the limit, then start without the holder.
+holder_fail() {
+  local n lim
+  lim="$(holder_limit)"
+  n="$(holder_tries)"
+  if [[ "${HOLDER_FAILED_PASS}" -eq 0 ]]; then
+    HOLDER_FAILED_PASS=1
+    if [[ "${lim}" != "${NOS_HOLDER_START_TRIES}" ]]; then
+      log "NOS_HOLDER_START_TRIES='${NOS_HOLDER_START_TRIES}' is not a whole number above 0; using 3"
+    fi
+    n=$((n + 1))
+    echo "${n}" >"${HOLDER_TRIES_FILE}" || log "cannot write ${HOLDER_TRIES_FILE}"
+    if [[ "${n}" -le "${lim}" ]]; then
+      log "holder: $2 (failed try ${n} of ${lim}); trying again next pass"
+      log_none "$1"
+    fi
+  fi
+  [[ "${n}" -ge "${lim}" && ! -e "${HOLDER_PAGED_FILE}" ]] || return 0
+  # Text approved 2026-12-04.
+  notify 4 L-HOLDER "NOS Linux: network-keeper VM will not start. Runners started without it." \
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+  # Only a page ntfy took counts; otherwise the next failed try sends it again.
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then : >"${HOLDER_PAGED_FILE}" || log "cannot write ${HOLDER_PAGED_FILE}"; fi
+  log "holder: ${n} failed tries; the runner VMs start without the holder, and every pass tries it again"
+}
+# holder_hold: 0 while the holder is down and its failed tries are under the limit: no runner VM starts this pass.
+holder_hold() {
+  local n
+  [[ "${NOS_HOLDER}" == 1 ]] || return 1
+  listed "${HOLDER}" && return 1
+  n="$(holder_tries)"
+  [[ "${n}" -gt 0 && "${n}" -lt "$(holder_limit)" ]] || return 1
+  gw_wait_log "holder: no runner VM starts while ${HOLDER} is retried (${n} of $(holder_limit) failed tries)"
+  return 0
+}
+# holder_tend: off: stop a listed holder. On: start one when none is listed.
+
+# A listed holder is never replaced, not even for a new NOS_IMAGE; only a rebuild or its own exit starts a new one.
+holder_tend() {
+  local started="" t
+  if [[ "${NOS_HOLDER}" != 1 ]]; then
+    holder_stop "the holder is off (NOS_HOLDER=${NOS_HOLDER})" || true
+    return 0
+  fi
+  holder_fix
+  if listed "${HOLDER}"; then
+    # Adopt a holder with no state file (state dir removed by hand): the canary waits a full interval from now.
+    if [[ ! -f "${HOLDER_FILE}" ]]; then holder_set "${HOLDER}" unknown "$(now)"; fi
+    # 300 s of uptime ends a run of failed tries: the next failure starts a new count and may page again.
+    if [[ -e "${HOLDER_TRIES_FILE}" || -e "${HOLDER_PAGED_FILE}" ]]; then
+      started="$(sed -n 's/^started=//p' "${HOLDER_FILE}" 2>/dev/null)" || started=""
+      t="$(now)"
+      if [[ "${started}" =~ ^[0-9]+$ ]] && ((t - started >= 300)); then
+        log "holder: ${HOLDER} has run for 300 s; failed-try count cleared"
+        "${RM_BIN}" -f "${HOLDER_TRIES_FILE}" "${HOLDER_PAGED_FILE}"
+      fi
+    fi
+    return 0
+  fi
+  if [[ -f "${HOLDER_FILE}" ]]; then
+    started="$(sed -n 's/^started=//p' "${HOLDER_FILE}")" || started=""
+    t="$(now)"
+    if [[ "${started}" =~ ^[0-9]+$ ]] && ((t - started < 300)); then
+      # container run -d can return 0 and the VM still exit at once: that counts as a failed try.
+      holder_fail holder-exit "${HOLDER} exited within 300 s of its start"
+    else
+      log "holder: ${HOLDER} is gone (started ${started:-?}); starting it again"
+    fi
+    "${RM_BIN}" -f "${HOLDER_FILE}"
+  fi
+  holder_start || true
+}
+
+# holder_swap: on a clean pass, move the holder to NOS_IMAGE with an overlap, so one holder runs at every moment.
+
+# Pass 1 starts a spare under the other name. A later pass checks it (canary): good, the spare becomes the holder and
+
+# the old one stops; bad, the spare stops and the old one stays. Owner decision 2026-12-04; no page for a failed swap.
+holder_swap() {
+  local t cur_img="" sn="" k v ti="" ta="" retry="${NOS_HOLDER_SWAP_RETRY_S}" old rc=0
+  [[ "${NOS_HOLDER}" == 1 && -n "${NOS_IMAGE}" && "${NOS_CANARY_EVERY_S}" =~ ^[1-9][0-9]*$ ]] || return 0
+  listed "${HOLDER}" || return 0
+  # Never while a fault is counted, a give-up stands, a canary proof is pending or the holder is retried.
+  [[ ! -e "${CANARY_MISS_FILE}" && ! -e "${CANARY_REBUILD_FILE}" && ! -e "${CANARY_GAVE_UP}" && ! -e "${GW_GAVE_UP}" ]] || return 0
+  [[ "$(gw_miss_now)" == 0 && "$(holder_tries)" == 0 ]] || return 0
+  t="$(now)"
+  if [[ -f "${HOLDER_SWAP_FILE}" ]]; then
+    sn="$(sed -n 's/^name=//p' "${HOLDER_SWAP_FILE}")" || sn=""
+    # holder_fix ran this pass, so the spare is listed and is not the holder. Checked again: a wrong name stops the only one.
+    if [[ "${sn}" == "${HOLDER}" ]] || ! listed "${sn}"; then return 0; fi
+    canary_probe "${sn}"
+    if [[ "${CP_VERDICT}" != ok ]]; then
+      log "holder: spare ${sn} on ${NOS_IMAGE} failed its check (${CP_VERDICT}: gw=${CP_W:--} dns=${CP_D:--} gh=${CP_H:--}); ${HOLDER} kept"
+      holder_stop_one "${sn}" "it failed its check" || true
+      "${RM_BIN}" -f "${HOLDER_SWAP_FILE}"
+      printf 'image=%s\nat=%s\n' "${NOS_IMAGE}" "${t}" >"${HOLDER_SWAP_TRIED}" || log "cannot write ${HOLDER_SWAP_TRIED}"
+      return 0
+    fi
+    old="${HOLDER}"
+    # Name the spare first: a crash before the stop leaves two holders, and holder_fix stops the one not named.
+    holder_set "${sn}" "${NOS_IMAGE}" "$(sed -n 's/^started=//p' "${HOLDER_SWAP_FILE}")"
+    "${RM_BIN}" -f "${HOLDER_SWAP_FILE}" "${HOLDER_SWAP_TRIED}"
+    log "holder: spare ${sn} on ${NOS_IMAGE} passed its check; it is now the holder; stopping ${old}"
+    holder_stop_one "${old}" "replaced by ${sn} on ${NOS_IMAGE}" || true
+    return 0
+  fi
+  cur_img="$(sed -n 's/^image=//p' "${HOLDER_FILE}" 2>/dev/null)" || cur_img=""
+  [[ "${cur_img}" != "${NOS_IMAGE}" ]] || return 0
+  if [[ -f "${HOLDER_SWAP_TRIED}" ]]; then
+    while IFS='=' read -r k v; do
+      case "${k}" in
+        image) ti="${v}" ;;
+        at) ta="${v}" ;;
+        *) ;;
+      esac
+    done <"${HOLDER_SWAP_TRIED}"
+    [[ "${retry}" =~ ^[0-9]+$ ]] || retry=600
+    if [[ "${ti}" == "${NOS_IMAGE}" && "${ta}" =~ ^[0-9]+$ ]] && ((t - ta < retry)); then return 0; fi
+  fi
+  running || return 0
+  sn="$(holder_other "${HOLDER}")"
+  ctr run -d --rm --name "${sn}" -c "${NOS_HOLDER_CPUS}" -m "${NOS_HOLDER_MEMORY}" \
+    --entrypoint /bin/sleep "${NOS_IMAGE}" infinity || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    log "holder: spare ${sn} on ${NOS_IMAGE} did not start (rc ${rc}); ${HOLDER} kept; next try in ${retry} s"
+    printf 'image=%s\nat=%s\n' "${NOS_IMAGE}" "${t}" >"${HOLDER_SWAP_TRIED}" || log "cannot write ${HOLDER_SWAP_TRIED}"
+    # A half-started spare must not stay: holder_fix stops a second holder with no swap file.
+    return 0
+  fi
+  printf 'name=%s\nimage=%s\nstarted=%s\n' "${sn}" "${NOS_IMAGE}" "${t}" >"${HOLDER_SWAP_FILE}" || log "cannot write ${HOLDER_SWAP_FILE}"
+  RUNNING="${RUNNING}"$'\n'"${sn}"
+  log "holder: started spare ${sn} on ${NOS_IMAGE} beside ${HOLDER} (${cur_img:-unknown}); it is checked next pass"
+}
+
+# --- Canary: the holder's own view of the network ---
+
+# canary_probe NAME: run the canary in holder NAME. Sets CP_RC, CP_W, CP_D, CP_H, CP_VERDICT (ok|fault|outage|unknown), CP_HOST.
+
+# It writes no state: the current holder's count is canary_step's, and a spare's check is the image swap's.
+canary_probe() {
+  local rc=0 line f w="" d="" h="" verdict host=-
+  bounded "${NOS_CANARY_TIMEOUT_S}" "${CONTAINER_BIN}" exec "$1" /bin/bash -c "${CANARY_SH}" canary "${NOS_GW}" || rc=$?
+  line="$(grep '^canary ' "${CTR_OUT}" 2>/dev/null | tail -n 1)" || line=""
+  for f in ${line#canary }; do
+    case "${f}" in
+      gw=ok | gw=fail) w="${f#gw=}" ;;
+      dns=ok | dns=fail) d="${f#dns=}" ;;
+      gh=ok | gh=fail) h="${f#gh=}" ;;
+      *) ;;
+    esac
+  done
+  if [[ -z "${w}" || -z "${d}" || -z "${h}" ]]; then
+    verdict=unknown
+  elif [[ "${d}" == ok && "${h}" == ok ]]; then
+    verdict=ok
+  elif "${CURL_BIN}" -sS --max-time 10 -o /dev/null "${GITHUB_API_URL}/" >/dev/null 2>&1; then
+    verdict=fault
+    host=ok
+  else
+    verdict=outage
+    host=fail
+  fi
+  CP_RC="${rc}"
+  CP_W="${w}"
+  CP_D="${d}"
+  CP_H="${h}"
+  CP_VERDICT="${verdict}"
+  CP_HOST="${host}"
+}
+# CANARY_SH runs inside the holder with bash; $1 is the gateway. Prints "canary gw=ok|fail dns=ok|fail gh=ok|fail".
+
+# gw: /proc/net/arp holds the gateway as a complete entry (flags not 0x0) after the DNS and HTTPS tries.
+
+# dns: getent, as smoke.sh does. gh: any HTTP answer from api.github.com (a 403 rate limit still proves the route).
+read -r -d '' CANARY_SH <<'EOF' || true
+g="$1"; w=fail; d=fail; h=fail
+if timeout 6 getent hosts api.github.com >/dev/null 2>&1; then d=ok; fi
+if curl -sS -m 8 -o /dev/null https://api.github.com/ >/dev/null 2>&1; then h=ok; fi
+while read -r ip _ fl _; do if [ "$ip" = "$g" ] && [ "$fl" != 0x0 ]; then w=ok; fi; done </proc/net/arp
+echo "canary gw=$w dns=$d gh=$h"
+EOF
+
+# canary_step: at most every NOS_CANARY_EVERY_S, once the holder is that old, run CANARY_SH in it (container exec).
+
+# A failed check counts only when the host itself reaches GitHub. Host failing too: an outage, counted neither way.
+
+# No result counts neither way. NOS_CANARY_FAIL_PASSES counted checks in a row: CAUSE canary, jobs to GitHub-hosted.
+
+# Owner decision 2026-12-04: the canary fault also orders the rebuild. Unproven live: `container exec` on container 1.7.1.
+
+# It runs only on a pass with no gateway fault: on a fault pass the gateway check acts, and the canary waits.
+canary_step() {
+  local t last started rc=0 line f w="" d="" h="" verdict host=- miss prev tries need="${NOS_CANARY_FAIL_PASSES}"
+  [[ "${NOS_HOLDER}" == 1 && "${NOS_CANARY_EVERY_S}" =~ ^[1-9][0-9]*$ ]] || return 0
+  listed "${HOLDER}" || return 0
+  t="$(now)"
+  started="$(sed -n 's/^started=//p' "${HOLDER_FILE}" 2>/dev/null)" || started=""
+  if [[ ! "${started}" =~ ^[0-9]+$ ]]; then
+    log "canary: ${HOLDER_FILE} has no start time; reset to now, so the canary runs one interval from now"
+    holder_set "${HOLDER}" unknown "${t}"
+    started="${t}"
+  fi
+  [[ "${need}" =~ ^[1-9][0-9]*$ ]] || need=3
+  last="$(sed -n 's/^at=//p' "${CANARY_FILE}" 2>/dev/null)" || last=0
+  # An outage or a missing result is logged when it begins, not on every check.
+  prev="$(sed -n 's/^result=//p' "${CANARY_FILE}" 2>/dev/null)" || prev=""
+  [[ "${last}" =~ ^[0-9]+$ ]] || last=0
+  if ((t - started >= NOS_CANARY_EVERY_S && t - last >= NOS_CANARY_EVERY_S)) && running; then
+    if [[ "${need}" != "${NOS_CANARY_FAIL_PASSES}" ]]; then
+      log "NOS_CANARY_FAIL_PASSES='${NOS_CANARY_FAIL_PASSES}' is not a whole number above 0; using 3"
+    fi
+    canary_probe "${HOLDER}"
+    rc="${CP_RC}"
+    w="${CP_W}"
+    d="${CP_D}"
+    h="${CP_H}"
+    verdict="${CP_VERDICT}"
+    host="${CP_HOST}"
+    printf 'at=%s\nresult=%s\ngw=%s\ndns=%s\ngh=%s\nhost=%s\n' "${t}" "${verdict}" "${w:--}" "${d:--}" "${h:--}" "${host}" \
+      >"${CANARY_FILE}" || log "cannot write ${CANARY_FILE}"
+    miss="$(cat "${CANARY_MISS_FILE}" 2>/dev/null)" || miss=0
+    [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+    case "${verdict}" in
+      ok)
+        if [[ "${miss}" -gt 0 ]]; then
+          log "canary: ok again after ${miss} failed checks"
+          "${RM_BIN}" -f "${CANARY_MISS_FILE}"
+        fi
+        if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
+          log "canary: ok after the ordered rebuild; the rebuild fixed the fault"
+          "${RM_BIN}" -f "${CANARY_REBUILD_FILE}"
+        fi
+        if [[ -e "${CANARY_GAVE_UP}" ]]; then "${RM_BIN}" -f "${CANARY_GAVE_UP}"; fi
+        ;;
+      fault)
+        miss=$((miss + 1))
+        echo "${miss}" >"${CANARY_MISS_FILE}" || log "cannot write ${CANARY_MISS_FILE}"
+        log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h} while the host reaches GitHub (failed check ${miss} of ${need})"
+        ;;
+      outage)
+        if [[ "${prev}" != outage ]]; then
+          log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h}, and the host cannot reach GitHub either: a GitHub or internet outage; not counted"
+        fi
+        ;;
+      *) if [[ "${prev}" != unknown ]]; then log "canary: no result from ${HOLDER} (exit ${rc}); not counted"; fi ;;
+    esac
+  fi
+  miss="$(cat "${CANARY_MISS_FILE}" 2>/dev/null)" || miss=0
+  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+  if [[ "${miss}" -lt "${need}" ]]; then
+    # After a canary rebuild, no page until a check proves it worked or failed: the pass counts, as cause gw-repair.
+    if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
+      GW_BAD=1
+      CAUSE=gw-repair
+      last="$(sed -n 's/^at=//p' "${CANARY_REBUILD_FILE}" 2>/dev/null)" || last=""
+      # Unproven for NOS_PAGE_AFTER_S (no check ran or answered): cause canary, so L-CANARY can still go out.
+      prev="${NOS_PAGE_AFTER_S}"
+      if [[ ! "${prev}" =~ ^[0-9]+$ ]]; then
+        log "NOS_PAGE_AFTER_S='${prev}' is not whole seconds; using 3600"
+        prev=3600
+      fi
+      if [[ ! "${last}" =~ ^[0-9]+$ ]]; then
+        # A mark with no time (garbled): its hour starts now.
+        if ! printf 'at=%s\n' "${t}" >"${CANARY_REBUILD_FILE}"; then
+          log "cannot write ${CANARY_REBUILD_FILE}; cause canary, so the page can still go out"
+          CAUSE=canary
+        fi
+      elif ((t - last >= prev)); then
+        CAUSE=canary
+      fi
+    fi
+    return 0
+  fi
+  GW_BAD=1
+  set_ubuntu "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)" || true
+  # Rebuild tries are shared with gateway faults. With none left, cause canary pages L-CANARY on the 1-hour clock.
+  if [[ -e "${CANARY_GAVE_UP}" ]]; then
+    CAUSE=canary
+    return 0
+  fi
+  tries="$(gw_tries)" || tries=0
+  [[ "${tries}" =~ ^[0-9]+$ ]] || tries=0
+  if [[ "${tries}" -ge "${NOS_GW_REPAIR_MAX}" ]]; then
+    log "canary fault after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; no rebuild left, giving up until the canary is ok"
+    : >"${CANARY_GAVE_UP}" || log "cannot write ${CANARY_GAVE_UP}"
+    "${RM_BIN}" -f "${CANARY_REBUILD_FILE}"
+    CAUSE=canary
+    return 0
+  fi
+  CAUSE=gw-repair
+  # The new holder must fail NOS_CANARY_FAIL_PASSES checks again before the next rebuild.
+  "${RM_BIN}" -f "${CANARY_MISS_FILE}"
+  printf 'at=%s\n' "${t}" >"${CANARY_REBUILD_FILE}" || log "cannot write ${CANARY_REBUILD_FILE}"
+  gw_order "${tries}" "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)"
+  return 1
+}
+
+# gw_step (after a good self-check): the gateway checks, the holder, the canary and the rebuild.
+
+# Returns 1 when nothing may start or restart this pass: a fault pass (defect 3), or a rebuild in its drain phase.
 
 # GW_BAD=1 counts the pass for the 1-hour clock. CAUSE gw-repair (a rebuild can still help) never pages.
 
 # CAUSE gateway (NOS_GW_REPAIR_MAX rebuilds in the window did not help) pages after 1 hour, as any cause.
 gw_step() {
-  local rc miss ours tries
-  [[ -n "${NOS_GW}" ]] || return 0
+  local rc fault="" miss tries linux="" add=1
+  if [[ -z "${NOS_GW}" ]]; then
+    holder_tend
+    return 0
+  fi
   host_has "${NOS_GW}"
   rc=$?
   if req_load; then
@@ -713,63 +1349,91 @@ gw_step() {
   fi
   if [[ "${rc}" -eq 2 ]]; then
     log "ifconfig failed; gateway check skipped this pass"
+    holder_tend
     return 0
   fi
-  if [[ "${rc}" -eq 0 ]]; then
-    if [[ -e "${GW_MISS_FILE}" ]]; then "${RM_BIN}" -f "${GW_MISS_FILE}"; fi
-    if [[ -e "${GW_GAVE_UP}" ]]; then
+  # With no Linux VM there is no Linux gateway to expect: no evidence either way.
+  linux="$(listed_linux)" || linux=""
+  if [[ "${rc}" -eq 1 && -n "${linux}" ]]; then
+    fault="gateway ${NOS_GW} is on no host interface while Linux VMs run"
+  elif peer_fault; then
+    fault="the macOS runner reports its gateway ${NOS_PEER_GW} on no host interface while its VM runs"
+    # The fault holds while the report is fresh; only a new report adds a fault pass.
+    add="${PEER_NEW}"
+  fi
+  if [[ -z "${fault}" ]]; then
+    GW_WAIT_LOGGED=""
+    if [[ "${rc}" -eq 0 && -e "${GW_GAVE_UP}" ]]; then
       log "gateway ${NOS_GW} is on a host interface again; rebuild give-up cleared"
       "${RM_BIN}" -f "${GW_GAVE_UP}"
     fi
+    holder_tend
+    # 1: the canary ordered a rebuild; nothing starts this pass.
+    canary_step || return 1
+    if [[ "${GW_BAD}" -eq 0 ]]; then holder_swap; fi
     return 0
   fi
   if [[ -e "${GW_GAVE_UP}" ]]; then
     GW_BAD=1
     CAUSE=gateway
     # As for a failed self-check, jobs go to GitHub-hosted runners. The VMs keep running, so a returning gateway is seen.
-    set_ubuntu "gateway ${NOS_GW} is missing and the ordered rebuild gave up" || true
+    set_ubuntu "${fault}, and the ordered rebuild gave up" || true
+    holder_tend
     return 0
   fi
-  ours="$(listed_ours)" || ours=""
-  # With no Linux VM there is no gateway to expect: no evidence either way. VMs exited after 32 to 155 s on 2026-12-02.
-  [[ -n "${ours}" ]] || return 0
-  miss="$(cat "${GW_MISS_FILE}" 2>/dev/null)" || miss=0
-  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
-  miss=$((miss + 1))
-  echo "${miss}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
   GW_BAD=1
   CAUSE=gw-repair
-  log "gateway ${NOS_GW} is on no host interface while Linux VMs run (pass ${miss} of ${NOS_GW_MISS_PASSES})"
-  [[ "${miss}" -ge "${NOS_GW_MISS_PASSES}" ]] || return 0
+  if [[ "${add}" -eq 1 ]]; then
+    miss="$(gw_miss_add)" || miss=1
+    [[ "${miss}" =~ ^[0-9]+$ ]] || miss=1
+    log "${fault} (fault pass ${miss} of ${NOS_GW_MISS_PASSES} in ${NOS_GW_MISS_WINDOW_S} s)"
+  else
+    miss="$(gw_miss_now)" || miss=0
+    [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+  fi
+  if [[ "${miss}" -lt "${NOS_GW_MISS_PASSES}" ]]; then
+    # A Linux VM start now could bring the shared bridge back to this side and hide the fault (defect 3).
+    gw_wait_log "no Linux VM starts or restarts while the gateway fault is being counted"
+    return 1
+  fi
   "${RM_BIN}" -f "${GW_MISS_FILE}"
   tries="$(gw_tries)" || tries=0
   [[ "${tries}" =~ ^[0-9]+$ ]] || tries=0
   if [[ "${tries}" -ge "${NOS_GW_REPAIR_MAX}" ]]; then
-    log "gateway ${NOS_GW} still missing after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; giving up until it is back"
+    log "gateway fault still there after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; giving up until it is gone"
     : >"${GW_GAVE_UP}" || log "cannot write ${GW_GAVE_UP}"
     CAUSE=gateway
-    set_ubuntu "gateway ${NOS_GW} is missing and the ordered rebuild gave up" || true
+    set_ubuntu "${fault}, and the ordered rebuild gave up" || true
+    holder_tend
     return 0
   fi
+  gw_order "${tries}" "${fault}"
+  return 1
+}
+# gw_order TRIES WHY: start an ordered rebuild (one of NOS_GW_REPAIR_MAX in the window): drain phase, all Linux VMs stop.
+gw_order() {
   REQ_ID="$(now)"
   echo "${REQ_ID}" >>"${GW_TRIES_FILE}" || log "cannot write ${GW_TRIES_FILE}"
   req_put drain "${REQ_ID}"
-  log "ordered rebuild ${REQ_ID} (try $((tries + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs; the macOS runner ends its VM when idle"
+  log "ordered rebuild ${REQ_ID} (try $(($1 + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs and the holder; cause: $2"
   stop_all_slots
-  return 1
+  holder_stop "ordered rebuild ${REQ_ID}" || true
 }
 
-# gw_rebuild HOST_RC: one pass of the rebuild. drain: stop and deregister the Linux VMs; wait for the macOS VM to go.
+# gw_rebuild HOST_RC: one pass of the rebuild.
 
-# start: the Linux VMs start first; the request ends once NOS_GW is back. Each phase has a time limit.
+# drain: stop the runner VMs and the holder, deregister the runners, and wait for proof that no macOS VM runs.
+
+# start: the holder starts first, then the runner VMs; the request ends once NOS_GW is back. Each phase has a time limit.
 gw_rebuild() {
-  local hrc="$1" t n
+  local hrc="$1" t n linux=""
   t="$(now)"
   GW_BAD=1
   CAUSE=gw-repair
   if [[ ! "${REQ_ID}" =~ ^[0-9]+$ || ! "${REQ_AT}" =~ ^[0-9]+$ ]]; then
     log "garbled ${NET_REQ}; removed"
     req_end
+    holder_tend
     return 0
   fi
   case "${REQ_PHASE}" in
@@ -777,26 +1441,33 @@ gw_rebuild() {
       req_put drain "${REQ_AT}"
       # A failed try returns 0 on purpose: both runners go on as before it, and the next detection counts toward the limit.
       if ((t - REQ_AT >= NOS_GW_DRAIN_MAX_S)); then
-        log "ordered rebuild ${REQ_ID}: the macOS runner did not let go within ${NOS_GW_DRAIN_MAX_S} s; this try failed"
+        log "ordered rebuild ${REQ_ID}: no proof within ${NOS_GW_DRAIN_MAX_S} s that the macOS VM is gone; this try failed"
         req_end
+        holder_tend
         return 0
       fi
       stop_all_slots
+      holder_stop "ordered rebuild ${REQ_ID}" || true
       refresh_ls
-      if [[ "${LS_OK}" -ne 1 || -n "$(listed_ours)" ]]; then
-        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs to stop"
+      linux="$(listed_linux)" || linux=""
+      if [[ "${LS_OK}" -ne 1 || -n "${linux}" ]]; then
+        stuck_alert "${t}"
+        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs and the holder to stop"
         return 1
       fi
       if n="$(slot_id_left)"; then
+        stuck_alert "${t}"
         gw_wait_log "ordered rebuild ${REQ_ID}: waiting until slot ${n}'s runner is deleted at GitHub"
         return 1
       fi
       if ! peer_released; then
-        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the macOS runner to end its VM (it may be running a job)"
+        if [[ "${PEER_FOREIGN}" -eq 1 ]]; then foreign_alert; else stuck_alert "${t}"; fi
+        gw_wait_log "ordered rebuild ${REQ_ID}: ${PEER_WAIT}"
         return 1
       fi
       req_put start "${t}"
-      log "ordered rebuild ${REQ_ID}: Linux VMs stopped and ${PEER_WHY}; starting the Linux VMs first"
+      log "ordered rebuild ${REQ_ID}: Linux VMs stopped and ${PEER_WHY}; starting the Linux VMs first, the holder before the runners"
+      if [[ "${NOS_HOLDER}" == 1 ]]; then holder_start || true; fi
       return 0
       ;;
     start)
@@ -805,19 +1476,28 @@ gw_rebuild() {
         req_end
         GW_BAD=0
         CAUSE=""
+        # A canary rebuild is proven only by a good check of the new holder; until then the pass still counts.
+        if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
+          GW_BAD=1
+          CAUSE=gw-repair
+        fi
+        holder_tend
         return 0
       fi
       if ((t - REQ_AT >= NOS_GW_UP_S)); then
         log "ordered rebuild ${REQ_ID}: gateway ${NOS_GW} not back ${NOS_GW_UP_S} s after the Linux start; this try failed"
         req_end
+        holder_tend
         return 0
       fi
       req_put start "${REQ_AT}"
+      holder_tend
       return 0
       ;;
     *)
       log "garbled ${NET_REQ} (phase '${REQ_PHASE}'); removed"
       req_end
+      holder_tend
       return 0
       ;;
   esac
@@ -826,10 +1506,16 @@ gw_rebuild() {
 # pass_body: one pass. Returns 1 on a failed self-check, token or slot check (CAUSE set), or when a signal cut it short.
 pass_body() {
   local ok=1
+  HOLDER_FAILED_PASS=0
+  holder_pick
   local_check || ok=0
   if [[ "${LS_OK}" -eq 1 ]]; then reconcile; fi
   # The LAN guard may be off: stop every VM now, before anything that needs the network or a token.
-  if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then stop_all_slots; fi
+  # The holder too: it runs no job code, but a VM that can reach the LAN unguarded is not kept for the layout.
+  if [[ "${ok}" -eq 0 && "${KIND}" == pf ]]; then
+    stop_all_slots
+    holder_stop "self-check: ${REASON}" || true
+  fi
   running || return 1
   HAVE_TOKEN=0
   if ensure_token; then HAVE_TOKEN=1; fi
@@ -852,6 +1538,8 @@ pass_body() {
   deregister_pending
   # A rebuild in its drain phase starts nothing, and restarts nothing it just stopped.
   if ! gw_step; then return 1; fi
+  # The holder starts before any runner VM; while it is retried under its limit, the runner VMs wait.
+  if holder_hold; then return 0; fi
   running || return 1
   restart_stale_slots
   running || return 1
@@ -894,9 +1582,14 @@ inc_load() {
 
 # page_text CAUSE: set PAGE_KIND, PAGE_MSG and PAGE_CLICK. Texts and links are the approved v2 table, word for word.
 
-# Except L-GATEWAY: its text is PROPOSED (2026-12-03) and not yet approved by Andrew.
+# L-GATEWAY approved 2026-12-03. L-CANARY, L-HOLDER and L-FOREIGN approved 2026-12-04 (short: phone screens).
 page_text() {
   case "$1" in
+    canary)
+      PAGE_KIND=L-CANARY
+      PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+      PAGE_MSG="NOS Linux: VM network broken, rebuild failed. Jobs on GitHub runners."
+      ;;
     gateway)
       PAGE_KIND=L-GATEWAY
       PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
@@ -1089,6 +1782,8 @@ cmd_run() {
   refresh_ls
   stop_idle_slots
   deregister_pending
+  # The holder stays up: with no Linux VM, a macOS VM started now would build its network first (drill 2026-12-03).
+  if [[ "${LS_OK}" -eq 1 ]] && listed "${HOLDER}"; then log "stopping: holder ${HOLDER} left running so the Linux network keeps a VM"; fi
   exit 0
 }
 

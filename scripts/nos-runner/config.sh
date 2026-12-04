@@ -40,13 +40,38 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${NOS_PEER_GW=192.168.65.1}"
 # Shared with the macOS supervisor (SWM_NET_DIR): this job's rebuild request and the macOS runner's answer.
 : "${NOS_NET_DIR:=${HOME}/.local/state/runner-net}"
-# Passes in a row with a Linux VM listed and no gateway before a rebuild; then at most NOS_GW_REPAIR_MAX rebuilds per window.
+# A rebuild follows NOS_GW_MISS_PASSES fault passes within NOS_GW_MISS_WINDOW_S: a missing gateway on either side.
+
+# Not "in a row": a VM start between passes can move the shared bridge from one side to the other (drill 2026-12-03).
 : "${NOS_GW_MISS_PASSES:=3}"
+# The supervisor widens the window to at least 2 x NOS_GW_MISS_PASSES x NOS_INTERVAL.
+: "${NOS_GW_MISS_WINDOW_S:=900}"
+# Then at most NOS_GW_REPAIR_MAX rebuilds per NOS_GW_REPAIR_WINDOW_S.
 : "${NOS_GW_REPAIR_MAX:=2}"
 : "${NOS_GW_REPAIR_WINDOW_S:=86400}"
 # Longest wait for the macOS runner to let go (over its 6-hour job limit); longest wait for the gateway after the restart.
 : "${NOS_GW_DRAIN_MAX_S:=25200}"
 : "${NOS_GW_UP_S:=600}"
+# A macOS supervisor with no answer this long after the drain began: its runner VM is stopped (once per rebuild).
+: "${NOS_PEER_ANSWER_S:=120}"
+# A drain that still waits this long after it began sends one L-STUCK page (a normal drain ends in about 3 minutes).
+: "${NOS_GW_DRAIN_PAGE_S:=600}"
+# Holder VM: one small permanent Linux VM, so the Linux network never has zero VMs. Not a runner: no token, no JIT.
+
+# Any value but 1 turns it off; the supervisor then stops a holder it finds. It runs the runner image with sleep.
+: "${NOS_HOLDER:=1}"
+: "${NOS_HOLDER_CPUS:=1}"
+: "${NOS_HOLDER_MEMORY:=1g}"
+# Failed holder tries in a row before one L-HOLDER page; until then the runner VMs wait, after it they start anyway.
+: "${NOS_HOLDER_START_TRIES:=3}"
+# After a failed move of the holder to a new image, the next try waits this long (the updater checks every 600 s).
+: "${NOS_HOLDER_SWAP_RETRY_S:=600}"
+# Canary: every NOS_CANARY_EVERY_S the holder checks its gateway, DNS and GitHub from inside; 0 turns it off.
+
+# NOS_CANARY_FAIL_PASSES failed checks in a row, each while the host reached GitHub, move jobs to GitHub-hosted runners.
+: "${NOS_CANARY_EVERY_S:=60}"
+: "${NOS_CANARY_TIMEOUT_S:=20}"
+: "${NOS_CANARY_FAIL_PASSES:=3}"
 : "${NOS_PF_OK_FILE:=/var/run/nos-runner-pf.ok}"
 : "${NOS_DISK_PATH:=${HOME}}"
 : "${NTFY_BASE:=https://ntfy.sh}"

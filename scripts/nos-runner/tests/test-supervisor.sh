@@ -5,7 +5,8 @@ unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
 unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
-unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S
+unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN TART_BIN NOS_PEER_ANSWER_S NOS_HOLDER NOS_HOLDER_CPUS
+unset NOS_HOLDER_MEMORY NOS_CANARY_EVERY_S NOS_CANARY_TIMEOUT_S NOS_CANARY_FAIL_PASSES
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -79,6 +80,16 @@ case "\$1" in
       if [[ "\${prev}" == --env-file ]]; then envf="\${a}"; fi
       prev="\${a}"
     done
+    # Holder VMs (both names) have no env file: logged apart; STUB_HOLDER_RUN_FAIL fails both, STUB_SPARE_RUN_FAIL the -2.
+    if [[ "\${name}" == nos-net-holder || "\${name}" == nos-net-holder-2 ]]; then
+      echo "\$*" >>"\${S}/holder.argv"
+      [[ -z "\${STUB_HOLDER_RUN_FAIL:-}" ]] || exit 1
+      [[ "\${name}" != nos-net-holder-2 || -z "\${STUB_SPARE_RUN_FAIL:-}" ]] || exit 1
+      [[ ! -f "\${S}/shared" ]] || echo linux >"\${S}/bridge"
+      echo "\${name}" >>"\${S}/running"
+      echo "\${name}"
+      exit 0
+    fi
     echo "\${envf}" >>"\${S}/envfile.paths"
     if [[ -f "\${envf}" ]]; then
       ls -l "\${envf}" | cut -c1-10 >>"\${S}/envfile.mode"
@@ -87,6 +98,7 @@ case "\$1" in
       echo missing >>"\${S}/envfile.mode"
     fi
     [[ -z "\${STUB_RUN_FAIL:-}" ]] || exit 1
+    [[ ! -f "\${S}/shared" ]] || echo linux >"\${S}/bridge"
     [[ -n "\${STUB_RUN_EXITS:-}" ]] || echo "\${name}" >>"\${S}/running"
     echo "\${name}"
     ;;
@@ -97,6 +109,18 @@ case "\$1" in
       grep -vxF -e "\${n}" "\${S}/running" >"\${S}/running.tmp" || true
       cat "\${S}/running.tmp" >"\${S}/running"
     done
+    [[ ! -f "\${S}/shared" ]] || echo none >"\${S}/bridge"
+    ;;
+  exec)
+    # The canary: STUB_CANARY is its line (default all ok); STUB_CANARY_NONE prints nothing.
+    echo "\$2" >>"\${S}/exec.names"
+    [[ -z "\${STUB_CANARY_NONE:-}" ]] || exit 1
+    # STUB_CANARY_SPARE is the line for nos-net-holder-2 only (a spare on a new image).
+    if [[ "\$2" == nos-net-holder-2 && -n "\${STUB_CANARY_SPARE:-}" ]]; then
+      echo "\${STUB_CANARY_SPARE}"
+      exit 0
+    fi
+    echo "\${STUB_CANARY:-canary gw=ok dns=ok gh=ok}"
     ;;
 esac
 STUB
@@ -173,6 +197,12 @@ case "\${method} \${url}" in
     if [[ -f "\${S}/var.value" ]]; then setvar; reply '' 204; else reply '{"message":"Not Found"}' 404; fi
     ;;
   "POST "*/actions/variables) setvar; reply '' 201 ;;
+  # The canary's host-side probe (no method, no token): STUB_HOST_DOWN fails it as curl would (exit 6).
+  " https://api.github.com/")
+    echo host >>"\${S}/host-probe.log"
+    if [[ -n "\${STUB_HOST_DOWN:-}" ]]; then exit 6; fi
+    reply '{}' 200
+    ;;
   "DELETE "*/actions/runners/*)
     if [[ -n "\${STUB_DELETE_BUSY:-}" ]]; then
       reply '{"message":"Runner \\"x\\" is currently running a job and cannot be deleted."}' 422
@@ -246,6 +276,14 @@ cat >"${BIN}/ifconfig" <<STUB
 echo "ifconfig" >>"${S}/ifconfig.argv"
 [[ -z "\${STUB_IFCONFIG_FAIL:-}" ]] || exit 1
 printf 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\\n\\tinet 127.0.0.1 netmask 0xff000000\\n'
+# Shared-bridge mode (S/shared, the 2026-12-03 drill): one bridge; S/bridge says which gateway it holds now.
+if [[ -f "${S}/shared" ]]; then
+  case "\$(cat "${S}/bridge" 2>/dev/null)" in
+    linux) printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255\\n' ;;
+    macos) printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\\n' ;;
+  esac
+  exit 0
+fi
 if [[ -z "\${STUB_NO_GW:-}" ]]; then
   printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255\\n'
 else
@@ -255,6 +293,30 @@ if [[ -n "\${STUB_PEER_GW:-}" ]]; then
   printf 'bridge101: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\\n'
 fi
 STUB
+# pgrep stub: STUB_PGREP forces its exit (0 prints one runner VM line); else it lists ${S}/tart-procs (exit 1 when empty).
+cat >"${BIN}/pgrep" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"${S}/pgrep.argv"
+if [[ -n "\${STUB_PGREP:-}" ]]; then
+  [[ "\${STUB_PGREP}" != 0 ]] || echo "21862 /opt/homebrew/bin/tart run --no-graphics mimolette-macos-1700000000"
+  exit "\${STUB_PGREP}"
+fi
+if [[ -s "${S}/tart-procs" ]]; then
+  cat "${S}/tart-procs"
+  exit 0
+fi
+exit 1
+STUB
+# tart stub: logs its arguments; "stop NAME" removes NAME's line from tart-procs unless STUB_TART_STOP_FAIL is set.
+cat >"${BIN}/tart" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"${S}/tart.argv"
+if [[ "\$1" == stop && -z "\${STUB_TART_STOP_FAIL:-}" && -f "${S}/tart-procs" ]]; then
+  grep -v " \$2\\\$" "${S}/tart-procs" >"${S}/tart-procs.tmp" || true
+  cat "${S}/tart-procs.tmp" >"${S}/tart-procs"
+fi
+exit 0
+STUB
 chmod +x "${BIN}"/*
 
 export PATH="${BIN}:${PATH}"
@@ -262,7 +324,7 @@ export CONTAINER_BIN="${BIN}/container" CURL_BIN="${BIN}/curl" DF_BIN="${BIN}/df
 export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" LAUNCHCTL_BIN="${BIN}/launchctl" SLEEP_BIN="${BIN}/sleep-stub"
 export NOS_STATE_DIR="${S}/state" NOS_PF_OK_FILE="${S}/pf.ok" NOS_DISK_PATH="${S}" NTFY_TOPIC=stubtopic
 export NOS_INTERVAL=60
-export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net"
+export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net" PGREP_BIN="${BIN}/pgrep" TART_BIN="${BIN}/tart"
 
 # reset [VAR_VALUE]: fresh state; pf ok file fresh; the org variable set (default mimolette).
 reset() {
@@ -272,7 +334,9 @@ reset() {
   printf '%s' "${1-mimolette}" >"${S}/var.value"
 }
 sup() { /bin/bash "${SCRIPT}" "$@" 2>>"${S}/sup.err"; }
-runs() { count '^run ' "${S}/container.argv"; }
+# runs: runner-slot VM starts only; the holder VM's starts are holder_runs.
+runs() { count '^run .*--name mimolette-' "${S}/container.argv"; }
+holder_runs() { count '^run .*--name nos-net-holder ' "${S}/container.argv"; }
 # age_incident SECS: move the open incident's start SECS seconds into the past (the 1-hour clock, without waiting).
 age_incident() {
   local old
@@ -309,7 +373,7 @@ check_eq "restarts_slot_after_container_exits: one more run" 3 runs
 last_run="$(grep '^run ' "${S}/container.argv" | tail -n 1)"
 check "restarts_slot_after_container_exits: the new run is slot 1" grep -qE -e '--name mimolette-1-' <<<"${last_run}"
 check "restarts_slot_after_container_exits: old runner deleted" grep -qE '^DELETE .*/orgs/nightowlstudiollc/actions/runners/101 ' "${S}/requests.log"
-check_eq "restarts_slot_after_container_exits: two running" 2 count . "${S}/running"
+check_eq "restarts_slot_after_container_exits: two runner VMs running" 2 count '^mimolette-' "${S}/running"
 
 echo "-- container_run_has_no_mount_or_volume_flags"
 check "container_run_has_no_mount_or_volume_flags: runs were made" grep -q '^run ' "${S}/container.argv"
@@ -1241,19 +1305,292 @@ check_not "run removes the obsolete token-alerted mark" test -e "${S}/state/toke
 check_not "run removes the obsolete subnet-alerted mark" test -e "${S}/state/subnet-alerted"
 check_not "run removes the obsolete variable-write-alerted mark" test -e "${S}/state/variable-write-alerted"
 
-# --- Gateway check and ordered rebuild (incident 2026-12-02).
+# --- Gateway check and ordered rebuild (incident 2026-12-02, drill 2026-12-03).
 REQ="${S}/net/rebuild-request"
 ACK="${S}/net/macos-ack"
+MFAULT="${S}/net/macos-gw-missing"
 GL="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
 L_GATEWAY="NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
+L_CANARY="NOS Linux: VM network broken, rebuild failed. Jobs on GitHub runners."
 req() { sed -n "s/^$1=//p" "${REQ}" 2>/dev/null; }
 stops() { count '^stop mimolette-' "${S}/container.argv"; }
+holder_stops() { count '^stop nos-net-holder$' "${S}/container.argv"; }
 # nogw [ENV=VAL...]: one pass with no Linux gateway on any host interface.
 nogw() { env STUB_NO_GW=1 "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true; }
 # ack_released: the macOS supervisor's answer to the current request, beat now.
 ack_released() { printf 'req=%s\nstate=released\nbeat=%s\n' "$(req id)" "$(date +%s)" >"${ACK}"; }
+# mac_report [AGE]: the macOS supervisor's "my VM runs and my gateway is gone" report, beat AGE seconds ago (default 0).
+mac_report() { printf 'state=missing\nvm=mimolette-macos-1\nbeat=%s\n' "$(($(date +%s) - ${1:-0}))" >"${MFAULT}"; }
+# drain_req [AT_AGE]: a rebuild request in its drain phase, begun AT_AGE seconds ago (default 0).
+drain_req() {
+  mkdir -p "${S}/net"
+  printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - ${1:-0}))" >"${REQ}"
+}
+# shared OWNER: switch the stubs to the drill's shared-bridge layout; OWNER (linux | macos | none) holds the gateway.
+shared() {
+  : >"${S}/shared"
+  echo "$1" >"${S}/bridge"
+}
+# first_run_name: the --name of the first container run in the log.
+first_run_name() { grep '^run ' "${S}/container.argv" | head -n 1 | sed 's/.*--name \([^ ]*\) .*/\1/'; }
 
-echo "-- gateway_missing_detected: VMs listed and no gateway for NOS_GW_MISS_PASSES passes -> rebuild request"
+echo "-- holder_started_first_and_never_a_runner"
+reset
+sup once
+check "holder: one holder start" test "$(holder_runs)" -eq 1
+check_eq "holder: two runner starts" 2 runs
+check "holder: the holder starts before the runners" test "$(first_run_name)" = nos-net-holder
+check "holder: its command is sleep, from the runner image" grep -qE \
+  '^run -d --rm --name nos-net-holder -c 1 -m 1g --entrypoint /bin/sleep nos-runner:2\.338\.2-[0-9a-f]{12} infinity$' "${S}/container.argv"
+check_not "holder: no env file" grep -q -e '--env-file' "${S}/holder.argv"
+check_eq "holder: no JIT minted for it" 2 count 'generate-jitconfig' "${S}/requests.log"
+check "holder: state file" grep -qE '^started=[0-9]+$' "${S}/state/holder"
+check_not "holder: no mount or volume flags" grep -qE -e '( )(-v|--volume|--mount)( |=|$)' "${S}/holder.argv"
+sup once
+check_eq "holder: a listed holder is not started again" 1 holder_runs
+check_eq "holder: still two runner starts" 2 runs
+
+echo "-- holder_never_replaced_by_idle_rule_failover_or_signal"
+reset
+sup once
+age_slot 1
+age_slot 2
+NOS_IDLE_MAX_S=3600 sup once
+NOS_IDLE_MAX_S=3600 sup once
+check "holder idle: a runner slot was restarted" test "$(stops)" -ge 1
+check "holder idle: the holder was not stopped" test "$(holder_stops)" -eq 0
+STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "holder failover: idle slots stopped, holder kept" 0 holder_stops
+check "holder failover: still listed" grep -qx nos-net-holder "${S}/running"
+reset
+bg_run
+wait_runs 2
+end_pid TERM
+check "holder SIGTERM: idle slots stopped" test "$(stops)" -eq 2
+check_eq "holder SIGTERM: holder kept" 0 holder_stops
+check "holder SIGTERM: logged" grep -q 'holder nos-net-holder left running' "${S}/sup.err"
+reset
+bg_run
+wait_runs 2
+end_pid HUP
+check_eq "holder SIGHUP: holder kept" 0 holder_stops
+sup once
+check_eq "holder adopted after a restart: not started again" 1 holder_runs
+
+echo "-- holder_restarted_when_gone"
+reset
+sup once
+# holder_gone: the holder VM exited (it leaves the stub's running list).
+holder_gone() {
+  grep -vx nos-net-holder "${S}/running" >"${S}/running.tmp" || true
+  cat "${S}/running.tmp" >"${S}/running"
+}
+sed "s/^started=.*/started=$(($(date +%s) - 600))/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+holder_gone
+sup once
+check_eq "holder gone: started again" 2 holder_runs
+check "holder gone: logged" grep -q 'holder: nos-net-holder is gone (started [0-9]*); starting it again' "${S}/sup.err"
+# A holder that exits soon after each start: each exit is a failed try; the runner VMs wait until the limit.
+reset
+sup once
+for _ in 1 2 3; do
+  holder_gone
+  sup once
+done
+check_eq "holder exits at once: started again on each pass" 4 holder_runs
+check_eq "holder exits at once: each exit counted" 3 count 'exited within 300 s of its start' "${S}/sup.err"
+check "holder exits at once: ALERT class=none" grep -q 'ALERT class=none pool=nos kind=holder-exit$' "${S}/sup.err"
+check_not "holder exits at once: not the plain gone line" grep -q 'is gone (started' "${S}/sup.err"
+check_eq "holder exits at once: one L-HOLDER page at the limit" 1 count 'kind=L-HOLDER' "${S}/sup.err"
+
+echo "-- holder_start_failure_holds_runners_then_pages"
+reset
+STUB_HOLDER_RUN_FAIL=1 sup once
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder fails: runner VMs wait before the limit" 0 runs
+check_eq "holder fails: a try on each pass" 2 count 'holder: container run nos-net-holder failed' "${S}/sup.err"
+check "holder fails: ALERT class=none" grep -q 'ALERT class=none pool=nos kind=holder-start$' "${S}/sup.err"
+check "holder fails: the wait is logged" grep -q 'no runner VM starts while nos-net-holder is retried (2 of 3' "${S}/sup.err"
+check_eq "holder fails: no push before the limit" 0 count . "${S}/ntfy.log"
+check_not "holder fails: not a failed pass" test -e "${S}/state/incident"
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder fails 3 times: one page" 1 count . "${S}/ntfy.log"
+check "holder fails 3 times: ALERT class=page kind=L-HOLDER" grep -q 'ALERT class=page pool=nos kind=L-HOLDER$' "${S}/sup.err"
+check "holder fails 3 times: page text" grep -qx 'NOS Linux: network-keeper VM will not start. Runners started without it.' "${S}/ntfy.msg"
+check "holder fails 3 times: link to section 13" grep -q 'nos-runner.md#13-the-job-vms-have-no-gateway$' "${S}/ntfy.click"
+check_eq "holder fails 3 times: runner VMs start anyway" 2 runs
+STUB_HOLDER_RUN_FAIL=1 sup once
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder still fails: tried on every pass" 5 holder_runs
+check_eq "holder still fails: logged up to the limit only" 3 count 'holder: container run nos-net-holder failed' "${S}/sup.err"
+check_eq "holder still fails: no second page" 1 count . "${S}/ntfy.log"
+sup once
+check "holder fails: started once it works" grep -qx nos-net-holder "${S}/running"
+check "holder fails: count kept until 300 s up" test -e "${S}/state/holder-tries"
+sed "s/^started=.*/started=$(($(date +%s) - 300))/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+sup once
+check_not "holder up 300 s: count cleared" test -e "${S}/state/holder-tries"
+check_not "holder up 300 s: page mark cleared" test -e "${S}/state/holder-paged"
+holder_gone
+sed "s/^started=.*/started=$(($(date +%s) - 600))/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+for _ in 1 2 3; do STUB_HOLDER_RUN_FAIL=1 sup once; done
+check_eq "new failure run: pages again" 2 count . "${S}/ntfy.log"
+# An unsent page (no topic) is sent on the next failed try.
+reset
+for _ in 1 2 3; do STUB_HOLDER_RUN_FAIL=1 NTFY_TOPIC='' sup once; done
+check_not "holder page unsent: not marked paged" test -e "${S}/state/holder-paged"
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder page unsent: sent on the next try" 1 count . "${S}/ntfy.log"
+# A bad NOS_HOLDER_START_TRIES falls back to 3; 1 pages on the first failure and holds nothing.
+reset
+for _ in 1 2; do STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=x sup once; done
+check_eq "bad tries setting: falls back to 3" 0 runs
+check "bad tries setting: logged" grep -q "NOS_HOLDER_START_TRIES='x' is not a whole number above 0; using 3" "${S}/sup.err"
+reset
+STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=1 sup once
+check_eq "tries 1: page at once" 1 count . "${S}/ntfy.log"
+check_eq "tries 1: runner VMs start" 2 runs
+
+echo "-- holder_image_swap: a spare on the new image runs before the old holder stops"
+NEW=nos-runner:2.338.2-bbbbbbbbbbbb
+NEW2=nos-runner:2.339.0-cccccccccccc
+spare_runs() { count '^run .*--name nos-net-holder-2 ' "${S}/container.argv"; }
+hstate() { sed -n "s/^$1=//p" "${S}/state/holder"; }
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+check_eq "swap: spare started on the new image" 1 count "^run .*--name nos-net-holder-2 .*${NEW} infinity" "${S}/container.argv"
+check "swap: swap in progress" test -e "${S}/state/holder-swap"
+check_eq "swap: old holder not stopped yet" 0 holder_stops
+check_eq "swap: two holders run" 2 count '^nos-net-holder' "${S}/running"
+NOS_IMAGE="${NEW}" sup once
+check "swap: the spare was checked" grep -qx nos-net-holder-2 "${S}/exec.names"
+check "swap: the spare is the holder" test "$(hstate name)" = nos-net-holder-2
+check_eq "swap: on the new image" "${NEW}" hstate image
+check_eq "swap: the old holder stopped" 1 holder_stops
+check "swap: the spare started before the old holder stopped" test "$(grep -n -- '--name nos-net-holder-2 ' "${S}/order.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -nx 'container stop nos-net-holder' "${S}/order.log" | head -n 1 | cut -d: -f1)"
+check_not "swap: done" test -e "${S}/state/holder-swap"
+check_eq "swap: runner VMs untouched" 0 stops
+NOS_IMAGE="${NEW}" sup once
+check "swap: stable afterward" test "$(spare_runs)" -eq 1
+check_eq "swap: no further stop" 1 holder_stops
+NOS_IMAGE="${NEW2}" sup once
+NOS_IMAGE="${NEW2}" sup once
+check_eq "swap back: the first name is the holder again" nos-net-holder hstate name
+check_eq "swap back: on the newer image" "${NEW2}" hstate image
+check_eq "swap back: the -2 holder stopped" 1 count '^stop nos-net-holder-2$' "${S}/container.argv"
+check_eq "swap: no page" 0 count . "${S}/ntfy.log"
+
+echo "-- holder_image_swap_failure_keeps_the_old_holder"
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+STUB_CANARY_SPARE="canary gw=fail dns=fail gh=fail" NOS_IMAGE="${NEW}" sup once
+check_eq "swap fails: the spare stopped" 1 count '^stop nos-net-holder-2$' "${S}/container.argv"
+check_eq "swap fails: the old holder kept" 0 holder_stops
+check "swap fails: the old holder still listed" grep -qx nos-net-holder "${S}/running"
+check_not "swap fails: the old holder keeps its name" grep -qx 'name=nos-net-holder-2' "${S}/state/holder"
+check "swap fails: logged" grep -q 'spare nos-net-holder-2 on .* failed its check (fault' "${S}/sup.err"
+check_not "swap fails: not a canary fault of the holder" test -e "${S}/state/canary-miss"
+check_eq "swap fails: no page" 0 count . "${S}/ntfy.log"
+NOS_IMAGE="${NEW}" sup once
+check_eq "swap fails: no new try before the retry time" 1 spare_runs
+NOS_IMAGE="${NEW}" NOS_HOLDER_SWAP_RETRY_S=0 sup once
+check_eq "swap fails: tried again at the next check" 2 spare_runs
+reset
+sup once
+STUB_SPARE_RUN_FAIL=1 NOS_IMAGE="${NEW}" sup once
+check "spare does not start: logged" grep -q 'spare nos-net-holder-2 on .* did not start (rc 1); nos-net-holder kept' "${S}/sup.err"
+check "spare does not start: old holder still listed" grep -qx nos-net-holder "${S}/running"
+check_not "spare does not start: no swap in progress" test -e "${S}/state/holder-swap"
+
+echo "-- holder_image_swap_cut_short: each crash point leaves a state the next pass settles"
+# The old holder exits during the overlap: the spare becomes the holder, and no new holder starts.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+holder_gone
+NOS_IMAGE="${NEW}" sup once
+check_eq "old gone: the spare is the holder" nos-net-holder-2 hstate name
+check_eq "old gone: no holder start" 1 holder_runs
+check_not "old gone: swap file cleared" test -e "${S}/state/holder-swap"
+# Crash after the spare was named the holder, before the old one stopped: the next pass stops the old one.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+printf 'started=%s\nimage=%s\nname=nos-net-holder-2\n' "$(date +%s)" "${NEW}" >"${S}/state/holder"
+NOS_IMAGE="${NEW}" sup once
+check_eq "named, not stopped: the old holder stopped" 1 holder_stops
+check "named, not stopped: the spare runs" grep -qx nos-net-holder-2 "${S}/running"
+check_not "named, not stopped: swap file cleared" test -e "${S}/state/holder-swap"
+# The spare is gone with the swap file left: the swap is dropped and the old holder stays.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+grep -vx nos-net-holder-2 "${S}/running" >"${S}/running.tmp" || true
+cat "${S}/running.tmp" >"${S}/running"
+sup once
+check "spare gone: logged" grep -q 'spare nos-net-holder-2 is gone; image swap dropped, nos-net-holder kept' "${S}/sup.err"
+check "spare gone: old holder kept" grep -qx nos-net-holder "${S}/running"
+check_eq "spare gone: nothing stopped" 0 holder_stops
+# Two holders and no swap file (state lost): the one the state does not name stops.
+reset
+sup once
+echo nos-net-holder-2 >>"${S}/running"
+sup once
+check_eq "two holders, no swap: the unnamed one stopped" 1 count '^stop nos-net-holder-2$' "${S}/container.argv"
+check_eq "two holders, no swap: the named one kept" 0 holder_stops
+# A fault during the overlap: no swap step, both run; the rebuild stops both and drops the swap.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+NOS_IMAGE="${NEW}" nogw
+check "fault in overlap: swap kept" test -e "${S}/state/holder-swap"
+check_eq "fault in overlap: neither holder stopped" 0 count '^stop nos-net-holder' "${S}/container.argv"
+check_not "fault in overlap: the spare not checked" grep -qx nos-net-holder-2 "${S}/exec.names"
+NOS_IMAGE="${NEW}" nogw
+NOS_IMAGE="${NEW}" nogw
+check_eq "fault in overlap: rebuild ordered" drain req phase
+check_eq "fault in overlap: both holders stopped" 2 count '^stop nos-net-holder' "${S}/container.argv"
+check_not "fault in overlap: swap dropped" test -e "${S}/state/holder-swap"
+
+echo "-- holder_switch_off"
+reset
+sup once
+NOS_HOLDER=0 sup once
+check_eq "holder off: a listed holder is stopped" 1 holder_stops
+NOS_HOLDER=0 sup once
+check_eq "holder off: not started again" 1 holder_runs
+reset
+NOS_HOLDER=0 sup once
+check_eq "holder off from the start: never started" 0 holder_runs
+
+echo "-- holder_stopped_by_the_lan_guard"
+reset
+sup once
+NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
+check_eq "pf stale: holder stopped with the slots" 1 holder_stops
+NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
+check_eq "pf stale: holder not started while it lasts" 1 holder_runs
+sup once
+check_eq "pf back: holder started again" 2 holder_runs
+# With no holder listed, a stop keeps the holder state (its start time spots an early exit).
+holder_gone
+NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
+check "pf stale, holder already gone: state kept" grep -q '^started=' "${S}/state/holder"
+reset
+NOS_SLOTS=0 sup once
+STUB_VM_IP=10.0.5.2/24 NOS_SLOTS=0 sup once || true
+check "holder off the subnet: is a network fault" grep -q 'VM nos-net-holder 10.0.5.2/24 is outside 192.168.64.0/24' "${S}/sup.err"
+check_eq "holder off the subnet: stopped" 1 holder_stops
+# A spare holder (the other name, during an image move) is checked too.
+reset
+mkdir -p "${S}"
+echo nos-net-holder-2 >"${S}/running"
+STUB_VM_IP=10.0.5.2/24 NOS_SLOTS=0 sup once || true
+check "spare holder off the subnet: is a network fault" grep -q 'VM nos-net-holder-2 10.0.5.2/24 is outside 192.168.64.0/24' "${S}/sup.err"
+
+echo "-- gateway_missing_detected: VMs listed and no gateway on NOS_GW_MISS_PASSES fault passes -> rebuild request"
 reset
 mkdir -p "${S}/state"
 # An attempt older than the 24-hour window does not count.
@@ -1263,33 +1600,38 @@ check_eq "detect: two slots up" 2 runs
 nogw
 nogw
 check_not "detect: no request after two passes" test -e "${REQ}"
-check_eq "detect: miss count 2" 2 cat "${S}/state/gw-miss"
+check_eq "detect: two fault passes recorded" 2 count . "${S}/state/gw-miss"
 check_eq "detect: nothing stopped yet" 0 stops
 nogw
 check "detect: request written on the third pass" test -e "${REQ}"
 check_eq "detect: phase drain" drain req phase
 check "detect: beat written" grep -qE '^beat=[0-9]{10,}$' "${REQ}"
 check_eq "detect: both Linux VMs stopped" 2 stops
+check_eq "detect: the holder stopped too" 1 holder_stops
 check_eq "detect: one attempt in the window" 1 count "^$(req id)\$" "${S}/state/gw-attempts"
-check "detect: logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs' "${S}/sup.err"
-check "detect: decoy 192.168.64.10 did not count as the gateway" grep -q 'gateway 192.168.64.1 is on no host interface while Linux VMs run (pass 3 of 3)' "${S}/sup.err"
+check "detect: logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs and the holder' "${S}/sup.err"
+check "detect: decoy 192.168.64.10 did not count as the gateway" \
+  grep -q 'gateway 192.168.64.1 is on no host interface while Linux VMs run (fault pass 3 of 3 in 900 s)' "${S}/sup.err"
 check "detect: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "${S}/state/incident"
 check_eq "detect: no push" 0 count . "${S}/ntfy.log"
 check_eq "detect: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
 
-echo "-- ordered_rebuild: waits for the macOS runner, then Linux starts first, then the request ends"
+echo "-- ordered_rebuild: waits for proof the macOS VM is gone, then the holder, then the runners, then the request ends"
 nogw STUB_PEER_GW=1
-check_eq "order: still drain while the macOS gateway is up and no answer" drain req phase
+check_eq "order: still drain while the macOS runner has not answered" drain req phase
 check_eq "order: no Linux start while waiting" 2 runs
 check "order: runners deleted during drain" grep -qE '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
-check "order: wait logged" grep -q 'waiting for the macOS runner to end its VM' "${S}/sup.err"
+check "order: wait logged" grep -q 'waiting for the macOS runner to end its VM and answer released' "${S}/sup.err"
 nogw STUB_PEER_GW=1
 check_eq "order: still no Linux start on the next pass" 2 runs
 ack_released
+: >"${S}/container.argv"
 nogw STUB_PEER_GW=1
-check_eq "order: phase start after the macOS answer" start req phase
-check_eq "order: the Linux VMs start in that pass" 4 runs
-check "order: logged" grep -q 'Linux VMs stopped and the macOS runner answered released; starting the Linux VMs first' "${S}/sup.err"
+check_eq "order: phase start after the answer and no tart run process" start req phase
+check_eq "order: the holder starts first" nos-net-holder first_run_name
+check_eq "order: then the two runners, in that pass" 2 runs
+check "order: pgrep looked for tart run" grep -qF -- '-lf (^|/)tart run( |$)' "${S}/pgrep.argv"
+check "order: logged" grep -q 'the macOS runner answered released and no tart run process is left; starting the Linux VMs first' "${S}/sup.err"
 nogw STUB_PEER_GW=1
 check "order: request kept while the gateway is not back" test -e "${REQ}"
 sup once
@@ -1297,41 +1639,199 @@ check_not "order: request removed once the gateway is back" test -e "${REQ}"
 check "order: logged" grep -q 'gateway 192.168.64.1 is back; the macOS runner may start again' "${S}/sup.err"
 check_not "order: incident ended" test -e "${S}/state/incident"
 check_eq "order: no push for a repaired fault" 0 count . "${S}/ntfy.log"
-check_eq "order: no extra starts" 4 runs
+check_eq "order: no extra starts" 2 runs
+check_eq "order: one holder start" 1 holder_runs
 
-echo "-- ordered_rebuild_peer_gateway_gone: no answer, but no host interface holds 192.168.65.1 -> go on"
+echo "-- defect_1_gateway_gone_is_not_released: 192.168.65.1 absent while a tart run process lives (drill 12:14:58)"
+# Live: the Linux stop removed the shared bridge, so 192.168.65.1 was on no interface; the old code read "released".
+
+# The macOS VM (PID 21862) ran on with no gateway.
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
-nogw
-check_eq "peer gone: phase start" start req phase
-check "peer gone: logged" grep -q 'no host interface holds the macOS gateway 192.168.65.1' "${S}/sup.err"
-check_eq "peer gone: Linux VMs started" 2 runs
+sup once
+: >"${S}/container.argv"
+drain_req
+STUB_PGREP=0 nogw
+check_eq "defect 1: no answer, macOS gateway gone, tart run alive: still drain" drain req phase
+check_eq "defect 1: no Linux start" 0 runs
+check_eq "defect 1: no holder start" 0 holder_runs
+check_eq "defect 1: holder stopped for the rebuild" 1 holder_stops
+check_not "defect 1: the old inference is gone" grep -q 'no host interface holds the macOS gateway' "${S}/sup.err"
+STUB_PGREP=1 nogw
+check_eq "defect 1: no answer and no tart run process: still drain (an answer is required)" drain req phase
+ack_released
+STUB_PGREP=0 nogw
+check_eq "defect 1: answer, but a tart run process lives: still drain" drain req phase
+check "defect 1: logged" grep -q 'but a tart run process is still alive; waiting' "${S}/sup.err"
+STUB_PGREP=3 nogw
+check_eq "defect 1: pgrep error: still drain" drain req phase
+check "defect 1: pgrep error logged" grep -q 'pgrep failed (exit 3)' "${S}/sup.err"
+STUB_PGREP=1 nogw
+check_eq "defect 1: answer and no tart run process: start" start req phase
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 printf 'req=1700000000\nstate=released\nbeat=%s\n' "$(($(date +%s) - 600))" >"${ACK}"
 nogw STUB_PEER_GW=1
 check_eq "old answer: an answer older than 120 s does not count" drain req phase
+printf 'req=1699999999\nstate=released\nbeat=%s\n' "$(date +%s)" >"${ACK}"
+nogw
+check_eq "other request: an answer to another request does not count" drain req phase
+printf 'req=1700000000\nstate=capped\nbeat=%s\n' "$(date +%s)" >"${ACK}"
+nogw
+check_eq "capped: a withdrawn answer does not count" drain req phase
+printf 'req=\nstate=stopped\nbeat=%s\n' "$(($(date +%s) - 5000))" >"${ACK}"
+nogw
+check_eq "stopped: the macOS supervisor exited after its VM: start" start req phase
+check "stopped: logged" grep -q 'the macOS supervisor answered stopped and no tart run process is left' "${S}/sup.err"
+reset
+drain_req
+nogw NOS_PEER_GW=''
+check_eq "no macOS runner configured: start" start req phase
+
+echo "-- silent_macos_supervisor: no answer in 120 s and only the runner's VM -> stop it once, then rebuild"
+MACVM="21862 /opt/homebrew/bin/tart run --no-graphics mimolette-macos-1700000000"
+FOREIGNVM="31337 /opt/homebrew/bin/tart run my-dev-vm"
+reset
+drain_req 60
+echo "${MACVM}" >"${S}/tart-procs"
+nogw
+check_eq "silent: under 120 s, still drain" drain req phase
+check_not "silent: under 120 s, nothing stopped" test -e "${S}/tart.argv"
+drain_req 130
+: >"${S}/container.argv"
+nogw
+check_eq "silent: the runner VM stopped by name" "stop mimolette-macos-1700000000" cat "${S}/tart.argv"
+check "silent: the stop logged" grep -q 'gave no answer in 120 s; stopping the macOS runner VM mimolette-macos-1700000000 (a job on it is lost)' "${S}/sup.err"
+check_eq "silent: then phase start" start req phase
+check_eq "silent: the holder starts first" nos-net-holder first_run_name
+check "silent: why logged" grep -q 'this supervisor stopped the macOS runner VM (mimolette-macos-1700000000), and no tart run process is left' "${S}/sup.err"
+# A VM that does not go away, or comes back: never stopped twice for one request.
+reset
+drain_req 130
+echo "${MACVM}" >"${S}/tart-procs"
+STUB_TART_STOP_FAIL=1 nogw
+check_eq "silent, VM stays: still drain" drain req phase
+check "silent, VM stays: wait logged" grep -q 'but a tart run process is still alive (pgrep exit 0); waiting' "${S}/sup.err"
+STUB_TART_STOP_FAIL=1 nogw
+STUB_TART_STOP_FAIL=1 nogw
+check_eq "silent, VM stays: one stop per request" 1 count . "${S}/tart.argv"
+check "silent, VM stays: the second wait logged" grep -q 'runs again after this supervisor stopped it once for this request' "${S}/sup.err"
+check_eq "silent, VM stays: no Linux start" 0 holder_runs
+# No answer and no tart run at all: an old or stopped macOS supervisor does not hold the rebuild (either install order).
+reset
+drain_req 130
+nogw
+check_eq "no answer, no VM: start" start req phase
+check "no answer, no VM: logged" grep -q 'gave no answer in 120 s and no tart run process is left (it is down or runs older code)' "${S}/sup.err"
+check_not "no answer, no VM: nothing stopped" test -e "${S}/tart.argv"
+# An answer with a runner VM still alive is the old wait: nothing is stopped.
+reset
+drain_req 600
+echo "${MACVM}" >"${S}/tart-procs"
+ack_released
+nogw
+check_eq "answered, VM alive: still drain" drain req phase
+check_not "answered, VM alive: nothing stopped" test -e "${S}/tart.argv"
+# pgrep found something but printed no line: a plain wait, no stop, no page.
+reset
+drain_req 130
+printf ' \n' >"${S}/tart-procs"
+nogw
+check_eq "unreadable pgrep: still drain" drain req phase
+check_not "unreadable pgrep: nothing stopped" test -e "${S}/tart.argv"
+check_eq "unreadable pgrep: no page" 0 count . "${S}/ntfy.log"
+check "unreadable pgrep: logged" grep -q 'pgrep found a tart run process but printed no usable line' "${S}/sup.err"
+# The same wait 10 minutes after the drain began: jobs move and one L-STUCK page goes out per request.
+reset
+sup once
+drain_req 600
+printf ' \n' >"${S}/tart-procs"
+nogw
+nogw
+check_eq "stuck drain: still drain" drain req phase
+check_not "stuck drain: nothing stopped" test -e "${S}/tart.argv"
+check_eq "stuck drain: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_eq "stuck drain: one page over two passes" 1 count . "${S}/ntfy.log"
+check "stuck drain: L-STUCK text" grep -qx 'NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners.' "${S}/ntfy.msg"
+check_eq "stuck drain: link" "${GL}" cat "${S}/ntfy.click"
+check "stuck drain: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-STUCK$' "${S}/sup.err"
+NOS_GW_DRAIN_PAGE_S=10m nogw
+check "bad NOS_GW_DRAIN_PAGE_S: logged" grep -q "NOS_GW_DRAIN_PAGE_S='10m' is not a whole number above 0; using 600" "${S}/sup.err"
+# The guard cannot be written: no stop.
+reset
+drain_req 130
+echo "${MACVM}" >"${S}/tart-procs"
+mkdir -p "${S}/state/gw-mac-stopped"
+nogw
+check_not "unwritable guard: nothing stopped" test -e "${S}/tart.argv"
+check "unwritable guard: logged" grep -q 'gw-mac-stopped, so the macOS runner VM is not stopped' "${S}/sup.err"
+NOS_PEER_ANSWER_S=x nogw
+check "bad NOS_PEER_ANSWER_S: logged" grep -q "NOS_PEER_ANSWER_S='x' is not a whole number above 0; using 120" "${S}/sup.err"
+
+echo "-- foreign_tart_vm: blocks the rebuild, is never stopped, one L-FOREIGN page per request"
+reset
+sup once
+# 300 s old: past the 120 s answer wait, under the 600 s L-STUCK limit (the first pass still stops the Linux VMs).
+drain_req 300
+printf '%s\n%s\n' "${FOREIGNVM}" "${MACVM}" >"${S}/tart-procs"
+nogw
+nogw
+check_eq "foreign: still drain" drain req phase
+check_not "foreign: no VM stopped, not even the runner's" test -e "${S}/tart.argv"
+check "foreign: wait logged" grep -q "another macOS VM is running (/opt/homebrew/bin/tart run my-dev-vm); it is not the runner's" "${S}/sup.err"
+check_eq "foreign: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_eq "foreign: one page over two passes" 1 count . "${S}/ntfy.log"
+check "foreign: L-FOREIGN text (approved)" grep -qx 'NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners.' "${S}/ntfy.msg"
+check_eq "foreign: link" "${GL}" cat "${S}/ntfy.click"
+check "foreign: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-FOREIGN$' "${S}/sup.err"
+echo "${MACVM}" >"${S}/tart-procs"
+ack_released
+nogw
+check_eq "foreign gone: still waits for the runner VM the macOS side answered for" drain req phase
+: >"${S}/tart-procs"
+nogw
+check_eq "foreign gone: the rebuild goes on by itself" start req phase
+check_eq "foreign gone: still one page" 1 count . "${S}/ntfy.log"
+# A new request is a new fault: it may page again.
+printf 'id=1700000500\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 300))" >"${REQ}"
+echo "${FOREIGNVM}" >"${S}/tart-procs"
+# The first pass stops the Linux VMs of the last start; the second reaches the macOS check.
+nogw
+nogw
+check_eq "foreign, new request: a second page" 2 count . "${S}/ntfy.log"
+# A foreign VM that blocked an old request and then ends: the L-STUCK clock starts at its end, so no second page yet.
+reset
+drain_req 3600
+echo "${FOREIGNVM}" >"${S}/tart-procs"
+nogw
+check_eq "foreign then other wait: L-FOREIGN only" 1 count . "${S}/ntfy.log"
+printf ' \n' >"${S}/tart-procs"
+nogw
+check_eq "foreign then other wait: no L-STUCK at once" 1 count . "${S}/ntfy.log"
+echo "$(($(date +%s) - 700))" >"${S}/state/gw-foreign-seen"
+nogw
+check_eq "foreign then other wait: L-STUCK 10 min after the foreign VM ended" 2 count . "${S}/ntfy.log"
+check "foreign then other wait: L-STUCK text" grep -qx 'NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners.' "${S}/ntfy.msg"
 
 echo "-- ordered_rebuild_waits_for_deregistration: a runner GitHub will not delete blocks the start"
 reset
 sup once
 nogw NOS_GW_MISS_PASSES=1
+ack_released
 nogw STUB_DELETE_BUSY=1
 check_eq "422: still drain" drain req phase
 check "422: logged" grep -q "waiting until slot 1's runner is deleted at GitHub" "${S}/sup.err"
 check_eq "422: no start" 2 runs
+ack_released
 nogw
-check_eq "422: deleted, macOS gateway absent, start" start req phase
+check_eq "422: deleted, answer and no tart run: start" start req phase
 
 echo "-- ordered_rebuild_timeouts: a drain or a start past its limit ends the try and frees the macOS runner"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"
+drain_req 100
 nogw STUB_PEER_GW=1 NOS_GW_DRAIN_MAX_S=50
 check_not "drain limit: request removed" test -e "${REQ}"
-check "drain limit: logged" grep -q 'did not let go within 50 s; this try failed' "${S}/sup.err"
+check "drain limit: logged" grep -q 'no proof within 50 s that the macOS VM is gone; this try failed' "${S}/sup.err"
+check_eq "drain limit: the holder starts again" 1 holder_runs
 reset
 mkdir -p "${S}/net"
 printf 'id=1700000000\nphase=start\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"
@@ -1344,6 +1844,120 @@ printf 'garbage\n' >"${REQ}"
 sup once
 check_not "garbled request: removed" test -e "${REQ}"
 
+echo "-- defect_3_vm_start_between_passes: the second half of the drill (11:55:54 to 11:57:05)"
+# Shared bridge held by Linux. The macOS VM is deleted at its idle limit: the bridge goes, 192.168.64.1 with it.
+reset
+shared linux
+sup once
+age_slot 1
+echo none >"${S}/bridge"
+NOS_IDLE_MAX_S=3600 sup once || true
+NOS_IDLE_MAX_S=3600 sup once || true
+check_eq "defect 3: two fault passes" 2 count . "${S}/state/gw-miss"
+check_eq "defect 3: the hourly idle restart did not run while the fault is counted" 0 stops
+check_eq "defect 3: no Linux VM started while counting" 2 runs
+check "defect 3: freeze logged" grep -q 'no Linux VM starts or restarts while the gateway fault is being counted' "${S}/sup.err"
+check_eq "defect 3: the bridge stayed gone" none cat "${S}/bridge"
+NOS_IDLE_MAX_S=3600 sup once || true
+check "defect 3: rebuild requested on the third fault pass" test -e "${REQ}"
+check_eq "defect 3: phase drain" drain req phase
+# A VM start elsewhere brings 192.168.64.1 back between fault passes: the count is not reset.
+reset
+shared none
+sup once
+echo none >"${S}/bridge"
+sup once || true
+check_eq "between: one fault pass" 1 count . "${S}/state/gw-miss"
+echo linux >"${S}/bridge"
+sup once
+check_eq "between: a clean pass keeps the count" 1 count . "${S}/state/gw-miss"
+echo none >"${S}/bridge"
+sup once || true
+sup once || true
+check "between: rebuild on the third fault pass in the window" test -e "${REQ}"
+# A fault pass older than the window does not count.
+reset
+shared none
+sup once
+echo none >"${S}/bridge"
+mkdir -p "${S}/state"
+printf '%s\n%s\n' "$(($(date +%s) - 1000))" "$(($(date +%s) - 950))" >"${S}/state/gw-miss"
+sup once || true
+check_not "window: two old fault passes and one new: no rebuild" test -e "${REQ}"
+check_eq "window: old lines dropped" 1 count . "${S}/state/gw-miss"
+# A bad window is logged and replaced; a window too short for the pass interval is widened (2 x 3 x 60 s here).
+reset
+shared none
+sup once
+echo none >"${S}/bridge"
+NOS_GW_MISS_WINDOW_S=abc sup once || true
+check "window: a bad value is logged" grep -q "NOS_GW_MISS_WINDOW_S='abc' is not whole seconds; using 900" "${S}/sup.err"
+NOS_GW_MISS_WINDOW_S=0900 sup once || true
+check "window: a zero-padded value is logged, not read as octal" grep -q "NOS_GW_MISS_WINDOW_S='0900' is not whole seconds" "${S}/sup.err"
+echo "$(($(date +%s) - 200))" >"${S}/state/gw-miss"
+NOS_GW_MISS_WINDOW_S=10 sup once || true
+check_eq "window: widened to 360 s, so a pass 200 s old still counts" 2 count . "${S}/state/gw-miss"
+check "window: widening logged" grep -q 'NOS_GW_MISS_WINDOW_S=10 is shorter than 2 x 3 passes x 60 s; using 360' "${S}/sup.err"
+
+echo "-- macos_side_detection: the macOS runner's fault report counts toward the same rebuild"
+# Linux holds the bridge; the macOS VM runs with no gateway (drill 10:55:30) and reports it.
+reset
+shared linux
+sup once
+mac_report 30
+sup once || true
+check_eq "macOS report: one fault pass" 1 count . "${S}/state/gw-miss"
+check "macOS report: logged" grep -q 'the macOS runner reports its gateway 192.168.65.1 on no host interface while its VM runs (fault pass 1 of 3' "${S}/sup.err"
+check "macOS report: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "${S}/state/incident"
+: >"${S}/container.argv"
+age_slot 1
+NOS_IDLE_MAX_S=3600 sup once || true
+check_eq "macOS report: the same report counts once" 1 count . "${S}/state/gw-miss"
+check "macOS report: the beat counted is on disk" test -s "${S}/state/gw-peer-seen"
+check_eq "macOS report: still a fault while fresh: no idle restart" 0 stops
+check_eq "macOS report: still a fault while fresh: no start" 0 runs
+check "macOS report: still a failed pass" grep -qx 'cause=gw-repair' "${S}/state/incident"
+mac_report 20
+sup once || true
+mac_report 10
+sup once || true
+check "macOS report: rebuild on the third report" test -e "${REQ}"
+check_eq "macOS report: Linux VMs and holder stopped" 2 stops
+check_eq "macOS report: holder stopped" 1 holder_stops
+# After the give-up, a fresh report keeps the give-up between new reports (no flapping of NOS_RUNNER).
+reset
+shared linux
+sup once
+mkdir -p "${S}/state"
+: >"${S}/state/gw-gave-up"
+mac_report 30
+sup once || true
+sup once || true
+check "macOS report after give-up: still given up on the same report" test -e "${S}/state/gw-gave-up"
+check_eq "macOS report after give-up: jobs on GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_not "macOS report after give-up: not cleared" grep -q 'rebuild give-up cleared' "${S}/sup.err"
+/bin/rm -f "${MFAULT}"
+sup once
+check_not "macOS report gone: give-up cleared" test -e "${S}/state/gw-gave-up"
+reset
+sup once
+mac_report 300
+sup once
+check_not "macOS report: an old report is ignored" test -e "${S}/state/gw-miss"
+mac_report
+NOS_PEER_GW='' sup once
+check_not "macOS report: ignored with no macOS runner set" test -e "${S}/state/gw-miss"
+# The seen file cannot be written (a directory in its place): the report is not counted, so it cannot count every pass.
+reset
+shared linux
+sup once
+mkdir -p "${S}/state/gw-peer-seen"
+mac_report 30
+sup once || true
+sup once || true
+check_not "seen file unwritable: no fault pass counted" test -e "${S}/state/gw-miss"
+check "seen file unwritable: logged" grep -q 'gw-peer-seen; report not counted' "${S}/sup.err"
+
 echo "-- no_false_detection: GitHub down, ifconfig failing, or no VM listed -> no rebuild"
 reset
 sup once
@@ -1354,33 +1968,32 @@ for _ in 1 2 3 4; do STUB_IFCONFIG_FAIL=1 sup once || true; done
 check_not "ifconfig fails: no request" test -e "${REQ}"
 check "ifconfig fails: logged" grep -q 'ifconfig failed; gateway check skipped this pass' "${S}/sup.err"
 reset
-for _ in 1 2 3 4; do nogw STUB_RUN_EXITS=1; done
+for _ in 1 2 3 4; do nogw STUB_RUN_EXITS=1 NOS_HOLDER=0; done
 check_not "no VM listed: no request" test -e "${REQ}"
 check_not "no VM listed: no miss counted" test -e "${S}/state/gw-miss"
 reset
 for _ in 1 2 3 4; do nogw NOS_GW=''; done
 check_not "NOS_GW empty: check off" test -e "${REQ}"
 check_not "NOS_GW empty: no ifconfig call" test -e "${S}/ifconfig.argv"
+check_eq "NOS_GW empty: the holder still runs" 1 holder_runs
 
 echo "-- beat_without_token_or_checks: the request's beat is renewed even when the token or a self-check fails"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 STUB_TOKEN_FAIL=1 sup once || true
 check "no token: beat renewed" test "$(req beat)" -gt 1
 check_eq "no token: phase kept" drain req phase
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 STUB_LS_FAIL=1 sup once || true
 check "container down: beat renewed" test "$(req beat)" -gt 1
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 NOS_GW='' sup once || true
 check_not "check off: an old request is removed, not renewed" test -e "${REQ}"
 check "check off: logged" grep -q 'gateway check is off (NOS_GW is empty); removing the old rebuild request' "${S}/sup.err"
 
 echo "-- rebuild_never_pages_while_it_can_help"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 nogw STUB_PEER_GW=1
 age_incident 3700
 nogw STUB_PEER_GW=1
@@ -1397,11 +2010,12 @@ nogw
 nogw
 check_not "limit: no request" test -e "${REQ}"
 check "limit: give-up marker" test -e "${S}/state/gw-gave-up"
-check "limit: logged" grep -q 'still missing after 2 ordered rebuilds in 86400 s; giving up until it is back' "${S}/sup.err"
+check "limit: logged" grep -q 'gateway fault still there after 2 ordered rebuilds in 86400 s; giving up until it is gone' "${S}/sup.err"
 check "limit: cause gateway" grep -qx 'cause=gateway' "${S}/state/incident"
 check_eq "limit: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
 check_eq "limit: no page inside the hour" 0 count . "${S}/ntfy.log"
 check "limit: Linux VMs left running" test "$(stops)" -eq 0
+check_eq "limit: holder left running" 0 holder_stops
 age_incident 3700
 nogw
 check_eq "limit: one page after the hour" 1 count . "${S}/ntfy.log"
@@ -1433,6 +2047,175 @@ end_pid TERM
 check_not "stop: request removed on SIGTERM" test -e "${REQ}"
 check "stop: logged" grep -q 'ordered rebuild request removed, so the macOS runner goes on' "${S}/sup.err"
 check "stop: the RM_BIN stub removed it" grep -qF "${REQ}" "${S}/rm.argv"
+
+# --- Canary (the holder's view).
+# canary_due: make the holder and the last canary look old, so the next pass runs the canary.
+canary_due() {
+  local old
+  old="$(($(date +%s) - 600))"
+  sed "s/^started=.*/started=${old}/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+  if [[ -f "${S}/state/canary" ]]; then
+    sed "s/^at=.*/at=${old}/" "${S}/state/canary" >"${S}/state/canary.new" && cat "${S}/state/canary.new" >"${S}/state/canary"
+  fi
+}
+canary() { sed -n "s/^$1=//p" "${S}/state/canary" 2>/dev/null; }
+DEAD="canary gw=fail dns=fail gh=fail"
+
+echo "-- canary_waits_for_the_holder_and_its_interval"
+reset
+sup once
+sup once
+check_not "canary: not run on a young holder" test -e "${S}/exec.names"
+canary_due
+sup once
+check_eq "canary: run in the holder" nos-net-holder cat "${S}/exec.names"
+check "canary: result ok" test "$(canary result)" = ok
+check_eq "canary: gh ok" ok canary gh
+check_not "canary: no host probe when the canary is ok" test -e "${S}/host-probe.log"
+sup once
+check_eq "canary: not again inside its interval" 1 count . "${S}/exec.names"
+reset
+sup once
+canary_due
+NOS_CANARY_EVERY_S=0 sup once
+check_not "canary off: no exec" test -e "${S}/exec.names"
+
+echo "-- canary_fail_host_ok: a VM network fault -> jobs to GitHub-hosted runners and an ordered rebuild after 3 checks"
+# canary_fail N: N passes, each with a due canary that fails inside the holder while the host reaches GitHub.
+canary_fail() {
+  local i
+  for ((i = 0; i < $1; i += 1)); do
+    canary_due
+    STUB_CANARY="${DEAD}" sup once || true
+  done
+}
+# finish_rebuild: the macOS runner answers; one pass starts the Linux VMs, the next sees the gateway and ends the request.
+finish_rebuild() {
+  ack_released
+  sup once || true
+  sup once || true
+}
+reset
+sup once
+canary_fail 2
+check_eq "canary fault: two failed checks counted" 2 cat "${S}/state/canary-miss"
+check_eq "canary fault: result fault" fault canary result
+check_eq "canary fault: host ok" ok canary host
+check_eq "canary fault: NOS_RUNNER kept before the third" mimolette cat "${S}/var.value"
+check_not "canary fault: no incident before the third" test -e "${S}/state/incident"
+check_not "canary fault: no rebuild before the third" test -e "${REQ}"
+canary_fail 1
+check_eq "canary fault: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check "canary fault: logged" grep -q 'canary: inside nos-net-holder gw=fail dns=fail gh=fail while the host reaches GitHub (failed check 3 of 3)' "${S}/sup.err"
+check_eq "canary fault: rebuild ordered" drain req phase
+check "canary fault: rebuild cause logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs and the holder; cause: the holder VM cannot reach GitHub' "${S}/sup.err"
+check "canary fault: cause gw-repair, which never pages" grep -qx 'cause=gw-repair' "${S}/state/incident"
+check_eq "canary fault: both runner VMs stopped" 2 stops
+check_eq "canary fault: holder stopped" 1 holder_stops
+check_not "canary fault: count reset for the new holder" test -e "${S}/state/canary-miss"
+finish_rebuild
+check_not "canary rebuild: request ended" test -e "${REQ}"
+check "canary rebuild: proof still pending" test -e "${S}/state/canary-rebuild"
+check "canary rebuild: still cause gw-repair until a check" grep -qx 'cause=gw-repair' "${S}/state/incident"
+age_incident 7200
+sup once || true
+check_eq "canary rebuild: no page while the proof is pending" 0 count . "${S}/ntfy.log"
+canary_due
+sup once
+check_not "canary rebuild fixed it: mark cleared" test -e "${S}/state/canary-rebuild"
+check "canary rebuild fixed it: logged" grep -q 'canary: ok after the ordered rebuild; the rebuild fixed the fault' "${S}/sup.err"
+check_not "canary rebuild fixed it: incident ended" test -e "${S}/state/incident"
+check_eq "canary rebuild fixed it: no page at all" 0 count . "${S}/ntfy.log"
+# As for every cause, the supervisor never writes mimolette back; the watchdog does after healthy checks (runbook section 6).
+check_eq "canary rebuild fixed it: NOS_RUNNER left for the watchdog" ubuntu-latest cat "${S}/var.value"
+# A canary rebuild that no check proves within NOS_PAGE_AFTER_S turns into cause canary, so it can still page.
+reset
+sup once
+canary_fail 3
+finish_rebuild
+printf 'at=%s\n' "$(($(date +%s) - 3700))" >"${S}/state/canary-rebuild"
+STUB_CANARY_NONE=1 sup once || true
+check "canary rebuild unproven for an hour: cause canary" grep -qx 'cause=canary' "${S}/state/incident"
+: >"${S}/state/canary-rebuild"
+STUB_CANARY_NONE=1 sup once || true
+check "canary rebuild mark with no time: its hour starts now" grep -qx 'cause=gw-repair' "${S}/state/incident"
+check "canary rebuild mark with no time: stamped" grep -qE '^at=[0-9]+$' "${S}/state/canary-rebuild"
+
+echo "-- canary_rebuild_does_not_fix: second rebuild, then give up and page L-CANARY"
+reset
+sup once
+canary_fail 3
+finish_rebuild
+canary_fail 3
+check_eq "canary not fixed: second rebuild ordered" drain req phase
+check "canary not fixed: try 2 logged" grep -q 'ordered rebuild [0-9]* (try 2 of 2)' "${S}/sup.err"
+finish_rebuild
+canary_fail 3
+check_not "canary not fixed: no third rebuild" test -e "${REQ}"
+check "canary not fixed: give-up logged" grep -q 'canary fault after 2 ordered rebuilds in 86400 s; no rebuild left' "${S}/sup.err"
+check "canary not fixed: give-up mark" test -e "${S}/state/canary-gave-up"
+check "canary not fixed: cause canary" grep -qx 'cause=canary' "${S}/state/incident"
+age_incident 3700
+STUB_CANARY="${DEAD}" sup once || true
+check_eq "canary not fixed: one page after the hour" 1 count . "${S}/ntfy.log"
+check "canary not fixed: L-CANARY text (approved)" grep -qxF -- "${L_CANARY}" "${S}/ntfy.msg"
+check_eq "canary not fixed: link" "${GL}" cat "${S}/ntfy.click"
+check "canary not fixed: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-CANARY$' "${S}/sup.err"
+STUB_CANARY="${DEAD}" sup once || true
+check_eq "canary not fixed: no second page" 1 count . "${S}/ntfy.log"
+canary_due
+sup once
+check_not "canary ok: give-up cleared" test -e "${S}/state/canary-gave-up"
+check_not "canary ok: incident ended" test -e "${S}/state/incident"
+check_eq "canary ok: then L-OK" 2 count . "${S}/ntfy.log"
+# The 24-hour rebuild budget is shared with gateway faults: two gateway rebuilds leave none for the canary.
+reset
+sup once
+printf '%s\n%s\n' "$(date +%s)" "$(date +%s)" >"${S}/state/gw-attempts"
+canary_fail 3
+check_not "shared budget: no rebuild when none is left" test -e "${REQ}"
+check "shared budget: cause canary at once" grep -qx 'cause=canary' "${S}/state/incident"
+
+echo "-- canary_fail_host_fail: a GitHub or internet outage is not a VM fault"
+reset
+sup once
+for i in 1 2 3 4; do
+  canary_due
+  STUB_CANARY="${DEAD}" STUB_HOST_DOWN=1 sup once
+done
+check_eq "outage: result outage" outage canary result
+check_eq "outage: host fail" fail canary host
+check_not "outage: nothing counted" test -e "${S}/state/canary-miss"
+check_eq "outage: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
+check_not "outage: no incident" test -e "${S}/state/incident"
+check_eq "outage: logged once" 1 count 'and the host cannot reach GitHub either' "${S}/sup.err"
+
+echo "-- canary_no_result: an exec failure or garbled line counts neither way"
+reset
+sup once
+canary_due
+STUB_CANARY_NONE=1 sup once
+check_eq "no result: unknown" unknown canary result
+check_not "no result: nothing counted" test -e "${S}/state/canary-miss"
+check_not "no result: no host probe" test -e "${S}/host-probe.log"
+canary_due
+STUB_CANARY="canary gw=maybe" sup once
+check_eq "garbled: unknown" unknown canary result
+canary_due
+STUB_CANARY="canary gw=fail dns=ok gh=ok" sup once
+check_eq "gateway entry missing but DNS and GitHub fine: ok" ok canary result
+
+echo "-- canary_bad_settings: a garbled holder start time or fail count is logged, not silent"
+reset
+sup once
+printf 'started=garbage\n' >"${S}/state/holder"
+sup once
+check "bad start time: logged" grep -q 'has no start time; reset to now' "${S}/sup.err"
+check "bad start time: reset" grep -qE '^started=[0-9]+$' "${S}/state/holder"
+canary_due
+NOS_CANARY_FAIL_PASSES=0 sup once
+check "bad fail count: logged" grep -q "NOS_CANARY_FAIL_PASSES='0' is not a whole number above 0; using 3" "${S}/sup.err"
+check_eq "bad fail count: an ok canary moves nothing" mimolette cat "${S}/var.value"
 
 # --- A8: the supervisor reloads the updater's job when install.sh (run by the updater) leaves the marker.
 UPD_MARK_REL="state/pending/load-com.nightowlstudio.nos-runner-update"

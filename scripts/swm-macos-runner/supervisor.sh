@@ -55,12 +55,22 @@ RUNBOOK=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-m
 # The Linux supervisor writes NET_REQ (id=, phase=, at=, beat=) while it rebuilds; this job answers in NET_ACK.
 NET_REQ="${SWM_NET_DIR}/rebuild-request"
 NET_ACK="${SWM_NET_DIR}/macos-ack"
+# This job writes it while its VM runs and no host interface holds SWM_GW; the Linux supervisor counts each new beat.
+NET_FAULT="${SWM_NET_DIR}/macos-gw-missing"
 # Set once a gateway wait ran out; no later pass waits again until the gateway is seen.
 GW_GAVE_UP="${SWM_STATE_DIR}/linux-gw-gave-up"
 # The id of a request that outlived SWM_NET_HOLD_MAX_S: it holds no later VM and ends no later runner.
 REQ_CAPPED="${SWM_STATE_DIR}/rebuild-capped"
 REQ_ID=""
 STALE_LOGGED=""
+# Per job: GW_DOWN=1 while SWM_GW is missing; the request whose DELETE was last sent, and when; the last slow check.
+GW_DOWN=0
+GW_LOGGED=""
+REB_REQ=""
+REB_AT=0
+SLOW_AT=0
+# Check steps for the job in progress (whole seconds, checked in run_job).
+UI_S=300
 NOS_TOKEN=""
 TOKEN_AT=0
 SL_NAME=""
@@ -425,8 +435,11 @@ start_vm() {
   "${TART_BIN}" run --no-graphics "${VM}" </dev/null >/dev/null 2>&1 &
   RUN_PID=$!
   # A few seconds over the --wait, so tart's own limit fires first.
-  SWM_OUT="${OUT_FILE}" tt $((SWM_IP_LIMIT_S + 10)) ip --wait "${SWM_IP_LIMIT_S}" "${VM}" ||
+  if ! SWM_OUT="${OUT_FILE}" tt $((SWM_IP_LIMIT_S + 10)) ip --wait "${SWM_IP_LIMIT_S}" "${VM}"; then
+    # The 2026-12-02 15:34 case: the VM ran with no gateway. Report it only while tart run is alive.
+    if [[ -n "${RUN_PID}" ]] && kill -0 "${RUN_PID}" 2>/dev/null; then gw_watch; fi
     set_fail start "no IP within ${SWM_IP_LIMIT_S} s" || return 1
+  fi
   # The pf rules cover only this subnet: any other address means the LAN block may not apply to this VM.
   ip="$(tr -d '[:space:]' <"${OUT_FILE}")"
   if [[ ! "${ip}" =~ ^192\.168\.65\.[0-9]+$ ]]; then
@@ -439,22 +452,69 @@ start_vm() {
     set_fail firewall "IPv6 ok file ${SWM_PF_OK_FILE_V6} not renewed within ${SWM_V6_LIMIT_S} s of the VM start" || return 1
 }
 
-# bounded_check: rebuild request, update pending or SWM_IDLE_MAX_S passed: DELETE the runner (422 if busy). 0 = 2xx: end the VM.
+# gw_watch: during a job, check this runner's own gateway. Missing: write NET_FAULT with a new beat. Present: remove it.
+
+# The Linux supervisor counts each new beat toward the ordered rebuild (it owns the request and its 2-in-24-h limit).
+gw_watch() {
+  local rc t
+  GW_DOWN=0
+  if [[ -z "${SWM_GW}" ]]; then
+    # Turned off: a report left from before must not keep the Linux side's fault (and start freeze) alive.
+    if [[ -e "${NET_FAULT}" ]]; then "${RM_BIN}" -f "${NET_FAULT}"; fi
+    return 0
+  fi
+  host_has "${SWM_GW}"
+  rc=$?
+  if [[ "${rc}" -eq 1 ]]; then
+    GW_DOWN=1
+    t="$(now)"
+    printf 'state=missing\nvm=%s\nbeat=%s\n' "${VM}" "${t}" >"${NET_FAULT}" || log "cannot write ${NET_FAULT}"
+    if [[ "${GW_LOGGED}" != "${VM}" ]]; then
+      log "gateway ${SWM_GW} is on no host interface while VM ${VM} runs; reported to the Linux supervisor for an ordered rebuild"
+      GW_LOGGED="${VM}"
+    fi
+  elif [[ "${rc}" -eq 0 && -e "${NET_FAULT}" ]]; then
+    "${RM_BIN}" -f "${NET_FAULT}"
+    log "gateway ${SWM_GW} is on a host interface again; fault report removed"
+    GW_LOGGED=""
+  fi
+}
+
+# bounded_check: runs every BOUNDED_CHECK_S during a job (the smaller of SWM_NET_CHECK_S and SWM_UPDATE_IDLE_CHECK_S).
+
+# Fast, on every call: the own gateway (gw_watch) and the rebuild request (a file).
+
+# Slow, every SWM_UPDATE_IDLE_CHECK_S: an update is pending, or SWM_IDLE_MAX_S has passed.
+
+# Either way it DELETEs the runner (422 if busy); 0 = 2xx: end the VM.
+
+# Before 2026-12-03 the request was read only every 300 s, and the Linux side's rebuild lived about 80 s.
 bounded_check() {
-  local why age=0
-  # The first tick comes SWM_UPDATE_IDLE_CHECK_S after the handoff: the runner stayed up, so the incident ends.
-  runner_up
+  local why age=0 t
+  t="$(now)"
+  gw_watch
+  # runner_up acts once per runner (UP_SEEN) and makes no GitHub call, so the 15 s tick adds no API calls.
+
+  # SWM_UPDATE_IDLE_CHECK_S after the handoff, a runner whose VM still has its gateway counts as up: the incident ends.
+  if [[ "${GW_DOWN}" -eq 0 ]] && ((t - JIT_AT >= UI_S)); then runner_up; fi
   [[ -n "${SL_ID}" ]] || return 1
   if req_live; then
     # The Linux runners wait for this VM to go; a job is never cut short (GitHub refuses the DELETE with 422).
+
+    # The first DELETE for a request goes at once; after a 422, again every SWM_UPDATE_IDLE_CHECK_S.
+    if [[ "${REB_REQ}" == "${REQ_ID}" ]] && ((t - REB_AT < UI_S)); then return 1; fi
     why=rebuild
-  elif [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
-    why=update
   else
-    [[ "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ && "${SWM_IDLE_MAX_S}" -gt 0 && "${JIT_AT}" -gt 0 ]] || return 1
-    age=$(($(now) - JIT_AT))
-    [[ "${age}" -ge "${SWM_IDLE_MAX_S}" ]] || return 1
-    why=idle-max
+    ((t - SLOW_AT >= UI_S)) || return 1
+    SLOW_AT="${t}"
+    if [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
+      why=update
+    else
+      [[ "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ && "${SWM_IDLE_MAX_S}" -gt 0 && "${JIT_AT}" -gt 0 ]] || return 1
+      age=$((t - JIT_AT))
+      [[ "${age}" -ge "${SWM_IDLE_MAX_S}" ]] || return 1
+      why=idle-max
+    fi
   fi
   running || return 1
   API_CODE=000
@@ -474,6 +534,11 @@ bounded_check() {
     return 0
   fi
   if [[ "${why}" == rebuild ]]; then
+    # Paced only after a 422 (a job runs): any other failure (5xx, timeout) is retried at the next check.
+    if [[ "${API_CODE}" == 422 ]]; then
+      REB_REQ="${REQ_ID}"
+      REB_AT="${t}"
+    fi
     log "network rebuild requested but runner ${SL_ID} not deleted (HTTP ${API_CODE}; 422 = it runs a job); waiting for the job"
   elif [[ "${why}" == update ]]; then
     log "update pending but runner ${SL_ID} not deleted (HTTP ${API_CODE}; 422 = it runs a job); waiting for the job"
@@ -487,7 +552,7 @@ bounded_check() {
 
 # run_job: mint last, so a VM that never boots leaves no registration behind. The JIT reaches tart on fd 3 (a pipe).
 run_job() {
-  local body resp jit id rc=0
+  local body resp jit id rc=0 nc_s
   running || return 1
   ensure_token || set_fail key "cannot mint a swm-runner token" || return 1
   body="$(printf '{"name":"%s","runner_group_id":1,"labels":["%s"],"work_folder":"_work"}' "${VM}" "${SWM_LABEL}")"
@@ -515,10 +580,20 @@ run_job() {
   IDLE_REFUSAL_LOGGED=0
   UP_SEEN=0
   JIT_AT="$(now)"
+  SLOW_AT="${JIT_AT}"
+  REB_REQ=""
+  REB_AT=0
+  GW_DOWN=0
   if [[ ! "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ ]]; then
     log "SWM_IDLE_MAX_S='${SWM_IDLE_MAX_S}' is not whole seconds; no idle limit for runner ${VM}"
   fi
-  running && BOUNDED_CHECK_S="${SWM_UPDATE_IDLE_CHECK_S}" SWM_IN=/dev/fd/3 \
+  # Whole seconds, at least 1, or the default: a typo must not switch the checks off.
+  UI_S=300
+  if [[ "${SWM_UPDATE_IDLE_CHECK_S}" =~ ^[1-9][0-9]*$ ]]; then UI_S="${SWM_UPDATE_IDLE_CHECK_S}"; fi
+  nc_s=15
+  if [[ "${SWM_NET_CHECK_S}" =~ ^[1-9][0-9]*$ ]]; then nc_s="${SWM_NET_CHECK_S}"; fi
+  if [[ "${nc_s}" -gt "${UI_S}" ]]; then nc_s="${UI_S}"; fi
+  running && BOUNDED_CHECK_S="${nc_s}" SWM_IN=/dev/fd/3 \
     bounded "${SWM_JOB_MAX_S}" "${TART_BIN}" exec -i "${VM}" /bin/bash "${GUEST_JOB}" || rc=$?
   ABORT_OK=0
   exec 3<&-
@@ -695,12 +770,22 @@ cmd_once() {
   return 0
 }
 
+# ack_state STATE: this supervisor's answer outside a hold: running (it may start a VM) or stopped (it exited, VM gone).
+ack_state() {
+  local t
+  t="$(now)"
+  (umask 077 && mkdir -p "${SWM_NET_DIR}") || true
+  printf 'req=\nstate=%s\nbeat=%s\n' "$1" "${t}" >"${NET_ACK}" || log "cannot write ${NET_ACK}"
+}
+
 # On SIGTERM: end the abortable tart call or build at once; the pass then tears the slot down.
 cmd_run() {
   local pause left
   trap 'STOP=1
     [[ -z "${SLEEP_PID}" ]] || kill "${SLEEP_PID}" 2>/dev/null
     [[ "${ABORT_OK}" -ne 1 ]] || abort_bounded' TERM INT
+  # An old "stopped" must not let the Linux side start while this runner may boot a VM.
+  ack_state running
   while running; do
     cmd_once || true
     running || break
@@ -727,7 +812,9 @@ cmd_run() {
     slot_load
     page_due
   done
-  log "stopping on SIGTERM"
+  # The pass ended with teardown, so no VM of this runner is left. The Linux supervisor still checks for tart run.
+  ack_state stopped
+  log "stopping on SIGTERM; answered stopped to the Linux supervisor"
   exit 0
 }
 
