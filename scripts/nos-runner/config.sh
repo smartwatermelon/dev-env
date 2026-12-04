@@ -44,6 +44,7 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Not "in a row": a VM start between passes can move the shared bridge from one side to the other (drill 2026-12-03).
 : "${NOS_GW_MISS_PASSES:=3}"
+# The supervisor widens the window to at least 2 x NOS_GW_MISS_PASSES x NOS_INTERVAL.
 : "${NOS_GW_MISS_WINDOW_S:=900}"
 # Then at most NOS_GW_REPAIR_MAX rebuilds per NOS_GW_REPAIR_WINDOW_S.
 : "${NOS_GW_REPAIR_MAX:=2}"

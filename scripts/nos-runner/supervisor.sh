@@ -652,12 +652,30 @@ gw_tries() {
   fi
   awk -v t="${t}" -v w="${NOS_GW_REPAIR_WINDOW_S}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_TRIES_FILE}"
 }
+# gw_window: NOS_GW_MISS_WINDOW_S, made at least 2 x NOS_GW_MISS_PASSES x NOS_INTERVAL so the count can reach its limit.
+
+# A bad value is logged and replaced by 900. Without the floor, slow passes would freeze VM starts for good.
+gw_window() {
+  local w="${NOS_GW_MISS_WINDOW_S}" floor=0
+  if [[ ! "${w}" =~ ^[0-9]+$ ]]; then
+    log "NOS_GW_MISS_WINDOW_S='${w}' is not whole seconds; using 900"
+    w=900
+  fi
+  if [[ "${NOS_INTERVAL}" =~ ^[0-9]+$ && "${NOS_GW_MISS_PASSES}" =~ ^[0-9]+$ ]]; then
+    floor=$((2 * NOS_GW_MISS_PASSES * NOS_INTERVAL))
+  fi
+  if ((w < floor)); then
+    log "NOS_GW_MISS_WINDOW_S=${w} is shorter than 2 x ${NOS_GW_MISS_PASSES} passes x ${NOS_INTERVAL} s; using ${floor}"
+    w="${floor}"
+  fi
+  echo "${w}"
+}
 # gw_miss_add: record one fault pass; print how many lie in NOS_GW_MISS_WINDOW_S. Older lines are dropped.
 
 # A clean pass between two fault passes does not reset the count (defect 3 of the 2026-12-03 drill).
 gw_miss_add() {
-  local t w="${NOS_GW_MISS_WINDOW_S}" kept=""
-  [[ "${w}" =~ ^[0-9]+$ ]] || w=900
+  local t w kept=""
+  w="$(gw_window)"
   t="$(now)"
   if [[ -f "${GW_MISS_FILE}" ]]; then
     kept="$(awk -v t="${t}" -v w="${w}" '/^[0-9]+$/ && t - $1 < w' "${GW_MISS_FILE}")" || kept=""

@@ -1403,6 +1403,17 @@ printf '%s\n%s\n' "$(($(date +%s) - 1000))" "$(($(date +%s) - 950))" >"${S}/stat
 sup once || true
 check_not "window: two old fault passes and one new: no rebuild" test -e "${REQ}"
 check_eq "window: old lines dropped" 1 count . "${S}/state/gw-miss"
+# A bad window is logged and replaced; a window too short for the pass interval is widened (2 x 3 x 60 s here).
+reset
+shared none
+sup once
+echo none >"${S}/bridge"
+NOS_GW_MISS_WINDOW_S=abc sup once || true
+check "window: a bad value is logged" grep -q "NOS_GW_MISS_WINDOW_S='abc' is not whole seconds; using 900" "${S}/sup.err"
+echo "$(($(date +%s) - 200))" >"${S}/state/gw-miss"
+NOS_GW_MISS_WINDOW_S=10 sup once || true
+check_eq "window: widened to 360 s, so a pass 200 s old still counts" 2 count . "${S}/state/gw-miss"
+check "window: widening logged" grep -q 'NOS_GW_MISS_WINDOW_S=10 is shorter than 2 x 3 passes x 60 s; using 360' "${S}/sup.err"
 
 echo "-- no_false_detection: GitHub down, ifconfig failing, or no VM listed -> no rebuild"
 reset
