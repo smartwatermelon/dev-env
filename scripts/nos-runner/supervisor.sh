@@ -72,6 +72,10 @@ CANARY_FILE="${NOS_STATE_DIR}/canary"
 CANARY_MISS_FILE="${NOS_STATE_DIR}/canary-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
 GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
+# Set when a canary fault ordered a rebuild; passes stay bad (cause gw-repair) until a good canary check proves the fix.
+CANARY_REBUILD_FILE="${NOS_STATE_DIR}/canary-rebuild"
+# Set when a canary fault found no rebuild try left; cleared by a good canary check.
+CANARY_GAVE_UP="${NOS_STATE_DIR}/canary-gave-up"
 GW_BAD=0
 GW_WAIT_LOGGED=""
 PEER_WHY=""
@@ -882,8 +886,8 @@ holder_fail() {
     fi
   fi
   [[ "${n}" -ge "${lim}" && ! -e "${HOLDER_PAGED_FILE}" ]] || return 0
-  # PROPOSED text (2026-12-04), not yet approved by Andrew.
-  notify 4 L-HOLDER "NOS Linux runners: the VM that keeps the runner network up on MIMOLETTE did not start after ${lim} tries. Runners start without it. Follow the runbook." \
+  # Text approved 2026-12-04.
+  notify 4 L-HOLDER "NOS Linux: network-keeper VM will not start. Runners started without it." \
     "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
   # Only a page ntfy took counts; otherwise the next failed try sends it again.
   if [[ "${NOTIFY_OK}" -eq 1 ]]; then : >"${HOLDER_PAGED_FILE}" || log "cannot write ${HOLDER_PAGED_FILE}"; fi
@@ -957,11 +961,11 @@ EOF
 
 # No result counts neither way. NOS_CANARY_FAIL_PASSES counted checks in a row: CAUSE canary, jobs to GitHub-hosted.
 
-# The canary alone never starts a rebuild. Unproven live: `container exec NAME CMD ARGS...` on container 1.7.1.
+# Owner decision 2026-12-04: the canary fault also orders the rebuild. Unproven live: `container exec` on container 1.7.1.
 
 # It runs only on a pass with no gateway fault: on a fault pass the gateway check acts, and the canary waits.
 canary_step() {
-  local t last started rc=0 line f w="" d="" h="" verdict host=- miss prev need="${NOS_CANARY_FAIL_PASSES}"
+  local t last started rc=0 line f w="" d="" h="" verdict host=- miss prev tries need="${NOS_CANARY_FAIL_PASSES}"
   [[ "${NOS_HOLDER}" == 1 && "${NOS_CANARY_EVERY_S}" =~ ^[1-9][0-9]*$ ]] || return 0
   listed "${HOLDER}" || return 0
   t="$(now)"
@@ -1011,6 +1015,11 @@ canary_step() {
           log "canary: ok again after ${miss} failed checks"
           "${RM_BIN}" -f "${CANARY_MISS_FILE}"
         fi
+        if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
+          log "canary: ok after the ordered rebuild; the rebuild fixed the fault"
+          "${RM_BIN}" -f "${CANARY_REBUILD_FILE}"
+        fi
+        if [[ -e "${CANARY_GAVE_UP}" ]]; then "${RM_BIN}" -f "${CANARY_GAVE_UP}"; fi
         ;;
       fault)
         miss=$((miss + 1))
@@ -1027,11 +1036,36 @@ canary_step() {
   fi
   miss="$(cat "${CANARY_MISS_FILE}" 2>/dev/null)" || miss=0
   [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
-  if [[ "${miss}" -ge "${need}" ]]; then
-    GW_BAD=1
-    CAUSE=canary
-    set_ubuntu "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)" || true
+  if [[ "${miss}" -lt "${need}" ]]; then
+    # After a canary rebuild, no page until a check proves it worked or failed: the pass counts, as cause gw-repair.
+    if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
+      GW_BAD=1
+      CAUSE=gw-repair
+    fi
+    return 0
   fi
+  GW_BAD=1
+  set_ubuntu "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)" || true
+  # Rebuild tries are shared with gateway faults. With none left, cause canary pages L-CANARY on the 1-hour clock.
+  if [[ -e "${CANARY_GAVE_UP}" ]]; then
+    CAUSE=canary
+    return 0
+  fi
+  tries="$(gw_tries)" || tries=0
+  [[ "${tries}" =~ ^[0-9]+$ ]] || tries=0
+  if [[ "${tries}" -ge "${NOS_GW_REPAIR_MAX}" ]]; then
+    log "canary fault after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; no rebuild left, giving up until the canary is ok"
+    : >"${CANARY_GAVE_UP}" || log "cannot write ${CANARY_GAVE_UP}"
+    "${RM_BIN}" -f "${CANARY_REBUILD_FILE}"
+    CAUSE=canary
+    return 0
+  fi
+  CAUSE=gw-repair
+  # The new holder must fail NOS_CANARY_FAIL_PASSES checks again before the next rebuild.
+  "${RM_BIN}" -f "${CANARY_MISS_FILE}"
+  : >"${CANARY_REBUILD_FILE}" || log "cannot write ${CANARY_REBUILD_FILE}"
+  gw_order "${tries}" "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)"
+  return 1
 }
 
 # gw_step (after a good self-check): the gateway checks, the holder, the canary and the rebuild.
@@ -1074,7 +1108,8 @@ gw_step() {
       "${RM_BIN}" -f "${GW_GAVE_UP}"
     fi
     holder_tend
-    canary_step
+    # 1: the canary ordered a rebuild; nothing starts this pass.
+    canary_step || return 1
     return 0
   fi
   if [[ -e "${GW_GAVE_UP}" ]]; then
@@ -1111,13 +1146,17 @@ gw_step() {
     holder_tend
     return 0
   fi
+  gw_order "${tries}" "${fault}"
+  return 1
+}
+# gw_order TRIES WHY: start an ordered rebuild (one of NOS_GW_REPAIR_MAX in the window): drain phase, all Linux VMs stop.
+gw_order() {
   REQ_ID="$(now)"
   echo "${REQ_ID}" >>"${GW_TRIES_FILE}" || log "cannot write ${GW_TRIES_FILE}"
   req_put drain "${REQ_ID}"
-  log "ordered rebuild ${REQ_ID} (try $((tries + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs and the holder; the macOS runner ends its VM when idle"
+  log "ordered rebuild ${REQ_ID} (try $(($1 + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs and the holder; cause: $2"
   stop_all_slots
   holder_stop "ordered rebuild ${REQ_ID}" || true
-  return 1
 }
 
 # gw_rebuild HOST_RC: one pass of the rebuild.
@@ -1173,6 +1212,11 @@ gw_rebuild() {
         req_end
         GW_BAD=0
         CAUSE=""
+        # A canary rebuild is proven only by a good check of the new holder; until then the pass still counts.
+        if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
+          GW_BAD=1
+          CAUSE=gw-repair
+        fi
         holder_tend
         return 0
       fi
@@ -1273,13 +1317,13 @@ inc_load() {
 
 # page_text CAUSE: set PAGE_KIND, PAGE_MSG and PAGE_CLICK. Texts and links are the approved v2 table, word for word.
 
-# L-GATEWAY approved 2026-12-03. L-CANARY is PROPOSED (2026-12-03) and not yet approved by Andrew.
+# L-GATEWAY approved 2026-12-03. L-CANARY, L-HOLDER and L-FOREIGN approved 2026-12-04 (short: phone screens).
 page_text() {
   case "$1" in
     canary)
       PAGE_KIND=L-CANARY
       PAGE_CLICK="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
-      PAGE_MSG="NOS Linux runners: a test VM on MIMOLETTE cannot reach GitHub, but MIMOLETTE itself can. Jobs move to GitHub-hosted runners. Follow the runbook."
+      PAGE_MSG="NOS Linux: VM network broken, rebuild failed. Jobs on GitHub runners."
       ;;
     gateway)
       PAGE_KIND=L-GATEWAY

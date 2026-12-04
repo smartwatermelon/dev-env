@@ -1287,7 +1287,7 @@ ACK="${S}/net/macos-ack"
 MFAULT="${S}/net/macos-gw-missing"
 GL="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
 L_GATEWAY="NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
-L_CANARY="NOS Linux runners: a test VM on MIMOLETTE cannot reach GitHub, but MIMOLETTE itself can. Jobs move to GitHub-hosted runners. Follow the runbook."
+L_CANARY="NOS Linux: VM network broken, rebuild failed. Jobs on GitHub runners."
 req() { sed -n "s/^$1=//p" "${REQ}" 2>/dev/null; }
 stops() { count '^stop mimolette-' "${S}/container.argv"; }
 holder_stops() { count '^stop nos-net-holder$' "${S}/container.argv"; }
@@ -1397,7 +1397,7 @@ check_not "holder fails: not a failed pass" test -e "${S}/state/incident"
 STUB_HOLDER_RUN_FAIL=1 sup once
 check_eq "holder fails 3 times: one page" 1 count . "${S}/ntfy.log"
 check "holder fails 3 times: ALERT class=page kind=L-HOLDER" grep -q 'ALERT class=page pool=nos kind=L-HOLDER$' "${S}/sup.err"
-check "holder fails 3 times: page text" grep -qx 'NOS Linux runners: the VM that keeps the runner network up on MIMOLETTE did not start after 3 tries. Runners start without it. Follow the runbook.' "${S}/ntfy.msg"
+check "holder fails 3 times: page text" grep -qx 'NOS Linux: network-keeper VM will not start. Runners started without it.' "${S}/ntfy.msg"
 check "holder fails 3 times: link to section 13" grep -q 'nos-runner.md#13-the-job-vms-have-no-gateway$' "${S}/ntfy.click"
 check_eq "holder fails 3 times: runner VMs start anyway" 2 runs
 STUB_HOLDER_RUN_FAIL=1 sup once
@@ -1823,38 +1823,89 @@ canary_due
 NOS_CANARY_EVERY_S=0 sup once
 check_not "canary off: no exec" test -e "${S}/exec.names"
 
-echo "-- canary_fail_host_ok: a VM network fault -> jobs move to GitHub-hosted runners after 3 checks; no rebuild"
+echo "-- canary_fail_host_ok: a VM network fault -> jobs to GitHub-hosted runners and an ordered rebuild after 3 checks"
+# canary_fail N: N passes, each with a due canary that fails inside the holder while the host reaches GitHub.
+canary_fail() {
+  local i
+  for ((i = 0; i < $1; i += 1)); do
+    canary_due
+    STUB_CANARY="${DEAD}" sup once || true
+  done
+}
+# finish_rebuild: the macOS runner answers; one pass starts the Linux VMs, the next sees the gateway and ends the request.
+finish_rebuild() {
+  ack_released
+  sup once || true
+  sup once || true
+}
 reset
 sup once
-for i in 1 2; do
-  canary_due
-  STUB_CANARY="${DEAD}" sup once
-done
+canary_fail 2
 check_eq "canary fault: two failed checks counted" 2 cat "${S}/state/canary-miss"
 check_eq "canary fault: result fault" fault canary result
 check_eq "canary fault: host ok" ok canary host
 check_eq "canary fault: NOS_RUNNER kept before the third" mimolette cat "${S}/var.value"
 check_not "canary fault: no incident before the third" test -e "${S}/state/incident"
-canary_due
-STUB_CANARY="${DEAD}" sup once || true
+check_not "canary fault: no rebuild before the third" test -e "${REQ}"
+canary_fail 1
 check_eq "canary fault: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
-check "canary fault: cause canary" grep -qx 'cause=canary' "${S}/state/incident"
 check "canary fault: logged" grep -q 'canary: inside nos-net-holder gw=fail dns=fail gh=fail while the host reaches GitHub (failed check 3 of 3)' "${S}/sup.err"
-check_not "canary fault: no rebuild request" test -e "${REQ}"
-check_eq "canary fault: no VM stopped" 0 stops
-age_incident 3700
-STUB_CANARY="${DEAD}" sup once || true
-check_eq "canary fault: one page after the hour" 1 count . "${S}/ntfy.log"
-check "canary fault: L-CANARY text (proposed)" grep -qxF -- "${L_CANARY}" "${S}/ntfy.msg"
-check_eq "canary fault: link" "${GL}" cat "${S}/ntfy.click"
-check "canary fault: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-CANARY$' "${S}/sup.err"
+check_eq "canary fault: rebuild ordered" drain req phase
+check "canary fault: rebuild cause logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs and the holder; cause: the holder VM cannot reach GitHub' "${S}/sup.err"
+check "canary fault: cause gw-repair, which never pages" grep -qx 'cause=gw-repair' "${S}/state/incident"
+check_eq "canary fault: both runner VMs stopped" 2 stops
+check_eq "canary fault: holder stopped" 1 holder_stops
+check_not "canary fault: count reset for the new holder" test -e "${S}/state/canary-miss"
+finish_rebuild
+check_not "canary rebuild: request ended" test -e "${REQ}"
+check "canary rebuild: proof still pending" test -e "${S}/state/canary-rebuild"
+check "canary rebuild: still cause gw-repair until a check" grep -qx 'cause=gw-repair' "${S}/state/incident"
+age_incident 7200
+sup once || true
+check_eq "canary rebuild: no page while the proof is pending" 0 count . "${S}/ntfy.log"
 canary_due
 sup once
-check_not "canary fault: count cleared once the canary is ok" test -e "${S}/state/canary-miss"
-check_not "canary fault: incident ended" test -e "${S}/state/incident"
+check_not "canary rebuild fixed it: mark cleared" test -e "${S}/state/canary-rebuild"
+check "canary rebuild fixed it: logged" grep -q 'canary: ok after the ordered rebuild; the rebuild fixed the fault' "${S}/sup.err"
+check_not "canary rebuild fixed it: incident ended" test -e "${S}/state/incident"
+check_eq "canary rebuild fixed it: no page at all" 0 count . "${S}/ntfy.log"
 # As for every cause, the supervisor never writes mimolette back; the watchdog does after healthy checks (runbook section 6).
-check_eq "canary fault: NOS_RUNNER left for the watchdog to move back" ubuntu-latest cat "${S}/var.value"
-check_eq "canary fault: then L-OK" 2 count . "${S}/ntfy.log"
+check_eq "canary rebuild fixed it: NOS_RUNNER left for the watchdog" ubuntu-latest cat "${S}/var.value"
+
+echo "-- canary_rebuild_does_not_fix: second rebuild, then give up and page L-CANARY"
+reset
+sup once
+canary_fail 3
+finish_rebuild
+canary_fail 3
+check_eq "canary not fixed: second rebuild ordered" drain req phase
+check "canary not fixed: try 2 logged" grep -q 'ordered rebuild [0-9]* (try 2 of 2)' "${S}/sup.err"
+finish_rebuild
+canary_fail 3
+check_not "canary not fixed: no third rebuild" test -e "${REQ}"
+check "canary not fixed: give-up logged" grep -q 'canary fault after 2 ordered rebuilds in 86400 s; no rebuild left' "${S}/sup.err"
+check "canary not fixed: give-up mark" test -e "${S}/state/canary-gave-up"
+check "canary not fixed: cause canary" grep -qx 'cause=canary' "${S}/state/incident"
+age_incident 3700
+STUB_CANARY="${DEAD}" sup once || true
+check_eq "canary not fixed: one page after the hour" 1 count . "${S}/ntfy.log"
+check "canary not fixed: L-CANARY text (approved)" grep -qxF -- "${L_CANARY}" "${S}/ntfy.msg"
+check_eq "canary not fixed: link" "${GL}" cat "${S}/ntfy.click"
+check "canary not fixed: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-CANARY$' "${S}/sup.err"
+STUB_CANARY="${DEAD}" sup once || true
+check_eq "canary not fixed: no second page" 1 count . "${S}/ntfy.log"
+canary_due
+sup once
+check_not "canary ok: give-up cleared" test -e "${S}/state/canary-gave-up"
+check_not "canary ok: incident ended" test -e "${S}/state/incident"
+check_eq "canary ok: then L-OK" 2 count . "${S}/ntfy.log"
+# The 24-hour rebuild budget is shared with gateway faults: two gateway rebuilds leave none for the canary.
+reset
+sup once
+printf '%s\n%s\n' "$(date +%s)" "$(date +%s)" >"${S}/state/gw-attempts"
+canary_fail 3
+check_not "shared budget: no rebuild when none is left" test -e "${REQ}"
+check "shared budget: cause canary at once" grep -qx 'cause=canary' "${S}/state/incident"
 
 echo "-- canary_fail_host_fail: a GitHub or internet outage is not a VM fault"
 reset
