@@ -434,7 +434,7 @@ the shared bridge, and the Linux gateway with it. Details, the holder VM and the
 `docs/runbooks/nos-runner.md`, section 13.
 
 Re-test the whole workaround when MIMOLETTE gets macOS 27.3 (upstream apple/container issue 2051), as section 13 of
-`docs/runbooks/nos-runner.md` says.
+`docs/runbooks/nos-runner.md` says. Other Tart network modes (for example bridged or softnet) are deferred until then.
 
 **The rule.** Just before a Tart VM boots (`tart run` for a job VM, or the image build), the supervisor checks the host's
 interface addresses (`ifconfig`; it does not depend on a bridge name). It boots the VM only when an interface holds
@@ -468,15 +468,20 @@ Turn the report off with an empty `SWM_GW` in `config.sh`.
 renews its `beat=` every pass. This supervisor then:
 
 - During a job, reads the request every `SWM_NET_CHECK_S` (15 s) and at once deletes its runner at GitHub. GitHub refuses
-  (HTTP 422) while the runner runs a job, so the job is never cut short; it tries again every `SWM_UPDATE_IDLE_CHECK_S`
-  (300 s). On success it ends the VM, as for an update. Before 2026-12-03 it read the request only every 300 s, so it
+  (HTTP 422) while the runner runs a job; it tries again every `SWM_UPDATE_IDLE_CHECK_S` (300 s). This supervisor does
+  not cut the job short, but the Linux supervisor does: when this supervisor has not answered 120 s after the request
+  began, the Linux supervisor stops this runner's VM (`tart stop mimolette-macos-<epoch>`) once for that request, and
+  the job is lost (owner decision 2026-12-04). This supervisor then sees its job end, ends the VM and holds the next
+  boot as below. A Tart VM that is not this runner's is never stopped: it blocks the rebuild, and the Linux side sends
+  L-FOREIGN (`docs/runbooks/nos-runner.md`, sections 8 and 13). On success it ends the VM, as for an update. Before 2026-12-03 it read the request only every 300 s, so it
   never saw a request that lived 80 s, and its VM ran on with no network.
 - Before the next VM boots, answers `state=released` in `~/.local/state/runner-net/macos-ack` and holds until the request is gone.
   It writes `released` only there, while no VM of its runs. The Linux supervisor starts its VMs only on that answer and
   when no `tart run` process is left.
 - Answers `state=running` when it starts, and `state=stopped` when it exits on SIGTERM (after its VM is gone), so a
-  stopped macOS supervisor does not hold a rebuild up. A crashed one answers nothing; the Linux side then waits up to
-  7 hours (`NOS_GW_DRAIN_MAX_S`) before that try fails.
+  stopped macOS supervisor does not hold a rebuild up. A crashed one answers nothing; after 120 s with no answer and no
+  `tart run` process, the Linux side goes on without it. While a VM of this runner still runs, the Linux side stops it
+  once, as above.
 - Ignores a request whose `beat=` is `SWM_NET_STALE_S` (1200 s) old or more, so a crashed Linux supervisor cannot hold this runner.
   A hold lasts at most `SWM_NET_HOLD_MAX_S` (3600 s). After that the supervisor ignores that request for good
   (its id is in `~/.local/state/swm-macos-runner/rebuild-capped`) and answers `state=capped`: it holds no later VM start

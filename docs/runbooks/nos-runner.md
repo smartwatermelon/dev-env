@@ -327,15 +327,19 @@ The pages:
   "NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs
   move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
   Passes while a rebuild can still help count for the 1-hour clock (cause `gw-repair`) but never page.
-- **L-CANARY** (text PROPOSED 2026-12-03, not yet approved): the holder VM's canary failed 3 checks in a row while
-  MIMOLETTE itself reached GitHub (section 13). Link: section 13.
-  "NOS Linux runners: a test VM on MIMOLETTE cannot reach GitHub, but MIMOLETTE itself can. Jobs move to GitHub-hosted
-  runners. Follow the runbook."
-- **L-HOLDER** (text PROPOSED 2026-12-04, not yet approved): the holder VM (section 13) failed 3 tries in a row
+- **L-CANARY** (text approved 2026-12-04): the holder VM's canary failed 3 checks in a row while MIMOLETTE itself
+  reached GitHub, and no ordered rebuild fixed it, or no rebuild try was left (section 13). After 1 hour of failed
+  passes, as any cause. Link: section 13.
+  "NOS Linux: VM network broken, rebuild failed. Jobs on GitHub runners."
+  A canary fault that a rebuild fixes never pages.
+- **L-HOLDER** (text approved 2026-12-04): the holder VM (section 13) failed 3 tries in a row
   (`NOS_HOLDER_START_TRIES`): it did not start, or it exited within 300 s of its start. Sent at once, not after 1
-  hour, and once per run of failed tries. Link: section 13.
-  "NOS Linux runners: the VM that keeps the runner network up on MIMOLETTE did not start after 3 tries. Runners start
-  without it. Follow the runbook."
+  hour, and once per run of failed tries. No L-OK follows it. Link: section 13.
+  "NOS Linux: network-keeper VM will not start. Runners started without it."
+- **L-FOREIGN** (text approved 2026-12-04): an ordered rebuild waits, because a `tart run` process that is not the
+  macOS runner's VM is alive (section 13). That VM is never stopped. Sent at once, once per rebuild request. Link:
+  section 13.
+  "NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners."
 - **L-OK**, quiet: the first good pass after a page. "NOS Linux runners: fixed. Runners start again."
 
 **Updater:** LU-STALE after 24 hours with no good pass, and LU-OK after it (section 5).
@@ -488,7 +492,7 @@ bridge, and the Linux gateway with it.
 
 **Re-test when MIMOLETTE gets macOS 27.3.** The shared bridge may be the upstream fault in apple/container issue 2051.
 After the macOS 27.3 update, repeat the drill in this section (both layouts) before you trust or remove any part of
-this workaround.
+this workaround. Other Tart network modes (for example bridged or softnet) are deferred until that re-test.
 
 ### What the supervisors do
 
@@ -514,8 +518,12 @@ this workaround.
   - The host fails too: a GitHub or internet outage. It is logged once and counts neither way.
   - The host works: a VM network fault. After 3 such checks in a row (`NOS_CANARY_FAIL_PASSES`), the supervisor moves
     jobs to GitHub-hosted runners (a hold stays), and the 1-hour clock runs with cause `canary` (page L-CANARY,
-    section 8). It does not rebuild on the canary alone. The first good check ends the incident; as for every cause,
-    the watchdog, not the supervisor, moves `NOS_RUNNER` back to `mimolette`.
+    section 8) only when no rebuild can help. It also orders the same rebuild as a gateway fault (below), from the same
+    2 tries in 24 hours. Until a check of the new holder passes, the passes count as cause `gw-repair` and never page.
+    A good check ends the incident with no page. When the new holder fails 3 checks again, the next try runs. With no
+    try left, the supervisor writes `~/.local/state/nos-runner/canary-gave-up`, and cause `canary` pages L-CANARY after
+    1 hour. The first good check ends that too. As for every cause, the watchdog, not the supervisor, moves `NOS_RUNNER`
+    back to `mimolette`. While the holder is not running, no check runs, and those passes do not count.
 - **Start order (prevent, macOS side).** The macOS supervisor starts no VM until a host interface holds 192.168.64.1,
   for at most 600 s. See `docs/runbooks/swm-macos-runner.md`, section 13.
 - **Gateway checks (detect, both sides).** The signals are the host's own interface addresses (`ifconfig`), so a
@@ -535,11 +543,23 @@ this workaround.
      - the macOS supervisor answered in `~/.local/state/runner-net/macos-ack`: `state=released` for this request in the
        last 120 s (it writes that only while it runs no VM and holds the next start), or `state=stopped` (it exited after
        its VM was gone); and
-     - `pgrep -f '(^|/)tart run( |$)'` finds no process.
+     - `pgrep -lf '(^|/)tart run( |$)'` finds no process.
 
      A missing 192.168.65.1 is not proof: on 2026-12-03 it was gone while the macOS VM ran on. The macOS runner ends
-     its VM only when its runner is idle (GitHub refuses the delete during a job), so a job is never cut short. It sees
-     the request within 15 s. The wait is at most `NOS_GW_DRAIN_MAX_S` (25200 s, over the 6-hour job limit).
+     its VM only when its runner is idle (GitHub refuses the delete during a job). It sees the request within 15 s.
+     The wait is at most `NOS_GW_DRAIN_MAX_S` (25200 s, over the 6-hour job limit), except in these cases:
+     - **No answer in 120 s** (`NOS_PEER_ANSWER_S`) after the drain began, and every `tart run` is the macOS runner's
+       own VM (`mimolette-macos-<epoch>`): the Linux supervisor stops that VM (`tart stop`), checks that no `tart run`
+       is left, and goes on. A job on that VM is lost (owner decision 2026-12-04). It stops the VM once per request
+       (`~/.local/state/nos-runner/gw-mac-stopped`): a VM that comes back is not stopped again, and the drain waits.
+     - **No answer in 120 s and no `tart run` at all:** the macOS supervisor is down or runs older code, and the
+       rebuild goes on. Any later macOS VM boots after the Linux network, in the right order.
+     - **Another `tart run`** (any VM not named `mimolette-macos-<epoch>`): it is never stopped and the drain waits for
+       it. The Linux supervisor sets `NOS_RUNNER` to `ubuntu-latest` and sends L-FOREIGN once per request (section
+       8). When that VM ends, the rebuild goes on by itself.
+
+     Loop guard: each request is one of the 2 tries in 24 hours, and it stops the macOS VM at most once. A restarted
+     macOS supervisor boots no VM while the request is live: it holds every boot and answers `released`.
   2. `start`: the holder starts first, then the runner VMs, in the same pass. When 192.168.64.1 is on a host interface,
      the supervisor deletes the request, and the macOS runner starts its VM. The wait is at most `NOS_GW_UP_S` (600 s).
 
@@ -552,8 +572,8 @@ this workaround.
   `~/.local/state/nos-runner/gw-gave-up`, sets `NOS_RUNNER` to `ubuntu-latest` (a hold stays), and keeps its VMs
   running, so it sees the gateway come back. The give-up ends by itself then. Before you rely on the next automatic
   repair, check how many tries are left: `cat ~/.local/state/nos-runner/gw-attempts`.
-- **Page.** L-GATEWAY (section 8), once, after 1 hour of failed passes and only after the give-up. While a rebuild
-  can still help, nothing pages.
+- **Pages.** L-GATEWAY or L-CANARY (section 8), once, after 1 hour of failed passes and only after the give-up. While
+  a rebuild can still help, neither pages. L-FOREIGN and L-HOLDER go out at once.
 
 ### How to see them
 
