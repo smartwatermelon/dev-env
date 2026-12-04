@@ -1260,6 +1260,7 @@ check_not "run removes the obsolete variable-write-alerted mark" test -e "${S}/s
 # --- Gateway check and ordered rebuild (incident 2026-12-02, drill 2026-12-03).
 REQ="${S}/net/rebuild-request"
 ACK="${S}/net/macos-ack"
+MFAULT="${S}/net/macos-gw-missing"
 GL="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
 L_GATEWAY="NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
 req() { sed -n "s/^$1=//p" "${REQ}" 2>/dev/null; }
@@ -1268,6 +1269,8 @@ stops() { count '^stop mimolette-' "${S}/container.argv"; }
 nogw() { env STUB_NO_GW=1 "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true; }
 # ack_released: the macOS supervisor's answer to the current request, beat now.
 ack_released() { printf 'req=%s\nstate=released\nbeat=%s\n' "$(req id)" "$(date +%s)" >"${ACK}"; }
+# mac_report [AGE]: the macOS supervisor's "my VM runs and my gateway is gone" report, beat AGE seconds ago (default 0).
+mac_report() { printf 'state=missing\nvm=mimolette-macos-1\nbeat=%s\n' "$(($(date +%s) - ${1:-0}))" >"${MFAULT}"; }
 # drain_req [AT_AGE]: a rebuild request in its drain phase, begun AT_AGE seconds ago (default 0).
 drain_req() {
   mkdir -p "${S}/net"
@@ -1454,6 +1457,53 @@ echo "$(($(date +%s) - 200))" >"${S}/state/gw-miss"
 NOS_GW_MISS_WINDOW_S=10 sup once || true
 check_eq "window: widened to 360 s, so a pass 200 s old still counts" 2 count . "${S}/state/gw-miss"
 check "window: widening logged" grep -q 'NOS_GW_MISS_WINDOW_S=10 is shorter than 2 x 3 passes x 60 s; using 360' "${S}/sup.err"
+
+echo "-- macos_side_detection: the macOS runner's fault report counts toward the same rebuild"
+# Linux holds the bridge; the macOS VM runs with no gateway (drill 10:55:30) and reports it.
+reset
+shared linux
+sup once
+mac_report 30
+sup once || true
+check_eq "macOS report: one fault pass" 1 count . "${S}/state/gw-miss"
+check "macOS report: logged" grep -q 'the macOS runner reports its gateway 192.168.65.1 on no host interface while its VM runs (fault pass 1 of 3' "${S}/sup.err"
+check "macOS report: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "${S}/state/incident"
+: >"${S}/container.argv"
+age_slot 1
+NOS_IDLE_MAX_S=3600 sup once || true
+check_eq "macOS report: the same report counts once" 1 count . "${S}/state/gw-miss"
+check_eq "macOS report: still a fault while fresh: no idle restart" 0 stops
+check_eq "macOS report: still a fault while fresh: no start" 0 runs
+check "macOS report: still a failed pass" grep -qx 'cause=gw-repair' "${S}/state/incident"
+mac_report 20
+sup once || true
+mac_report 10
+sup once || true
+check "macOS report: rebuild on the third report" test -e "${REQ}"
+check_eq "macOS report: Linux VMs stopped" 2 stops
+# After the give-up, a fresh report keeps the give-up between new reports (no flapping of NOS_RUNNER).
+reset
+shared linux
+sup once
+mkdir -p "${S}/state"
+: >"${S}/state/gw-gave-up"
+mac_report 30
+sup once || true
+sup once || true
+check "macOS report after give-up: still given up on the same report" test -e "${S}/state/gw-gave-up"
+check_eq "macOS report after give-up: jobs on GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_not "macOS report after give-up: not cleared" grep -q 'rebuild give-up cleared' "${S}/sup.err"
+/bin/rm -f "${MFAULT}"
+sup once
+check_not "macOS report gone: give-up cleared" test -e "${S}/state/gw-gave-up"
+reset
+sup once
+mac_report 300
+sup once
+check_not "macOS report: an old report is ignored" test -e "${S}/state/gw-miss"
+mac_report
+NOS_PEER_GW='' sup once
+check_not "macOS report: ignored with no macOS runner set" test -e "${S}/state/gw-miss"
 
 echo "-- no_false_detection: GitHub down, ifconfig failing, or no VM listed -> no rebuild"
 reset

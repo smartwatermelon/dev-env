@@ -54,6 +54,10 @@ INCIDENT_FILE="${NOS_STATE_DIR}/incident"
 # Gateway check and ordered rebuild: this job writes NET_REQ (id=, phase=, at=, beat=); the macOS supervisor answers in NET_ACK.
 NET_REQ="${NOS_NET_DIR}/rebuild-request"
 NET_ACK="${NOS_NET_DIR}/macos-ack"
+# The macOS supervisor writes this (state=missing, beat=) while its VM runs and no host interface holds its gateway.
+NET_MAC_FAULT="${NOS_NET_DIR}/macos-gw-missing"
+# The beat of the last macOS report counted, so one report counts once.
+PEER_SEEN_FILE="${NOS_STATE_DIR}/gw-peer-seen"
 # One epoch per fault pass; only those in NOS_GW_MISS_WINDOW_S count.
 GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
@@ -62,6 +66,7 @@ GW_BAD=0
 GW_WAIT_LOGGED=""
 PEER_WHY=""
 PEER_WAIT=""
+PEER_NEW=0
 REQ_ID=""
 REQ_PHASE=""
 REQ_AT=""
@@ -697,6 +702,44 @@ gw_wait_log() {
   log "$1"
 }
 
+# peer_fault: 0 while a macOS report (beat= in the last 120 s) says its VM runs and no host interface holds its gateway.
+
+# The macOS side renews it every SWM_NET_CHECK_S while the fault lasts and removes it once the gateway is back.
+
+# Sets PEER_NEW=1 for a beat not counted before: each report counts once toward the rebuild.
+peer_fault() {
+  local k v st="" beat="" seen="" t
+  PEER_NEW=0
+  [[ -n "${NOS_PEER_GW}" && -f "${NET_MAC_FAULT}" ]] || return 1
+  while IFS='=' read -r k v; do
+    case "${k}" in
+      state) st="${v}" ;;
+      beat) beat="${v}" ;;
+      *) ;;
+    esac
+  done <"${NET_MAC_FAULT}"
+  [[ "${st}" == missing && "${beat}" =~ ^[0-9]+$ ]] || return 1
+  t="$(now)"
+  ((t - beat < 120)) || return 1
+  seen="$(cat "${PEER_SEEN_FILE}" 2>/dev/null)" || seen=""
+  if [[ "${seen}" != "${beat}" ]]; then
+    PEER_NEW=1
+    printf '%s\n' "${beat}" >"${PEER_SEEN_FILE}" || log "cannot write ${PEER_SEEN_FILE}"
+  fi
+  return 0
+}
+# gw_miss_now: fault passes recorded within NOS_GW_MISS_WINDOW_S, without adding one.
+gw_miss_now() {
+  local t w
+  w="$(gw_window)"
+  t="$(now)"
+  if [[ ! -f "${GW_MISS_FILE}" ]]; then
+    echo 0
+    return 0
+  fi
+  awk -v t="${t}" -v w="${w}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_MISS_FILE}"
+}
+
 # peer_released: positive proof that the macOS runner holds no VM network. Both must be true:
 
 # 1. Its supervisor answered "released" to this request in the last 120 s (written only while no VM of its runs).
@@ -769,7 +812,7 @@ slot_id_left() {
 
 # CAUSE gateway (NOS_GW_REPAIR_MAX rebuilds in the window did not help) pages after 1 hour, as any cause.
 gw_step() {
-  local rc fault="" miss tries linux=""
+  local rc fault="" miss tries linux="" add=1
   [[ -n "${NOS_GW}" ]] || return 0
   host_has "${NOS_GW}"
   rc=$?
@@ -785,6 +828,10 @@ gw_step() {
   linux="$(listed_ours)" || linux=""
   if [[ "${rc}" -eq 1 && -n "${linux}" ]]; then
     fault="gateway ${NOS_GW} is on no host interface while Linux VMs run"
+  elif peer_fault; then
+    fault="the macOS runner reports its gateway ${NOS_PEER_GW} on no host interface while its VM runs"
+    # The fault holds while the report is fresh; only a new report adds a fault pass.
+    add="${PEER_NEW}"
   fi
   if [[ -z "${fault}" ]]; then
     GW_WAIT_LOGGED=""
@@ -803,9 +850,14 @@ gw_step() {
   fi
   GW_BAD=1
   CAUSE=gw-repair
-  miss="$(gw_miss_add)" || miss=1
-  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=1
-  log "${fault} (fault pass ${miss} of ${NOS_GW_MISS_PASSES} in ${NOS_GW_MISS_WINDOW_S} s)"
+  if [[ "${add}" -eq 1 ]]; then
+    miss="$(gw_miss_add)" || miss=1
+    [[ "${miss}" =~ ^[0-9]+$ ]] || miss=1
+    log "${fault} (fault pass ${miss} of ${NOS_GW_MISS_PASSES} in ${NOS_GW_MISS_WINDOW_S} s)"
+  else
+    miss="$(gw_miss_now)" || miss=0
+    [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+  fi
   if [[ "${miss}" -lt "${NOS_GW_MISS_PASSES}" ]]; then
     # A Linux VM start now could bring the shared bridge back to this side and hide the fault (defect 3).
     gw_wait_log "no Linux VM starts or restarts while the gateway fault is being counted"
