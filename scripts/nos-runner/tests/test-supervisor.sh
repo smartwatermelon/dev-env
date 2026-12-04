@@ -5,7 +5,8 @@ unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
 unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
-unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN
+unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN NOS_HOLDER NOS_HOLDER_CPUS
+unset NOS_HOLDER_MEMORY
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -297,8 +298,9 @@ reset() {
   printf '%s' "${1-mimolette}" >"${S}/var.value"
 }
 sup() { /bin/bash "${SCRIPT}" "$@" 2>>"${S}/sup.err"; }
-# runs: runner-slot VM starts only; the holder VM's starts are counted apart.
+# runs: runner-slot VM starts only; the holder VM's starts are holder_runs.
 runs() { count '^run .*--name mimolette-' "${S}/container.argv"; }
+holder_runs() { count '^run .*--name nos-net-holder ' "${S}/container.argv"; }
 # age_incident SECS: move the open incident's start SECS seconds into the past (the 1-hour clock, without waiting).
 age_incident() {
   local old
@@ -1275,6 +1277,7 @@ GL="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runne
 L_GATEWAY="NOS Linux runners: the job VMs have no network gateway on MIMOLETTE, and the automatic rebuild did not fix it. Jobs move to GitHub-hosted runners. Follow the runbook to restart both runners, Linux first."
 req() { sed -n "s/^$1=//p" "${REQ}" 2>/dev/null; }
 stops() { count '^stop mimolette-' "${S}/container.argv"; }
+holder_stops() { count '^stop nos-net-holder$' "${S}/container.argv"; }
 # nogw [ENV=VAL...]: one pass with no Linux gateway on any host interface.
 nogw() { env STUB_NO_GW=1 "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true; }
 # ack_released: the macOS supervisor's answer to the current request, beat now.
@@ -1291,6 +1294,88 @@ shared() {
   : >"${S}/shared"
   echo "$1" >"${S}/bridge"
 }
+# first_run_name: the --name of the first container run in the log.
+first_run_name() { grep '^run ' "${S}/container.argv" | head -n 1 | sed 's/.*--name \([^ ]*\) .*/\1/'; }
+
+echo "-- holder_started_first_and_never_a_runner"
+reset
+sup once
+check "holder: one holder start" test "$(holder_runs)" -eq 1
+check_eq "holder: two runner starts" 2 runs
+check "holder: the holder starts before the runners" test "$(first_run_name)" = nos-net-holder
+check "holder: its command is sleep, from the runner image" grep -qE \
+  '^run -d --rm --name nos-net-holder -c 1 -m 1g --entrypoint /bin/sleep nos-runner:2\.338\.2-[0-9a-f]{12} infinity$' "${S}/container.argv"
+check_not "holder: no env file" grep -q -e '--env-file' "${S}/holder.argv"
+check_eq "holder: no JIT minted for it" 2 count 'generate-jitconfig' "${S}/requests.log"
+check "holder: state file" grep -qE '^started=[0-9]+$' "${S}/state/holder"
+check_not "holder: no mount or volume flags" grep -qE -e '( )(-v|--volume|--mount)( |=|$)' "${S}/holder.argv"
+sup once
+check_eq "holder: a listed holder is not started again" 1 holder_runs
+check_eq "holder: still two runner starts" 2 runs
+
+echo "-- holder_never_replaced_by_idle_rule_failover_or_signal"
+reset
+sup once
+age_slot 1
+age_slot 2
+NOS_IDLE_MAX_S=3600 sup once
+NOS_IDLE_MAX_S=3600 sup once
+check "holder idle: a runner slot was restarted" test "$(stops)" -ge 1
+check "holder idle: the holder was not stopped" test "$(holder_stops)" -eq 0
+STUB_DF_AVAIL_KB=$((19 * GB)) sup once || true
+check_eq "holder failover: idle slots stopped, holder kept" 0 holder_stops
+check "holder failover: still listed" grep -qx nos-net-holder "${S}/running"
+reset
+bg_run
+wait_runs 2
+end_pid TERM
+check "holder SIGTERM: idle slots stopped" test "$(stops)" -eq 2
+check_eq "holder SIGTERM: holder kept" 0 holder_stops
+reset
+bg_run
+wait_runs 2
+end_pid HUP
+check_eq "holder SIGHUP: holder kept" 0 holder_stops
+sup once
+check_eq "holder adopted after a restart: not started again" 1 holder_runs
+reset
+sup once
+NOS_IMAGE=nos-runner:2.338.2-bbbbbbbbbbbb sup once
+check_eq "holder image change: the running holder is not replaced" 1 holder_runs
+check_eq "holder image change: not stopped" 0 holder_stops
+
+echo "-- holder_restarted_when_gone"
+reset
+sup once
+grep -vx nos-net-holder "${S}/running" >"${S}/running.tmp" || true
+cat "${S}/running.tmp" >"${S}/running"
+sup once
+check_eq "holder gone: started again" 2 holder_runs
+check "holder gone: logged" grep -q 'holder: nos-net-holder is gone (started [0-9]*); starting it again' "${S}/sup.err"
+
+echo "-- holder_start_failure_does_not_block_runners"
+reset
+STUB_HOLDER_RUN_FAIL=1 sup once
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder fails: runner slots still start" 2 runs
+check_eq "holder fails: logged once" 1 count 'holder: container run nos-net-holder failed' "${S}/sup.err"
+check "holder fails: ALERT class=none" grep -q 'ALERT class=none pool=nos kind=holder-start$' "${S}/sup.err"
+check_not "holder fails: not a failed pass" test -e "${S}/state/incident"
+check_eq "holder fails: no push" 0 count . "${S}/ntfy.log"
+sup once
+check "holder fails: started once it works" grep -qx nos-net-holder "${S}/running"
+check_not "holder fails: failure marker cleared" test -e "${S}/state/holder-failed"
+
+echo "-- holder_switch_off"
+reset
+sup once
+NOS_HOLDER=0 sup once
+check_eq "holder off: a listed holder is stopped" 1 holder_stops
+NOS_HOLDER=0 sup once
+check_eq "holder off: not started again" 1 holder_runs
+reset
+NOS_HOLDER=0 sup once
+check_eq "holder off from the start: never started" 0 holder_runs
 
 echo "-- gateway_missing_detected: VMs listed and no gateway on NOS_GW_MISS_PASSES fault passes -> rebuild request"
 reset
@@ -1329,7 +1414,7 @@ ack_released
 : >"${S}/container.argv"
 nogw STUB_PEER_GW=1
 check_eq "order: phase start after the answer and no tart run process" start req phase
-check_eq "order: the two Linux VMs start in that pass" 2 runs
+check_eq "order: then the two runners, in that pass" 2 runs
 check "order: pgrep looked for tart run" grep -qF -- '-f (^|/)tart run( |$)' "${S}/pgrep.argv"
 check "order: logged" grep -q 'the macOS runner answered released and no tart run process is left; starting the Linux VMs first' "${S}/sup.err"
 nogw STUB_PEER_GW=1
@@ -1532,6 +1617,7 @@ reset
 for _ in 1 2 3 4; do nogw NOS_GW=''; done
 check_not "NOS_GW empty: check off" test -e "${REQ}"
 check_not "NOS_GW empty: no ifconfig call" test -e "${S}/ifconfig.argv"
+check_eq "NOS_GW empty: the holder still runs" 1 holder_runs
 
 echo "-- beat_without_token_or_checks: the request's beat is renewed even when the token or a self-check fails"
 reset
@@ -1571,6 +1657,7 @@ check "limit: cause gateway" grep -qx 'cause=gateway' "${S}/state/incident"
 check_eq "limit: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
 check_eq "limit: no page inside the hour" 0 count . "${S}/ntfy.log"
 check "limit: Linux VMs left running" test "$(stops)" -eq 0
+check_eq "limit: holder left running" 0 holder_stops
 age_incident 3700
 nogw
 check_eq "limit: one page after the hour" 1 count . "${S}/ntfy.log"

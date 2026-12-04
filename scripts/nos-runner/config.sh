@@ -52,6 +52,12 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Longest wait for the macOS runner to let go (over its 6-hour job limit); longest wait for the gateway after the restart.
 : "${NOS_GW_DRAIN_MAX_S:=25200}"
 : "${NOS_GW_UP_S:=600}"
+# Holder VM: one small permanent Linux VM, so the Linux network never has zero VMs. Not a runner: no token, no JIT.
+
+# Any value but 1 turns it off; the supervisor then stops a holder it finds. It runs the runner image with sleep.
+: "${NOS_HOLDER:=1}"
+: "${NOS_HOLDER_CPUS:=1}"
+: "${NOS_HOLDER_MEMORY:=1g}"
 : "${NOS_PF_OK_FILE:=/var/run/nos-runner-pf.ok}"
 : "${NOS_DISK_PATH:=${HOME}}"
 : "${NTFY_BASE:=https://ntfy.sh}"

@@ -60,6 +60,10 @@ NET_MAC_FAULT="${NOS_NET_DIR}/macos-gw-missing"
 PEER_SEEN_FILE="${NOS_STATE_DIR}/gw-peer-seen"
 # One epoch per fault pass; only those in NOS_GW_MISS_WINDOW_S count.
 GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
+# Holder VM: never a slot. Its name is outside mimolette-*, so reconcile, tend_slots and the idle rule never touch it.
+HOLDER=nos-net-holder
+HOLDER_FILE="${NOS_STATE_DIR}/holder"
+HOLDER_FAIL_FILE="${NOS_STATE_DIR}/holder-failed"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
 GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
 GW_BAD=0
@@ -594,7 +598,7 @@ tend_slots() {
   done
 }
 
-# --- Gateway check and ordered rebuild (incident 2026-12-02, drill 2026-12-03) ---
+# --- Gateway check, holder VM and ordered rebuild (incident 2026-12-02, drill 2026-12-03) ---
 
 # A macOS VM network built while the Linux network has no VM shares one host bridge with it.
 
@@ -603,6 +607,8 @@ tend_slots() {
 # Any VM stop on either side can remove the bridge for both.
 
 # The only proven repair: both sides at zero VMs at once, then Linux, then macOS.
+
+# The holder VM keeps the Linux network from ever having zero VMs, so that layout cannot begin on this side.
 
 # The gateway signals are the host's own addresses, so a GitHub or internet outage never counts.
 
@@ -804,7 +810,67 @@ slot_id_left() {
   return 1
 }
 
-# gw_step (after a good self-check): the gateway checks and the rebuild.
+# --- Holder VM ---
+
+# holder_stop WHY: stop the holder when it is listed. 0 once it is gone.
+holder_stop() {
+  listed "${HOLDER}" || return 0
+  log "holder: stopping ${HOLDER}: $1"
+  if ! ctr stop "${HOLDER}"; then
+    refresh_ls
+    if [[ "${LS_OK}" -ne 1 ]] || listed "${HOLDER}"; then
+      log "holder: container stop ${HOLDER} failed; will retry"
+      return 1
+    fi
+  fi
+  "${RM_BIN}" -f "${HOLDER_FILE}"
+}
+# holder_start: the runner image with sleep as its command. No env file, no JIT, no token: it is never a runner.
+
+# Unproven live: --entrypoint /bin/sleep (smoke.sh uses the same flag with /bin/bash on this image).
+holder_start() {
+  local t rc=0
+  running || return 1
+  t="$(now)"
+  ctr run -d --rm --name "${HOLDER}" -c "${NOS_HOLDER_CPUS}" -m "${NOS_HOLDER_MEMORY}" \
+    --entrypoint /bin/sleep "${NOS_IMAGE}" infinity || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    # Logged once per run of failures. The runner slots still start: no holder is the state before it existed.
+    if [[ ! -e "${HOLDER_FAIL_FILE}" ]]; then
+      log "holder: container run ${HOLDER} failed (rc ${rc}); retrying every pass; the runner slots go on"
+      log_none holder-start
+      : >"${HOLDER_FAIL_FILE}" || log "cannot write ${HOLDER_FAIL_FILE}"
+    fi
+    return 1
+  fi
+  if [[ -e "${HOLDER_FAIL_FILE}" ]]; then "${RM_BIN}" -f "${HOLDER_FAIL_FILE}"; fi
+  printf 'started=%s\nimage=%s\n' "${t}" "${NOS_IMAGE}" >"${HOLDER_FILE}" || log "cannot write ${HOLDER_FILE}"
+  RUNNING="${RUNNING}"$'\n'"${HOLDER}"
+  log "holder: started ${HOLDER} (image ${NOS_IMAGE})"
+}
+# holder_tend: off: stop a listed holder. On: start one when none is listed.
+
+# A listed holder is never replaced, not even for a new NOS_IMAGE; only a rebuild or its own exit starts a new one.
+holder_tend() {
+  local started=""
+  if [[ "${NOS_HOLDER}" != 1 ]]; then
+    holder_stop "the holder is off (NOS_HOLDER=${NOS_HOLDER})" || true
+    return 0
+  fi
+  if listed "${HOLDER}"; then
+    # Adopt a holder with no state file (state dir removed by hand): the canary waits a full interval from now.
+    if [[ ! -f "${HOLDER_FILE}" ]]; then printf 'started=%s\nimage=unknown\n' "$(now)" >"${HOLDER_FILE}" || true; fi
+    return 0
+  fi
+  if [[ -f "${HOLDER_FILE}" ]]; then
+    started="$(sed -n 's/^started=//p' "${HOLDER_FILE}")" || started=""
+    log "holder: ${HOLDER} is gone (started ${started:-?}); starting it again"
+    "${RM_BIN}" -f "${HOLDER_FILE}"
+  fi
+  holder_start || true
+}
+
+# gw_step (after a good self-check): the gateway checks, the holder and the rebuild.
 
 # Returns 1 when nothing may start or restart this pass: a fault pass (defect 3), or a rebuild in its drain phase.
 
@@ -813,7 +879,10 @@ slot_id_left() {
 # CAUSE gateway (NOS_GW_REPAIR_MAX rebuilds in the window did not help) pages after 1 hour, as any cause.
 gw_step() {
   local rc fault="" miss tries linux="" add=1
-  [[ -n "${NOS_GW}" ]] || return 0
+  if [[ -z "${NOS_GW}" ]]; then
+    holder_tend
+    return 0
+  fi
   host_has "${NOS_GW}"
   rc=$?
   if req_load; then
@@ -822,6 +891,7 @@ gw_step() {
   fi
   if [[ "${rc}" -eq 2 ]]; then
     log "ifconfig failed; gateway check skipped this pass"
+    holder_tend
     return 0
   fi
   # With no Linux VM there is no Linux gateway to expect: no evidence either way.
@@ -839,6 +909,7 @@ gw_step() {
       log "gateway ${NOS_GW} is on a host interface again; rebuild give-up cleared"
       "${RM_BIN}" -f "${GW_GAVE_UP}"
     fi
+    holder_tend
     return 0
   fi
   if [[ -e "${GW_GAVE_UP}" ]]; then
@@ -846,6 +917,7 @@ gw_step() {
     CAUSE=gateway
     # As for a failed self-check, jobs go to GitHub-hosted runners. The VMs keep running, so a returning gateway is seen.
     set_ubuntu "${fault}, and the ordered rebuild gave up" || true
+    holder_tend
     return 0
   fi
   GW_BAD=1
@@ -871,6 +943,7 @@ gw_step() {
     : >"${GW_GAVE_UP}" || log "cannot write ${GW_GAVE_UP}"
     CAUSE=gateway
     set_ubuntu "${fault}, and the ordered rebuild gave up" || true
+    holder_tend
     return 0
   fi
   REQ_ID="$(now)"
@@ -883,7 +956,7 @@ gw_step() {
 
 # gw_rebuild HOST_RC: one pass of the rebuild.
 
-# drain: stop and deregister the Linux VMs, and wait for proof that no macOS VM runs.
+# drain: stop and deregister the Linux VMs, and wait for proof that no macOS VM runs. The holder keeps running.
 
 # start: the Linux VMs start first; the request ends once NOS_GW is back. Each phase has a time limit.
 gw_rebuild() {
