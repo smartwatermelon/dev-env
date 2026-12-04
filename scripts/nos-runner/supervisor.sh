@@ -871,6 +871,9 @@ holder_fail() {
   n="$(holder_tries)"
   if [[ "${HOLDER_FAILED_PASS}" -eq 0 ]]; then
     HOLDER_FAILED_PASS=1
+    if [[ "${lim}" != "${NOS_HOLDER_START_TRIES}" ]]; then
+      log "NOS_HOLDER_START_TRIES='${NOS_HOLDER_START_TRIES}' is not a whole number above 0; using 3"
+    fi
     n=$((n + 1))
     echo "${n}" >"${HOLDER_TRIES_FILE}" || log "cannot write ${HOLDER_TRIES_FILE}"
     if [[ "${n}" -le "${lim}" ]]; then

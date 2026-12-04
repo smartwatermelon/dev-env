@@ -1426,6 +1426,7 @@ check_eq "holder page unsent: sent on the next try" 1 count . "${S}/ntfy.log"
 reset
 for _ in 1 2; do STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=x sup once; done
 check_eq "bad tries setting: falls back to 3" 0 runs
+check "bad tries setting: logged" grep -q "NOS_HOLDER_START_TRIES='x' is not a whole number above 0; using 3" "${S}/sup.err"
 reset
 STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=1 sup once
 check_eq "tries 1: page at once" 1 count . "${S}/ntfy.log"
