@@ -87,6 +87,10 @@ MAC_STOPPED_FILE="${NOS_STATE_DIR}/gw-mac-stopped"
 # The request id the L-FOREIGN page went out for: one page per request.
 FOREIGN_PAGED_FILE="${NOS_STATE_DIR}/gw-foreign-paged"
 PEER_FOREIGN=0
+# The request id the L-STUCK page went out for: one page per request.
+STUCK_PAGED_FILE="${NOS_STATE_DIR}/gw-stuck-paged"
+# When a foreign macOS VM last blocked the drain: the L-STUCK clock starts again after it.
+FOREIGN_SEEN_FILE="${NOS_STATE_DIR}/gw-foreign-seen"
 # Set when a canary fault ordered a rebuild; passes stay bad (cause gw-repair) until a good canary check proves the fix.
 CANARY_REBUILD_FILE="${NOS_STATE_DIR}/canary-rebuild"
 # Set when a canary fault found no rebuild try left; cleared by a good canary check.
@@ -825,7 +829,7 @@ peer_released() {
       # The macOS runner names its VMs mimolette-macos-EPOCH and boots them as the last argument of tart run.
       if [[ "${name}" =~ ^mimolette-macos-[0-9]+$ ]]; then runners="${runners} ${name}"; else foreign="${line#* }"; fi
     done <<<"${out}"
-    # pgrep found a process but printed nothing usable: not proven either way, so wait, with no page.
+    # pgrep found a process but printed nothing usable: not proven either way, so wait (L-STUCK pages after 10 min).
     if [[ -z "${runners}" && -z "${foreign}" ]]; then
       PEER_WAIT="pgrep found a tart run process but printed no usable line; waiting"
       return 1
@@ -882,12 +886,27 @@ peer_released() {
 }
 # foreign_alert: a foreign tart run blocks the rebuild. Jobs go to GitHub-hosted runners; one L-FOREIGN page per request.
 foreign_alert() {
+  now >"${FOREIGN_SEEN_FILE}" || log "cannot write ${FOREIGN_SEEN_FILE}"
   set_ubuntu "another macOS VM blocks the ordered rebuild" || true
   [[ "$(cat "${FOREIGN_PAGED_FILE}" 2>/dev/null)" != "${REQ_ID}" ]] || return 0
   # Text approved 2026-12-04.
   notify 4 L-FOREIGN "NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners." \
     "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
   if [[ "${NOTIFY_OK}" -eq 1 ]]; then printf '%s\n' "${REQ_ID}" >"${FOREIGN_PAGED_FILE}" || log "cannot write ${FOREIGN_PAGED_FILE}"; fi
+}
+# stuck_alert T: a drain still waiting after NOS_GW_DRAIN_PAGE_S is stuck. Jobs move; one L-STUCK page per request.
+stuck_alert() {
+  local lim="${NOS_GW_DRAIN_PAGE_S}" from="${REQ_AT}" seen
+  if [[ ! "${lim}" =~ ^[1-9][0-9]*$ ]]; then lim=600; fi
+  seen="$(cat "${FOREIGN_SEEN_FILE}" 2>/dev/null)" || seen=""
+  if [[ "${seen}" =~ ^[1-9][0-9]*$ ]] && ((seen > from)); then from="${seen}"; fi
+  (($1 - from >= lim)) || return 0
+  set_ubuntu "the ordered rebuild is stuck in its drain" || true
+  [[ "$(cat "${STUCK_PAGED_FILE}" 2>/dev/null)" != "${REQ_ID}" ]] || return 0
+  # Text: owner asked for this page 2026-12-04 (no silent stall); short for phone screens.
+  notify 4 L-STUCK "NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners." \
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then printf '%s\n' "${REQ_ID}" >"${STUCK_PAGED_FILE}" || log "cannot write ${STUCK_PAGED_FILE}"; fi
 }
 # slot_id_left: true (and prints the slot) while a slot still has a runner id to deregister. A start would skip it.
 slot_id_left() {
@@ -1429,15 +1448,17 @@ gw_rebuild() {
       refresh_ls
       linux="$(listed_linux)" || linux=""
       if [[ "${LS_OK}" -ne 1 || -n "${linux}" ]]; then
+        stuck_alert "${t}"
         gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs and the holder to stop"
         return 1
       fi
       if n="$(slot_id_left)"; then
+        stuck_alert "${t}"
         gw_wait_log "ordered rebuild ${REQ_ID}: waiting until slot ${n}'s runner is deleted at GitHub"
         return 1
       fi
       if ! peer_released; then
-        if [[ "${PEER_FOREIGN}" -eq 1 ]]; then foreign_alert; fi
+        if [[ "${PEER_FOREIGN}" -eq 1 ]]; then foreign_alert; else stuck_alert "${t}"; fi
         gw_wait_log "ordered rebuild ${REQ_ID}: ${PEER_WAIT}"
         return 1
       fi

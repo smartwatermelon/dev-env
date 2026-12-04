@@ -1740,6 +1740,20 @@ check_eq "unreadable pgrep: still drain" drain req phase
 check_not "unreadable pgrep: nothing stopped" test -e "${S}/tart.argv"
 check_eq "unreadable pgrep: no page" 0 count . "${S}/ntfy.log"
 check "unreadable pgrep: logged" grep -q 'pgrep found a tart run process but printed no usable line' "${S}/sup.err"
+# The same wait 10 minutes after the drain began: jobs move and one L-STUCK page goes out per request.
+reset
+sup once
+drain_req 600
+printf ' \n' >"${S}/tart-procs"
+nogw
+nogw
+check_eq "stuck drain: still drain" drain req phase
+check_not "stuck drain: nothing stopped" test -e "${S}/tart.argv"
+check_eq "stuck drain: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_eq "stuck drain: one page over two passes" 1 count . "${S}/ntfy.log"
+check "stuck drain: L-STUCK text" grep -qx 'NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners.' "${S}/ntfy.msg"
+check_eq "stuck drain: link" "${GL}" cat "${S}/ntfy.click"
+check "stuck drain: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-STUCK$' "${S}/sup.err"
 # The guard cannot be written: no stop.
 reset
 drain_req 130
@@ -1754,7 +1768,8 @@ check "bad NOS_PEER_ANSWER_S: logged" grep -q "NOS_PEER_ANSWER_S='x' is not a wh
 echo "-- foreign_tart_vm: blocks the rebuild, is never stopped, one L-FOREIGN page per request"
 reset
 sup once
-drain_req 600
+# 300 s old: past the 120 s answer wait, under the 600 s L-STUCK limit (the first pass still stops the Linux VMs).
+drain_req 300
 printf '%s\n%s\n' "${FOREIGNVM}" "${MACVM}" >"${S}/tart-procs"
 nogw
 nogw
@@ -1775,12 +1790,25 @@ nogw
 check_eq "foreign gone: the rebuild goes on by itself" start req phase
 check_eq "foreign gone: still one page" 1 count . "${S}/ntfy.log"
 # A new request is a new fault: it may page again.
-printf 'id=1700000500\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 600))" >"${REQ}"
+printf 'id=1700000500\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 300))" >"${REQ}"
 echo "${FOREIGNVM}" >"${S}/tart-procs"
 # The first pass stops the Linux VMs of the last start; the second reaches the macOS check.
 nogw
 nogw
 check_eq "foreign, new request: a second page" 2 count . "${S}/ntfy.log"
+# A foreign VM that blocked an old request and then ends: the L-STUCK clock starts at its end, so no second page yet.
+reset
+drain_req 3600
+echo "${FOREIGNVM}" >"${S}/tart-procs"
+nogw
+check_eq "foreign then other wait: L-FOREIGN only" 1 count . "${S}/ntfy.log"
+printf ' \n' >"${S}/tart-procs"
+nogw
+check_eq "foreign then other wait: no L-STUCK at once" 1 count . "${S}/ntfy.log"
+echo "$(($(date +%s) - 700))" >"${S}/state/gw-foreign-seen"
+nogw
+check_eq "foreign then other wait: L-STUCK 10 min after the foreign VM ended" 2 count . "${S}/ntfy.log"
+check "foreign then other wait: L-STUCK text" grep -qx 'NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners.' "${S}/ntfy.msg"
 
 echo "-- ordered_rebuild_waits_for_deregistration: a runner GitHub will not delete blocks the start"
 reset

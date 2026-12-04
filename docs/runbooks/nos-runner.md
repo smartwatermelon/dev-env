@@ -340,6 +340,12 @@ The pages:
   macOS runner's VM is alive (section 13). That VM is never stopped. Sent at once, once per rebuild request. Link:
   section 13.
   "NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners."
+- **L-STUCK**: an ordered rebuild still waits in its first phase 10 minutes after it began (`NOS_GW_DRAIN_PAGE_S`),
+  and no other macOS VM is the cause. A normal wait ends in about 3 minutes. Examples: the list of `tart run`
+  processes cannot be read, a Linux VM does not stop, or the macOS runner VM came back after one stop. Jobs move to
+  GitHub-hosted runners. Sent once per rebuild request. Read the supervisor log for the wait it names. Link:
+  section 13.
+  "NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners."
 - **L-OK**, quiet: the first good pass after a page. "NOS Linux runners: fixed. Runners start again."
 
 **Updater:** LU-STALE after 24 hours with no good pass, and LU-OK after it (section 5).
@@ -590,7 +596,8 @@ this workaround. Other Tart network modes (for example bridged or softnet) are d
   running, so it sees the gateway come back. The give-up ends by itself then. Before you rely on the next automatic
   repair, check how many tries are left: `cat ~/.local/state/nos-runner/gw-attempts`.
 - **Pages.** L-GATEWAY or L-CANARY (section 8), once, after 1 hour of failed passes and only after the give-up. While
-  a rebuild can still help, neither pages. L-FOREIGN and L-HOLDER go out at once.
+  a rebuild can still help, neither pages. L-FOREIGN and L-HOLDER go out at once; L-STUCK goes out 10 minutes into a
+  rebuild that still waits.
 
 ### How to see them
 
