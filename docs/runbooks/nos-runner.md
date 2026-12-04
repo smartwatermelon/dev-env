@@ -499,7 +499,8 @@ this workaround. Other Tart network modes (for example bridged or softnet) are d
 - **Holder VM (prevent).** The Linux supervisor keeps one small permanent VM, `nos-net-holder`, so the Linux network
   never has zero VMs and the macOS network can never be built first. It is not a runner: it has no JIT config, no
   token and no env file, and its command is `sleep infinity` from the runner image already on the machine
-  (`--entrypoint /bin/sleep`, 1 CPU, 1 GB). No new image is pulled or kept up to date for it.
+  (`--entrypoint /bin/sleep`, 1 CPU, 1 GB). No image is pulled for it. It has two names, `nos-net-holder` and
+  `nos-net-holder-2`; `name=` in `~/.local/state/nos-runner/holder` says which one is the holder now.
   - The idle rule (`NOS_IDLE_MAX_S`), a job, a failover and a stop or restart of the supervisor never stop it.
   - It stops in only three cases: the LAN guard is not confirmed or a VM is on the wrong network (sections 9 and 11;
     it is a VM that could reach the LAN), an ordered rebuild (below), and `NOS_HOLDER` set to anything but 1.
@@ -510,7 +511,20 @@ this workaround. Other Tart network modes (for example bridged or softnet) are d
     uptime the count goes back to 0, and a new run of failures can page again.
   - To fix it, read the log (`grep holder: ~/Library/Logs/nos-runner.log`), then check the runner image
     (`container image list`) and the container service (`container system status`).
-  - A new runner image does not replace it. It keeps the image it started with until a rebuild or its own exit.
+  - A new runner image moves it with an overlap, so one holder runs at every moment (owner decision 2026-12-04).
+    On a clean pass, the supervisor starts a spare from the new image under the other name and writes
+    `~/.local/state/nos-runner/holder-swap`. On a later pass it runs the canary in the spare. When the check passes, the
+    spare becomes the holder, and then the old holder stops. When the spare does not start or fails its check, the
+    spare stops, the old holder stays, and the log says why. The next try comes after `NOS_HOLDER_SWAP_RETRY_S` (600
+    s, the updater's interval). A failed swap sends no page and does not count as a canary fault.
+  - No swap starts or goes on while a gateway fault is counted, a rebuild runs, a give-up stands, a canary check has
+    failed or is pending after a rebuild, or the holder is being retried. A swap needs the canary (`NOS_GW` set and
+    `NOS_CANARY_EVERY_S` above 0). During the overlap both holders count as Linux VMs. The LAN guard and a rebuild stop
+    both of them.
+  - A swap cut short (crash, signal) is settled on the next pass:
+    1. The old holder is gone: the spare becomes the holder.
+    2. The spare is gone: the swap is dropped.
+    3. Two holders run and no swap is in progress: the one that `name=` does not name stops.
 - **Canary (detect, Linux side).** Every 60 s (`NOS_CANARY_EVERY_S`), once the holder is that old, the Linux supervisor
   runs a check inside the holder (`container exec`): is the gateway a complete entry in the VM's ARP table, does
   `api.github.com` resolve, and does it answer HTTPS (any HTTP status counts). When DNS or GitHub fails inside, the
@@ -550,8 +564,11 @@ this workaround. Other Tart network modes (for example bridged or softnet) are d
      The wait is at most `NOS_GW_DRAIN_MAX_S` (25200 s, over the 6-hour job limit), except in these cases:
      - **No answer in 120 s** (`NOS_PEER_ANSWER_S`) after the drain began, and every `tart run` is the macOS runner's
        own VM (`mimolette-macos-<epoch>`): the Linux supervisor stops that VM (`tart stop`), checks that no `tart run`
-       is left, and goes on. A job on that VM is lost (owner decision 2026-12-04). It stops the VM once per request
-       (`~/.local/state/nos-runner/gw-mac-stopped`): a VM that comes back is not stopped again, and the drain waits.
+       is left, and goes on. Only `released` for this request and `stopped` are answers; `running` and `capped` are
+       not. A job on that VM is lost (owner decision 2026-12-04). The macOS supervisor then logs one failed start,
+       deletes its runner at GitHub, and holds its next boot. The VM is stopped once per request: the request id is
+       written to `~/.local/state/nos-runner/gw-mac-stopped` first, and a VM that comes back is not stopped again.
+       A new request may stop it once more.
      - **No answer in 120 s and no `tart run` at all:** the macOS supervisor is down or runs older code, and the
        rebuild goes on. Any later macOS VM boots after the Linux network, in the right order.
      - **Another `tart run`** (any VM not named `mimolette-macos-<epoch>`): it is never stopped and the drain waits for
@@ -578,8 +595,9 @@ this workaround. Other Tart network modes (for example bridged or softnet) are d
 ### How to see them
 
 ```bash
-container ls                                    # nos-net-holder is listed with a 192.168.64.x address
-cat ~/.local/state/nos-runner/holder            # started=, image=
+container ls                                    # nos-net-holder (or -2) is listed with a 192.168.64.x address
+cat ~/.local/state/nos-runner/holder            # started=, image=, name=
+cat ~/.local/state/nos-runner/holder-swap       # only during an image move: name=, image=, started= of the spare
 cat ~/.local/state/nos-runner/canary            # at=, result= ok|fault|outage|unknown, gw=, dns=, gh=, host=
 grep -E 'holder|canary|gateway|ordered rebuild' ~/Library/Logs/nos-runner.log | tail -n 40
 ls -l ~/.local/state/runner-net/                # rebuild-request, macos-ack, macos-gw-missing

@@ -471,8 +471,8 @@ renews its `beat=` every pass. This supervisor then:
   (HTTP 422) while the runner runs a job; it tries again every `SWM_UPDATE_IDLE_CHECK_S` (300 s). This supervisor does
   not cut the job short, but the Linux supervisor does: when this supervisor has not answered 120 s after the request
   began, the Linux supervisor stops this runner's VM (`tart stop mimolette-macos-<epoch>`) once for that request, and
-  the job is lost (owner decision 2026-12-04). This supervisor then sees its job end, ends the VM and holds the next
-  boot as below. A Tart VM that is not this runner's is never stopped: it blocks the rebuild, and the Linux side sends
+  the job is lost (owner decision 2026-12-04). This supervisor then sees its job end with an error (it logs one failed
+  start), deletes its runner at GitHub, and holds the next boot as below. A Tart VM that is not this runner's is never stopped: it blocks the rebuild, and the Linux side sends
   L-FOREIGN (`docs/runbooks/nos-runner.md`, sections 8 and 13). On success it ends the VM, as for an update. Before 2026-12-03 it read the request only every 300 s, so it
   never saw a request that lived 80 s, and its VM ran on with no network.
 - Before the next VM boots, answers `state=released` in `~/.local/state/runner-net/macos-ack` and holds until the request is gone.
