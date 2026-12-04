@@ -64,6 +64,10 @@ export TART_HOME
 : "${SWM_NET_DIR:=${HOME}/.local/state/runner-net}"
 # Poll step; a request with no Linux heartbeat for SWM_NET_STALE_S is ignored; at most SWM_NET_HOLD_MAX_S of hold per VM start.
 : "${SWM_NET_POLL_S:=5}"
+# During a job, how often to read the rebuild request (a file read; no GitHub call).
+
+# The GitHub DELETE for a request is sent at once, then at most every SWM_UPDATE_IDLE_CHECK_S while it gets a 422.
+: "${SWM_NET_CHECK_S:=15}"
 : "${SWM_NET_STALE_S:=1200}"
 : "${SWM_NET_HOLD_MAX_S:=3600}"
 

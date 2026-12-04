@@ -61,6 +61,12 @@ GW_GAVE_UP="${SWM_STATE_DIR}/linux-gw-gave-up"
 REQ_CAPPED="${SWM_STATE_DIR}/rebuild-capped"
 REQ_ID=""
 STALE_LOGGED=""
+# Per job: the request whose DELETE was last sent, and when; the last slow check.
+REB_REQ=""
+REB_AT=0
+SLOW_AT=0
+# Check steps for the job in progress (whole seconds, checked in run_job).
+UI_S=300
 NOS_TOKEN=""
 TOKEN_AT=0
 SL_NAME=""
@@ -439,22 +445,40 @@ start_vm() {
     set_fail firewall "IPv6 ok file ${SWM_PF_OK_FILE_V6} not renewed within ${SWM_V6_LIMIT_S} s of the VM start" || return 1
 }
 
-# bounded_check: rebuild request, update pending or SWM_IDLE_MAX_S passed: DELETE the runner (422 if busy). 0 = 2xx: end the VM.
+# bounded_check: runs every BOUNDED_CHECK_S during a job (the smaller of SWM_NET_CHECK_S and SWM_UPDATE_IDLE_CHECK_S).
+
+# Fast, on every call: the rebuild request (a file).
+
+# Slow, every SWM_UPDATE_IDLE_CHECK_S: an update is pending, or SWM_IDLE_MAX_S has passed.
+
+# Either way it DELETEs the runner (422 if busy); 0 = 2xx: end the VM.
+
+# Before 2026-12-03 the request was read only every 300 s, and the Linux side's rebuild lived about 80 s.
 bounded_check() {
-  local why age=0
-  # The first tick comes SWM_UPDATE_IDLE_CHECK_S after the handoff: the runner stayed up, so the incident ends.
-  runner_up
+  local why age=0 t
+  t="$(now)"
+  # runner_up acts once per runner (UP_SEEN) and makes no GitHub call, so the 15 s tick adds no API calls.
+
+  # SWM_UPDATE_IDLE_CHECK_S after the handoff, the runner stayed up: the incident ends.
+  if ((t - JIT_AT >= UI_S)); then runner_up; fi
   [[ -n "${SL_ID}" ]] || return 1
   if req_live; then
     # The Linux runners wait for this VM to go; a job is never cut short (GitHub refuses the DELETE with 422).
+
+    # The first DELETE for a request goes at once; after a 422, again every SWM_UPDATE_IDLE_CHECK_S.
+    if [[ "${REB_REQ}" == "${REQ_ID}" ]] && ((t - REB_AT < UI_S)); then return 1; fi
     why=rebuild
-  elif [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
-    why=update
   else
-    [[ "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ && "${SWM_IDLE_MAX_S}" -gt 0 && "${JIT_AT}" -gt 0 ]] || return 1
-    age=$(($(now) - JIT_AT))
-    [[ "${age}" -ge "${SWM_IDLE_MAX_S}" ]] || return 1
-    why=idle-max
+    ((t - SLOW_AT >= UI_S)) || return 1
+    SLOW_AT="${t}"
+    if [[ -e "${UPDATE_PENDING}" && "${UPDATE_GAVE_UP}" -eq 0 ]]; then
+      why=update
+    else
+      [[ "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ && "${SWM_IDLE_MAX_S}" -gt 0 && "${JIT_AT}" -gt 0 ]] || return 1
+      age=$((t - JIT_AT))
+      [[ "${age}" -ge "${SWM_IDLE_MAX_S}" ]] || return 1
+      why=idle-max
+    fi
   fi
   running || return 1
   API_CODE=000
@@ -474,6 +498,11 @@ bounded_check() {
     return 0
   fi
   if [[ "${why}" == rebuild ]]; then
+    # Paced only after a 422 (a job runs): any other failure (5xx, timeout) is retried at the next check.
+    if [[ "${API_CODE}" == 422 ]]; then
+      REB_REQ="${REQ_ID}"
+      REB_AT="${t}"
+    fi
     log "network rebuild requested but runner ${SL_ID} not deleted (HTTP ${API_CODE}; 422 = it runs a job); waiting for the job"
   elif [[ "${why}" == update ]]; then
     log "update pending but runner ${SL_ID} not deleted (HTTP ${API_CODE}; 422 = it runs a job); waiting for the job"
@@ -487,7 +516,7 @@ bounded_check() {
 
 # run_job: mint last, so a VM that never boots leaves no registration behind. The JIT reaches tart on fd 3 (a pipe).
 run_job() {
-  local body resp jit id rc=0
+  local body resp jit id rc=0 nc_s
   running || return 1
   ensure_token || set_fail key "cannot mint a swm-runner token" || return 1
   body="$(printf '{"name":"%s","runner_group_id":1,"labels":["%s"],"work_folder":"_work"}' "${VM}" "${SWM_LABEL}")"
@@ -515,10 +544,19 @@ run_job() {
   IDLE_REFUSAL_LOGGED=0
   UP_SEEN=0
   JIT_AT="$(now)"
+  SLOW_AT="${JIT_AT}"
+  REB_REQ=""
+  REB_AT=0
   if [[ ! "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ ]]; then
     log "SWM_IDLE_MAX_S='${SWM_IDLE_MAX_S}' is not whole seconds; no idle limit for runner ${VM}"
   fi
-  running && BOUNDED_CHECK_S="${SWM_UPDATE_IDLE_CHECK_S}" SWM_IN=/dev/fd/3 \
+  # Whole seconds, at least 1, or the default: a typo must not switch the checks off.
+  UI_S=300
+  if [[ "${SWM_UPDATE_IDLE_CHECK_S}" =~ ^[1-9][0-9]*$ ]]; then UI_S="${SWM_UPDATE_IDLE_CHECK_S}"; fi
+  nc_s=15
+  if [[ "${SWM_NET_CHECK_S}" =~ ^[1-9][0-9]*$ ]]; then nc_s="${SWM_NET_CHECK_S}"; fi
+  if [[ "${nc_s}" -gt "${UI_S}" ]]; then nc_s="${UI_S}"; fi
+  running && BOUNDED_CHECK_S="${nc_s}" SWM_IN=/dev/fd/3 \
     bounded "${SWM_JOB_MAX_S}" "${TART_BIN}" exec -i "${VM}" /bin/bash "${GUEST_JOB}" || rc=$?
   ABORT_OK=0
   exec 3<&-

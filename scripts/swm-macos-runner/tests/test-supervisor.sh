@@ -1266,6 +1266,42 @@ check "rebuild busy: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "
 check "rebuild busy: refusal logged" grep -q 'network rebuild requested but runner 4242 not deleted (HTTP 422' "${S}/sup.err"
 check_not "rebuild busy: not ended idle" grep -q 'ended idle for the Linux network rebuild' "${S}/sup.err"
 
+echo "-- defect_1_request_seen_fast: a request during a job is read every SWM_NET_CHECK_S, not every 300 s"
+# Drill 12:14:58: the Linux side's rebuild request lived about 80 s; the 300 s check never saw it, so the VM ran on.
+reset
+SECONDS=0
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_UPDATE_IDLE_CHECK_S=300 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+took="${SECONDS}"
+check "fast request: ended long before SWM_JOB_MAX_S" test "${took}" -lt 12
+check "fast request: logged" grep -q 'network rebuild requested and runner 4242 idle (DELETE: HTTP 204)' "${S}/sup.err"
+check_not "fast request: did not reach SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
+check "fast request: VM deleted" grep -q '^delete mimolette-macos-' "${S}/tart.argv"
+
+echo "-- rebuild_busy_delete_paced: the first DELETE at once, then only every SWM_UPDATE_IDLE_CHECK_S"
+reset
+STUB_JOB_HANG=1 STUB_DELETE_BUSY=1 SWM_NET_CHECK_S=1 SWM_UPDATE_IDLE_CHECK_S=300 SWM_JOB_MAX_S=5 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+# One paced DELETE during the job, plus teardown's after it (unpaced, one per second, it would be about 6).
+check_is "paced: one DELETE in a 5 s job, plus teardown's" 2 "$(count '^DELETE .*/actions/runners/4242 ' "${S}/requests.log")"
+check "paced: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
+
+echo "-- rebuild_delete_error_not_paced: a failure other than 422 is retried at the next SWM_NET_CHECK_S"
+reset
+STUB_JOB_HANG=1 STUB_DELETE_FAIL=1 SWM_NET_CHECK_S=1 SWM_UPDATE_IDLE_CHECK_S=300 SWM_JOB_MAX_S=5 sup once &
+pid=$!
+wait_for "${S}/in-job"
+req_put 0
+wait "${pid}"
+n="$(count '^DELETE .*/actions/runners/4242 ' "${S}/requests.log")"
+check "not paced: a 500 is retried on each check (${n} DELETEs in a 5 s job)" test "${n}" -ge 3
+
 echo "-- test-alert forms"
 reset
 printf 'NTFY_TOPIC=stubtopic\n' >"${S}/env"
