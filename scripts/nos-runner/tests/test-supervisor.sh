@@ -87,6 +87,7 @@ case "\$1" in
       echo missing >>"\${S}/envfile.mode"
     fi
     [[ -z "\${STUB_RUN_FAIL:-}" ]] || exit 1
+    [[ ! -f "\${S}/shared" ]] || echo linux >"\${S}/bridge"
     [[ -n "\${STUB_RUN_EXITS:-}" ]] || echo "\${name}" >>"\${S}/running"
     echo "\${name}"
     ;;
@@ -97,6 +98,7 @@ case "\$1" in
       grep -vxF -e "\${n}" "\${S}/running" >"\${S}/running.tmp" || true
       cat "\${S}/running.tmp" >"\${S}/running"
     done
+    [[ ! -f "\${S}/shared" ]] || echo none >"\${S}/bridge"
     ;;
 esac
 STUB
@@ -246,6 +248,14 @@ cat >"${BIN}/ifconfig" <<STUB
 echo "ifconfig" >>"${S}/ifconfig.argv"
 [[ -z "\${STUB_IFCONFIG_FAIL:-}" ]] || exit 1
 printf 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\\n\\tinet 127.0.0.1 netmask 0xff000000\\n'
+# Shared-bridge mode (S/shared, the 2026-12-03 drill): one bridge; S/bridge says which gateway it holds now.
+if [[ -f "${S}/shared" ]]; then
+  case "\$(cat "${S}/bridge" 2>/dev/null)" in
+    linux) printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255\\n' ;;
+    macos) printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\\n' ;;
+  esac
+  exit 0
+fi
 if [[ -z "\${STUB_NO_GW:-}" ]]; then
   printf 'bridge100: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255\\n'
 else
@@ -1252,6 +1262,11 @@ stops() { count '^stop mimolette-' "${S}/container.argv"; }
 nogw() { env STUB_NO_GW=1 "$@" /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err" || true; }
 # ack_released: the macOS supervisor's answer to the current request, beat now.
 ack_released() { printf 'req=%s\nstate=released\nbeat=%s\n' "$(req id)" "$(date +%s)" >"${ACK}"; }
+# drain_req [AT_AGE]: a rebuild request in its drain phase, begun AT_AGE seconds ago (default 0).
+drain_req() {
+  mkdir -p "${S}/net"
+  printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - ${1:-0}))" >"${REQ}"
+}
 
 echo "-- gateway_missing_detected: VMs listed and no gateway for NOS_GW_MISS_PASSES passes -> rebuild request"
 reset
@@ -1301,15 +1316,13 @@ check_eq "order: no extra starts" 4 runs
 
 echo "-- ordered_rebuild_peer_gateway_gone: no answer, but no host interface holds 192.168.65.1 -> go on"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 nogw
 check_eq "peer gone: phase start" start req phase
 check "peer gone: logged" grep -q 'no host interface holds the macOS gateway 192.168.65.1' "${S}/sup.err"
 check_eq "peer gone: Linux VMs started" 2 runs
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 printf 'req=1700000000\nstate=released\nbeat=%s\n' "$(($(date +%s) - 600))" >"${ACK}"
 nogw STUB_PEER_GW=1
 check_eq "old answer: an answer older than 120 s does not count" drain req phase
@@ -1327,8 +1340,7 @@ check_eq "422: deleted, macOS gateway absent, start" start req phase
 
 echo "-- ordered_rebuild_timeouts: a drain or a start past its limit ends the try and frees the macOS runner"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"
+drain_req 100
 nogw STUB_PEER_GW=1 NOS_GW_DRAIN_MAX_S=50
 check_not "drain limit: request removed" test -e "${REQ}"
 check "drain limit: logged" grep -q 'did not let go within 50 s; this try failed' "${S}/sup.err"
@@ -1364,23 +1376,21 @@ check_not "NOS_GW empty: no ifconfig call" test -e "${S}/ifconfig.argv"
 
 echo "-- beat_without_token_or_checks: the request's beat is renewed even when the token or a self-check fails"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 STUB_TOKEN_FAIL=1 sup once || true
 check "no token: beat renewed" test "$(req beat)" -gt 1
 check_eq "no token: phase kept" drain req phase
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 STUB_LS_FAIL=1 sup once || true
 check "container down: beat renewed" test "$(req beat)" -gt 1
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 NOS_GW='' sup once || true
 check_not "check off: an old request is removed, not renewed" test -e "${REQ}"
 check "check off: logged" grep -q 'gateway check is off (NOS_GW is empty); removing the old rebuild request' "${S}/sup.err"
 
 echo "-- rebuild_never_pages_while_it_can_help"
 reset
-mkdir -p "${S}/net"
-printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(date +%s)" >"${REQ}"
+drain_req
 nogw STUB_PEER_GW=1
 age_incident 3700
 nogw STUB_PEER_GW=1
