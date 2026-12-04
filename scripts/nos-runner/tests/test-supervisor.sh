@@ -1574,6 +1574,10 @@ NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
 check_eq "pf stale: holder not started while it lasts" 1 holder_runs
 sup once
 check_eq "pf back: holder started again" 2 holder_runs
+# With no holder listed, a stop keeps the holder state (its start time spots an early exit).
+holder_gone
+NOS_PF_OK_FILE="${S}/no-such-pf.ok" sup once || true
+check "pf stale, holder already gone: state kept" grep -q '^started=' "${S}/state/holder"
 reset
 NOS_SLOTS=0 sup once
 STUB_VM_IP=10.0.5.2/24 NOS_SLOTS=0 sup once || true

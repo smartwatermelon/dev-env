@@ -1097,8 +1097,8 @@ holder_swap() {
   t="$(now)"
   if [[ -f "${HOLDER_SWAP_FILE}" ]]; then
     sn="$(sed -n 's/^name=//p' "${HOLDER_SWAP_FILE}")" || sn=""
-    # holder_fix ran this pass: the swap file names a listed spare that is not the holder.
-    listed "${sn}" || return 0
+    # holder_fix ran this pass, so the spare is listed and is not the holder. Checked again: a wrong name stops the only one.
+    if [[ "${sn}" == "${HOLDER}" ]] || ! listed "${sn}"; then return 0; fi
     canary_probe "${sn}"
     if [[ "${CP_VERDICT}" != ok ]]; then
       log "holder: spare ${sn} on ${NOS_IMAGE} failed its check (${CP_VERDICT}: gw=${CP_W:--} dns=${CP_D:--} gh=${CP_H:--}); ${HOLDER} kept"
