@@ -897,7 +897,10 @@ foreign_alert() {
 # stuck_alert T: a drain still waiting after NOS_GW_DRAIN_PAGE_S is stuck. Jobs move; one L-STUCK page per request.
 stuck_alert() {
   local lim="${NOS_GW_DRAIN_PAGE_S}" from="${REQ_AT}" seen
-  if [[ ! "${lim}" =~ ^[1-9][0-9]*$ ]]; then lim=600; fi
+  if [[ ! "${lim}" =~ ^[1-9][0-9]*$ ]]; then
+    log "NOS_GW_DRAIN_PAGE_S='${NOS_GW_DRAIN_PAGE_S}' is not a whole number above 0; using 600"
+    lim=600
+  fi
   seen="$(cat "${FOREIGN_SEEN_FILE}" 2>/dev/null)" || seen=""
   if [[ "${seen}" =~ ^[1-9][0-9]*$ ]] && ((seen > from)); then from="${seen}"; fi
   (($1 - from >= lim)) || return 0

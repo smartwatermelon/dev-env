@@ -1754,6 +1754,8 @@ check_eq "stuck drain: one page over two passes" 1 count . "${S}/ntfy.log"
 check "stuck drain: L-STUCK text" grep -qx 'NOS Linux: rebuild stuck over 10 min. Jobs on GitHub runners.' "${S}/ntfy.msg"
 check_eq "stuck drain: link" "${GL}" cat "${S}/ntfy.click"
 check "stuck drain: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-STUCK$' "${S}/sup.err"
+NOS_GW_DRAIN_PAGE_S=10m nogw
+check "bad NOS_GW_DRAIN_PAGE_S: logged" grep -q "NOS_GW_DRAIN_PAGE_S='10m' is not a whole number above 0; using 600" "${S}/sup.err"
 # The guard cannot be written: no stop.
 reset
 drain_req 130
