@@ -1410,15 +1410,16 @@ check "detect: request written on the third pass" test -e "${REQ}"
 check_eq "detect: phase drain" drain req phase
 check "detect: beat written" grep -qE '^beat=[0-9]{10,}$' "${REQ}"
 check_eq "detect: both Linux VMs stopped" 2 stops
+check_eq "detect: the holder stopped too" 1 holder_stops
 check_eq "detect: one attempt in the window" 1 count "^$(req id)\$" "${S}/state/gw-attempts"
-check "detect: logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs' "${S}/sup.err"
+check "detect: logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs and the holder' "${S}/sup.err"
 check "detect: decoy 192.168.64.10 did not count as the gateway" \
   grep -q 'gateway 192.168.64.1 is on no host interface while Linux VMs run (fault pass 3 of 3 in 900 s)' "${S}/sup.err"
 check "detect: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "${S}/state/incident"
 check_eq "detect: no push" 0 count . "${S}/ntfy.log"
 check_eq "detect: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
 
-echo "-- ordered_rebuild: waits for proof the macOS VM is gone, then the Linux VMs, then the request ends"
+echo "-- ordered_rebuild: waits for proof the macOS VM is gone, then the holder, then the runners, then the request ends"
 nogw STUB_PEER_GW=1
 check_eq "order: still drain while the macOS runner has not answered" drain req phase
 check_eq "order: no Linux start while waiting" 2 runs
@@ -1430,6 +1431,7 @@ ack_released
 : >"${S}/container.argv"
 nogw STUB_PEER_GW=1
 check_eq "order: phase start after the answer and no tart run process" start req phase
+check_eq "order: the holder starts first" nos-net-holder first_run_name
 check_eq "order: then the two runners, in that pass" 2 runs
 check "order: pgrep looked for tart run" grep -qF -- '-f (^|/)tart run( |$)' "${S}/pgrep.argv"
 check "order: logged" grep -q 'the macOS runner answered released and no tart run process is left; starting the Linux VMs first' "${S}/sup.err"
@@ -1441,6 +1443,7 @@ check "order: logged" grep -q 'gateway 192.168.64.1 is back; the macOS runner ma
 check_not "order: incident ended" test -e "${S}/state/incident"
 check_eq "order: no push for a repaired fault" 0 count . "${S}/ntfy.log"
 check_eq "order: no extra starts" 2 runs
+check_eq "order: one holder start" 1 holder_runs
 
 echo "-- defect_1_gateway_gone_is_not_released: 192.168.65.1 absent while a tart run process lives (drill 12:14:58)"
 # Live: the Linux stop removed the shared bridge, so 192.168.65.1 was on no interface; the old code read "released".
@@ -1453,6 +1456,8 @@ drain_req
 STUB_PGREP=0 nogw
 check_eq "defect 1: no answer, macOS gateway gone, tart run alive: still drain" drain req phase
 check_eq "defect 1: no Linux start" 0 runs
+check_eq "defect 1: no holder start" 0 holder_runs
+check_eq "defect 1: holder stopped for the rebuild" 1 holder_stops
 check_not "defect 1: the old inference is gone" grep -q 'no host interface holds the macOS gateway' "${S}/sup.err"
 STUB_PGREP=1 nogw
 check_eq "defect 1: no answer and no tart run process: still drain (an answer is required)" drain req phase
@@ -1504,6 +1509,7 @@ drain_req 100
 nogw STUB_PEER_GW=1 NOS_GW_DRAIN_MAX_S=50
 check_not "drain limit: request removed" test -e "${REQ}"
 check "drain limit: logged" grep -q 'no proof within 50 s that the macOS VM is gone; this try failed' "${S}/sup.err"
+check_eq "drain limit: the holder starts again" 1 holder_runs
 reset
 mkdir -p "${S}/net"
 printf 'id=1700000000\nphase=start\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"
@@ -1591,7 +1597,8 @@ sup once || true
 mac_report 10
 sup once || true
 check "macOS report: rebuild on the third report" test -e "${REQ}"
-check_eq "macOS report: Linux VMs stopped" 2 stops
+check_eq "macOS report: Linux VMs and holder stopped" 2 stops
+check_eq "macOS report: holder stopped" 1 holder_stops
 # After the give-up, a fresh report keeps the give-up between new reports (no flapping of NOS_RUNNER).
 reset
 shared linux

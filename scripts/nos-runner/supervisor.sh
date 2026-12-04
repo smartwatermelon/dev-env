@@ -951,16 +951,17 @@ gw_step() {
   REQ_ID="$(now)"
   echo "${REQ_ID}" >>"${GW_TRIES_FILE}" || log "cannot write ${GW_TRIES_FILE}"
   req_put drain "${REQ_ID}"
-  log "ordered rebuild ${REQ_ID} (try $((tries + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs; the macOS runner ends its VM when idle"
+  log "ordered rebuild ${REQ_ID} (try $((tries + 1)) of ${NOS_GW_REPAIR_MAX}): stopping the Linux VMs and the holder; the macOS runner ends its VM when idle"
   stop_all_slots
+  holder_stop "ordered rebuild ${REQ_ID}" || true
   return 1
 }
 
 # gw_rebuild HOST_RC: one pass of the rebuild.
 
-# drain: stop and deregister the Linux VMs, and wait for proof that no macOS VM runs. The holder keeps running.
+# drain: stop the runner VMs and the holder, deregister the runners, and wait for proof that no macOS VM runs.
 
-# start: the Linux VMs start first; the request ends once NOS_GW is back. Each phase has a time limit.
+# start: the holder starts first, then the runner VMs; the request ends once NOS_GW is back. Each phase has a time limit.
 gw_rebuild() {
   local hrc="$1" t n linux=""
   t="$(now)"
@@ -969,6 +970,7 @@ gw_rebuild() {
   if [[ ! "${REQ_ID}" =~ ^[0-9]+$ || ! "${REQ_AT}" =~ ^[0-9]+$ ]]; then
     log "garbled ${NET_REQ}; removed"
     req_end
+    holder_tend
     return 0
   fi
   case "${REQ_PHASE}" in
@@ -978,13 +980,15 @@ gw_rebuild() {
       if ((t - REQ_AT >= NOS_GW_DRAIN_MAX_S)); then
         log "ordered rebuild ${REQ_ID}: no proof within ${NOS_GW_DRAIN_MAX_S} s that the macOS VM is gone; this try failed"
         req_end
+        holder_tend
         return 0
       fi
       stop_all_slots
+      holder_stop "ordered rebuild ${REQ_ID}" || true
       refresh_ls
-      linux="$(listed_ours)" || linux=""
+      linux="$(listed_linux)" || linux=""
       if [[ "${LS_OK}" -ne 1 || -n "${linux}" ]]; then
-        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs to stop"
+        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs and the holder to stop"
         return 1
       fi
       if n="$(slot_id_left)"; then
@@ -996,7 +1000,8 @@ gw_rebuild() {
         return 1
       fi
       req_put start "${t}"
-      log "ordered rebuild ${REQ_ID}: Linux VMs stopped and ${PEER_WHY}; starting the Linux VMs first"
+      log "ordered rebuild ${REQ_ID}: Linux VMs stopped and ${PEER_WHY}; starting the Linux VMs first, the holder before the runners"
+      if [[ "${NOS_HOLDER}" == 1 ]]; then holder_start || true; fi
       return 0
       ;;
     start)
@@ -1005,19 +1010,23 @@ gw_rebuild() {
         req_end
         GW_BAD=0
         CAUSE=""
+        holder_tend
         return 0
       fi
       if ((t - REQ_AT >= NOS_GW_UP_S)); then
         log "ordered rebuild ${REQ_ID}: gateway ${NOS_GW} not back ${NOS_GW_UP_S} s after the Linux start; this try failed"
         req_end
+        holder_tend
         return 0
       fi
       req_put start "${REQ_AT}"
+      holder_tend
       return 0
       ;;
     *)
       log "garbled ${NET_REQ} (phase '${REQ_PHASE}'); removed"
       req_end
+      holder_tend
       return 0
       ;;
   esac
