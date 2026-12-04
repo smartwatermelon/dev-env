@@ -815,8 +815,11 @@ peer_released() {
       # The macOS runner names its VMs mimolette-macos-EPOCH and boots them as the last argument of tart run.
       if [[ "${name}" =~ ^mimolette-macos-[0-9]+$ ]]; then runners="${runners} ${name}"; else foreign="${line#* }"; fi
     done <<<"${out}"
-    # pgrep found a process but printed nothing usable: not proven either way.
-    if [[ -z "${runners}" && -z "${foreign}" ]]; then foreign="unreadable pgrep output"; fi
+    # pgrep found a process but printed nothing usable: not proven either way, so wait, with no page.
+    if [[ -z "${runners}" && -z "${foreign}" ]]; then
+      PEER_WAIT="pgrep found a tart run process but printed no usable line; waiting"
+      return 1
+    fi
   fi
   # Decision 8: never stopped; it blocks the rebuild until it ends.
   if [[ -n "${foreign}" ]]; then
@@ -832,7 +835,10 @@ peer_released() {
     PEER_WAIT="${PEER_WHY}, but a tart run process is still alive; waiting"
     return 1
   fi
-  [[ "${wait_s}" =~ ^[1-9][0-9]*$ ]] || wait_s=120
+  if [[ ! "${wait_s}" =~ ^[1-9][0-9]*$ ]]; then
+    log "NOS_PEER_ANSWER_S='${NOS_PEER_ANSWER_S}' is not a whole number above 0; using 120"
+    wait_s=120
+  fi
   if [[ ! "${REQ_AT}" =~ ^[0-9]+$ ]] || ((t - REQ_AT < wait_s)); then
     PEER_WAIT="waiting for the macOS runner to end its VM and answer released (it may be running a job)"
     return 1
@@ -846,7 +852,11 @@ peer_released() {
     PEER_WAIT="the macOS runner VM (${runners# }) runs again after this supervisor stopped it once for this request; waiting"
     return 1
   fi
-  printf '%s\n' "${REQ_ID}" >"${MAC_STOPPED_FILE}" || log "cannot write ${MAC_STOPPED_FILE}"
+  # The once-per-request guard must be on disk before the stop, or a later pass could stop the VM again.
+  if ! printf '%s\n' "${REQ_ID}" >"${MAC_STOPPED_FILE}"; then
+    PEER_WAIT="cannot write ${MAC_STOPPED_FILE}, so the macOS runner VM is not stopped; waiting"
+    return 1
+  fi
   for name in ${runners}; do
     log "ordered rebuild ${REQ_ID}: the macOS supervisor gave no answer in ${wait_s} s; stopping the macOS runner VM ${name} (a job on it is lost)"
     bounded 60 "${TART_BIN}" stop "${name}" || log "tart stop ${name} failed"
@@ -1103,8 +1113,16 @@ canary_step() {
       last="$(sed -n 's/^at=//p' "${CANARY_REBUILD_FILE}" 2>/dev/null)" || last=""
       # Unproven for NOS_PAGE_AFTER_S (no check ran or answered): cause canary, so L-CANARY can still go out.
       prev="${NOS_PAGE_AFTER_S}"
-      [[ "${prev}" =~ ^[0-9]+$ ]] || prev=3600
-      if [[ ! "${last}" =~ ^[0-9]+$ ]] || ((t - last >= prev)); then CAUSE=canary; fi
+      if [[ ! "${prev}" =~ ^[0-9]+$ ]]; then
+        log "NOS_PAGE_AFTER_S='${prev}' is not whole seconds; using 3600"
+        prev=3600
+      fi
+      if [[ ! "${last}" =~ ^[0-9]+$ ]]; then
+        # A mark with no time (garbled): its hour starts now.
+        printf 'at=%s\n' "${t}" >"${CANARY_REBUILD_FILE}" || log "cannot write ${CANARY_REBUILD_FILE}"
+      elif ((t - last >= prev)); then
+        CAUSE=canary
+      fi
     fi
     return 0
   fi

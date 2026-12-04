@@ -1617,6 +1617,25 @@ ack_released
 nogw
 check_eq "answered, VM alive: still drain" drain req phase
 check_not "answered, VM alive: nothing stopped" test -e "${S}/tart.argv"
+# pgrep found something but printed no line: a plain wait, no stop, no page.
+reset
+drain_req 130
+printf ' \n' >"${S}/tart-procs"
+nogw
+check_eq "unreadable pgrep: still drain" drain req phase
+check_not "unreadable pgrep: nothing stopped" test -e "${S}/tart.argv"
+check_eq "unreadable pgrep: no page" 0 count . "${S}/ntfy.log"
+check "unreadable pgrep: logged" grep -q 'pgrep found a tart run process but printed no usable line' "${S}/sup.err"
+# The guard cannot be written: no stop.
+reset
+drain_req 130
+echo "${MACVM}" >"${S}/tart-procs"
+mkdir -p "${S}/state/gw-mac-stopped"
+nogw
+check_not "unwritable guard: nothing stopped" test -e "${S}/tart.argv"
+check "unwritable guard: logged" grep -q 'gw-mac-stopped, so the macOS runner VM is not stopped' "${S}/sup.err"
+NOS_PEER_ANSWER_S=x nogw
+check "bad NOS_PEER_ANSWER_S: logged" grep -q "NOS_PEER_ANSWER_S='x' is not a whole number above 0; using 120" "${S}/sup.err"
 
 echo "-- foreign_tart_vm: blocks the rebuild, is never stopped, one L-FOREIGN page per request"
 reset
@@ -1973,6 +1992,10 @@ finish_rebuild
 printf 'at=%s\n' "$(($(date +%s) - 3700))" >"${S}/state/canary-rebuild"
 STUB_CANARY_NONE=1 sup once || true
 check "canary rebuild unproven for an hour: cause canary" grep -qx 'cause=canary' "${S}/state/incident"
+: >"${S}/state/canary-rebuild"
+STUB_CANARY_NONE=1 sup once || true
+check "canary rebuild mark with no time: its hour starts now" grep -qx 'cause=gw-repair' "${S}/state/incident"
+check "canary rebuild mark with no time: stamped" grep -qE '^at=[0-9]+$' "${S}/state/canary-rebuild"
 
 echo "-- canary_rebuild_does_not_fix: second rebuild, then give up and page L-CANARY"
 reset
