@@ -424,11 +424,17 @@ and anything else on the volume. Free space by hand. If you delete the current r
 
 ## 13. Start order: the Linux runners' network first
 
-The NOS Linux runners and this runner share MIMOLETTE. macOS gives the first host bridge (`bridge100`) to whichever VM network
-starts first. On 2026-12-02 both networks had no VM for a few seconds and this runner's VM started first. It took `bridge100`,
-and from then on the Linux VMs had no gateway (192.168.64.1) and no DNS. A hand-run rebuild on 2026-12-03 fixed it:
-both pools stopped, the Linux runners started first, then this one. Details and the manual steps:
+The NOS Linux runners and this runner share MIMOLETTE. When this runner's VM network is built while the Linux network
+has no VM, the two networks share one host bridge. Then whichever side starts a VM last holds the gateway, the other
+side's VM runs on with no network, and any VM stop on either side can remove the bridge for both. The fault is
+symmetric: on 2026-12-02 the Linux runners lost their gateway (192.168.64.1); in the 2026-12-03 drill this runner lost
+its own (192.168.65.1) and went offline for an hour. The only repair that works: both sides at zero VMs at once, the
+Linux runners first, then this runner. Restarting only this supervisor does NOT repair it: on 2026-12-03 that removed
+the shared bridge, and the Linux gateway with it. Details, the holder VM and the manual steps:
 `docs/runbooks/nos-runner.md`, section 13.
+
+Re-test the whole workaround when MIMOLETTE gets macOS 27.3 (upstream apple/container issue 2051), as section 13 of
+`docs/runbooks/nos-runner.md` says.
 
 **The rule.** Just before a Tart VM boots (`tart run` for a job VM, or the image build), the supervisor checks the host's
 interface addresses (`ifconfig`; it does not depend on a bridge name). It boots the VM only when an interface holds
@@ -436,6 +442,8 @@ interface addresses (`ifconfig`; it does not depend on a bridge name). It boots 
 for example when the Linux supervisor is stopped on purpose. It then writes `~/.local/state/swm-macos-runner/linux-gw-gave-up`
 and does not wait again until it sees the address. The wait never fails the pass. If `ifconfig` fails, it does not wait.
 A value of `SWM_LINUX_GW_WAIT_S` that is not whole seconds is logged and treated as 600, so a typo cannot turn the rule off.
+The Linux supervisor's holder VM keeps 192.168.64.1 up at all times, also while the Linux supervisor is stopped, so
+this wait is normally short.
 
 **Turn it off** when the Linux runners no longer run on this machine. Either put this line in `~/.config/nos-runner/env` and run
 `install.sh` (section 3), which writes it into the plist:
@@ -445,18 +453,35 @@ SWM_LINUX_GW_WAIT_S=0
 ```
 
 or set `SWM_LINUX_GW_WAIT_S=0` (or an empty `SWM_LINUX_GW`) in `scripts/swm-macos-runner/config.sh` and let the updater install it.
-`install.sh` takes only `SWM_<NAME>_S=<seconds>` lines, so the address can be changed only in `config.sh`.
+`install.sh` takes only `SWM_<NAME>_S=<seconds>` lines, so the addresses can be changed only in `config.sh`.
 The rebuild hand-off below stays on: with no Linux supervisor on this machine, no request is written.
 
-**The rebuild hand-off.** When the Linux supervisor finds its gateway missing, it writes a rebuild request to
-`~/.local/state/runner-net/rebuild-request` and renews its `beat=` every pass. This supervisor then:
+**Its own gateway.** During a job, every `SWM_NET_CHECK_S` (15 s), the supervisor checks for `SWM_GW` (192.168.65.1) on a
+host interface. When it is missing while the VM runs, it writes `~/.local/state/runner-net/macos-gw-missing`
+(`state=missing`, `vm=`, `beat=`) and logs it once. It does the same when a new VM got no IP within 180 s while
+`tart run` still ran. The Linux supervisor counts each new report toward its ordered rebuild, which it alone starts,
+within its limit of 2 per 24 hours. When the address is back, the supervisor removes the file. The job itself goes on:
+the report never ends a VM by itself. A VM with no gateway does not count as "a runner is up" for the 1-hour clock.
+Turn the report off with an empty `SWM_GW` in `config.sh`.
 
-- During a job, checks every `SWM_UPDATE_IDLE_CHECK_S` (300 s) and deletes its runner at GitHub. GitHub refuses (HTTP 422)
-  while the runner runs a job, so the job is never cut short; it tries again later. On success it ends the VM, as for an update.
+**The rebuild hand-off.** When the Linux supervisor rebuilds, it writes `~/.local/state/runner-net/rebuild-request` and
+renews its `beat=` every pass. This supervisor then:
+
+- During a job, reads the request every `SWM_NET_CHECK_S` (15 s) and at once deletes its runner at GitHub. GitHub refuses
+  (HTTP 422) while the runner runs a job, so the job is never cut short; it tries again every `SWM_UPDATE_IDLE_CHECK_S`
+  (300 s). On success it ends the VM, as for an update. Before 2026-12-03 it read the request only every 300 s, so it
+  never saw a request that lived 80 s, and its VM ran on with no network.
 - Before the next VM boots, answers `state=released` in `~/.local/state/runner-net/macos-ack` and holds until the request is gone.
-  The Linux supervisor removes it once 192.168.64.1 is back, or when its try runs out of time.
+  It writes `released` only there, while no VM of its runs. The Linux supervisor starts its VMs only on that answer and
+  when no `tart run` process is left.
+- Answers `state=running` when it starts, and `state=stopped` when it exits on SIGTERM (after its VM is gone), so a
+  stopped macOS supervisor does not hold a rebuild up. A crashed one answers nothing; the Linux side then waits up to
+  7 hours (`NOS_GW_DRAIN_MAX_S`) before that try fails.
 - Ignores a request whose `beat=` is `SWM_NET_STALE_S` (1200 s) old or more, so a crashed Linux supervisor cannot hold this runner.
   A hold lasts at most `SWM_NET_HOLD_MAX_S` (3600 s). After that the supervisor ignores that request for good
-  (its id is in `~/.local/state/swm-macos-runner/rebuild-capped`): it holds no later VM start and ends no later runner.
+  (its id is in `~/.local/state/swm-macos-runner/rebuild-capped`) and answers `state=capped`: it holds no later VM start
+  and ends no later runner.
+
+`SWM_NET_CHECK_S` is a whole number of seconds and can go in `~/.config/nos-runner/env` like `SWM_LINUX_GW_WAIT_S`.
 
 While it holds, this runner is offline, so the watchdog may move `SWM_MACOS_RUNNER` to `macos-latest` and back, with no alert.
