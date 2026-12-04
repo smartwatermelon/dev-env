@@ -5,7 +5,7 @@ unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
 unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
-unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S
+unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -1251,7 +1251,7 @@ check_not "run removes the obsolete token-alerted mark" test -e "${S}/state/toke
 check_not "run removes the obsolete subnet-alerted mark" test -e "${S}/state/subnet-alerted"
 check_not "run removes the obsolete variable-write-alerted mark" test -e "${S}/state/variable-write-alerted"
 
-# --- Gateway check and ordered rebuild (incident 2026-12-02).
+# --- Gateway check and ordered rebuild (incident 2026-12-02, drill 2026-12-03).
 REQ="${S}/net/rebuild-request"
 ACK="${S}/net/macos-ack"
 GL="https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
@@ -1267,8 +1267,13 @@ drain_req() {
   mkdir -p "${S}/net"
   printf 'id=1700000000\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - ${1:-0}))" >"${REQ}"
 }
+# shared OWNER: switch the stubs to the drill's shared-bridge layout; OWNER (linux | macos | none) holds the gateway.
+shared() {
+  : >"${S}/shared"
+  echo "$1" >"${S}/bridge"
+}
 
-echo "-- gateway_missing_detected: VMs listed and no gateway for NOS_GW_MISS_PASSES passes -> rebuild request"
+echo "-- gateway_missing_detected: VMs listed and no gateway on NOS_GW_MISS_PASSES fault passes -> rebuild request"
 reset
 mkdir -p "${S}/state"
 # An attempt older than the 24-hour window does not count.
@@ -1278,7 +1283,7 @@ check_eq "detect: two slots up" 2 runs
 nogw
 nogw
 check_not "detect: no request after two passes" test -e "${REQ}"
-check_eq "detect: miss count 2" 2 cat "${S}/state/gw-miss"
+check_eq "detect: two fault passes recorded" 2 count . "${S}/state/gw-miss"
 check_eq "detect: nothing stopped yet" 0 stops
 nogw
 check "detect: request written on the third pass" test -e "${REQ}"
@@ -1287,7 +1292,8 @@ check "detect: beat written" grep -qE '^beat=[0-9]{10,}$' "${REQ}"
 check_eq "detect: both Linux VMs stopped" 2 stops
 check_eq "detect: one attempt in the window" 1 count "^$(req id)\$" "${S}/state/gw-attempts"
 check "detect: logged" grep -q 'ordered rebuild [0-9]* (try 1 of 2): stopping the Linux VMs' "${S}/sup.err"
-check "detect: decoy 192.168.64.10 did not count as the gateway" grep -q 'gateway 192.168.64.1 is on no host interface while Linux VMs run (pass 3 of 3)' "${S}/sup.err"
+check "detect: decoy 192.168.64.10 did not count as the gateway" \
+  grep -q 'gateway 192.168.64.1 is on no host interface while Linux VMs run (fault pass 3 of 3 in 900 s)' "${S}/sup.err"
 check "detect: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "${S}/state/incident"
 check_eq "detect: no push" 0 count . "${S}/ntfy.log"
 check_eq "detect: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
@@ -1356,6 +1362,48 @@ printf 'garbage\n' >"${REQ}"
 sup once
 check_not "garbled request: removed" test -e "${REQ}"
 
+echo "-- defect_3_vm_start_between_passes: the second half of the drill (11:55:54 to 11:57:05)"
+# Shared bridge held by Linux. The macOS VM is deleted at its idle limit: the bridge goes, 192.168.64.1 with it.
+reset
+shared linux
+sup once
+age_slot 1
+echo none >"${S}/bridge"
+NOS_IDLE_MAX_S=3600 sup once || true
+NOS_IDLE_MAX_S=3600 sup once || true
+check_eq "defect 3: two fault passes" 2 count . "${S}/state/gw-miss"
+check_eq "defect 3: the hourly idle restart did not run while the fault is counted" 0 stops
+check_eq "defect 3: no Linux VM started while counting" 2 runs
+check "defect 3: freeze logged" grep -q 'no Linux VM starts or restarts while the gateway fault is being counted' "${S}/sup.err"
+check_eq "defect 3: the bridge stayed gone" none cat "${S}/bridge"
+NOS_IDLE_MAX_S=3600 sup once || true
+check "defect 3: rebuild requested on the third fault pass" test -e "${REQ}"
+check_eq "defect 3: phase drain" drain req phase
+# A VM start elsewhere brings 192.168.64.1 back between fault passes: the count is not reset.
+reset
+shared none
+sup once
+echo none >"${S}/bridge"
+sup once || true
+check_eq "between: one fault pass" 1 count . "${S}/state/gw-miss"
+echo linux >"${S}/bridge"
+sup once
+check_eq "between: a clean pass keeps the count" 1 count . "${S}/state/gw-miss"
+echo none >"${S}/bridge"
+sup once || true
+sup once || true
+check "between: rebuild on the third fault pass in the window" test -e "${REQ}"
+# A fault pass older than the window does not count.
+reset
+shared none
+sup once
+echo none >"${S}/bridge"
+mkdir -p "${S}/state"
+printf '%s\n%s\n' "$(($(date +%s) - 1000))" "$(($(date +%s) - 950))" >"${S}/state/gw-miss"
+sup once || true
+check_not "window: two old fault passes and one new: no rebuild" test -e "${REQ}"
+check_eq "window: old lines dropped" 1 count . "${S}/state/gw-miss"
+
 echo "-- no_false_detection: GitHub down, ifconfig failing, or no VM listed -> no rebuild"
 reset
 sup once
@@ -1407,7 +1455,7 @@ nogw
 nogw
 check_not "limit: no request" test -e "${REQ}"
 check "limit: give-up marker" test -e "${S}/state/gw-gave-up"
-check "limit: logged" grep -q 'still missing after 2 ordered rebuilds in 86400 s; giving up until it is back' "${S}/sup.err"
+check "limit: logged" grep -q 'gateway fault still there after 2 ordered rebuilds in 86400 s; giving up until it is gone' "${S}/sup.err"
 check "limit: cause gateway" grep -qx 'cause=gateway' "${S}/state/incident"
 check_eq "limit: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
 check_eq "limit: no page inside the hour" 0 count . "${S}/ntfy.log"

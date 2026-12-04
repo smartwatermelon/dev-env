@@ -52,6 +52,7 @@ INCIDENT_FILE="${NOS_STATE_DIR}/incident"
 # Gateway check and ordered rebuild: this job writes NET_REQ (id=, phase=, at=, beat=); the macOS supervisor answers in NET_ACK.
 NET_REQ="${NOS_NET_DIR}/rebuild-request"
 NET_ACK="${NOS_NET_DIR}/macos-ack"
+# One epoch per fault pass; only those in NOS_GW_MISS_WINDOW_S count.
 GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
 GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
@@ -585,13 +586,17 @@ tend_slots() {
   done
 }
 
-# --- Gateway check and ordered rebuild (incident 2026-12-02) ---
+# --- Gateway check and ordered rebuild (incident 2026-12-02, drill 2026-12-03) ---
 
-# macOS gives the host bridge to whichever VM network starts first. The macOS one took it: no NOS_GW, no Linux DNS.
+# A macOS VM network built while the Linux network has no VM shares one host bridge with it.
 
-# The proven repair: stop both runners' VMs, start the Linux VMs first, then the macOS VM.
+# Whichever side starts a VM last holds the gateway; the other side's VM runs on with a dead network.
 
-# The signal is the host's own addresses, so a GitHub or internet outage never counts.
+# Any VM stop on either side can remove the bridge for both.
+
+# The only proven repair: both sides at zero VMs at once, then Linux, then macOS.
+
+# The gateway signals are the host's own addresses, so a GitHub or internet outage never counts.
 
 # host_has ADDR: 0 when a host interface holds IPv4 ADDR, 1 when none does, 2 when ifconfig fails. Names no interface.
 host_has() {
@@ -647,12 +652,30 @@ gw_tries() {
   fi
   awk -v t="${t}" -v w="${NOS_GW_REPAIR_WINDOW_S}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_TRIES_FILE}"
 }
+# gw_miss_add: record one fault pass; print how many lie in NOS_GW_MISS_WINDOW_S. Older lines are dropped.
+
+# A clean pass between two fault passes does not reset the count (defect 3 of the 2026-12-03 drill).
+gw_miss_add() {
+  local t w="${NOS_GW_MISS_WINDOW_S}" kept=""
+  [[ "${w}" =~ ^[0-9]+$ ]] || w=900
+  t="$(now)"
+  if [[ -f "${GW_MISS_FILE}" ]]; then
+    kept="$(awk -v t="${t}" -v w="${w}" '/^[0-9]+$/ && t - $1 < w' "${GW_MISS_FILE}")" || kept=""
+  fi
+  if [[ -n "${kept}" ]]; then
+    printf '%s\n%s\n' "${kept}" "${t}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
+  else
+    printf '%s\n' "${t}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
+  fi
+  grep -c . "${GW_MISS_FILE}" 2>/dev/null || echo 1
+}
 # gw_wait_log MSG: log a rebuild wait once, not on every pass.
 gw_wait_log() {
   [[ "${GW_WAIT_LOGGED}" != "$1" ]] || return 0
   GW_WAIT_LOGGED="$1"
   log "$1"
 }
+
 # peer_released: the macOS runner holds no VM network: it answered "released" to this request in the last 120 s,
 
 # or no host interface holds its gateway, or no macOS runner is set. It answers every SWM_NET_POLL_S while it holds.
@@ -697,13 +720,15 @@ slot_id_left() {
   return 1
 }
 
-# gw_step (after a good self-check): the gateway check, and the rebuild. Returns 1 when nothing may start this pass.
+# gw_step (after a good self-check): the gateway checks and the rebuild.
+
+# Returns 1 when nothing may start or restart this pass: a fault pass (defect 3), or a rebuild in its drain phase.
 
 # GW_BAD=1 counts the pass for the 1-hour clock. CAUSE gw-repair (a rebuild can still help) never pages.
 
 # CAUSE gateway (NOS_GW_REPAIR_MAX rebuilds in the window did not help) pages after 1 hour, as any cause.
 gw_step() {
-  local rc miss ours tries
+  local rc fault="" miss tries linux=""
   [[ -n "${NOS_GW}" ]] || return 0
   host_has "${NOS_GW}"
   rc=$?
@@ -715,9 +740,14 @@ gw_step() {
     log "ifconfig failed; gateway check skipped this pass"
     return 0
   fi
-  if [[ "${rc}" -eq 0 ]]; then
-    if [[ -e "${GW_MISS_FILE}" ]]; then "${RM_BIN}" -f "${GW_MISS_FILE}"; fi
-    if [[ -e "${GW_GAVE_UP}" ]]; then
+  # With no Linux VM there is no Linux gateway to expect: no evidence either way.
+  linux="$(listed_ours)" || linux=""
+  if [[ "${rc}" -eq 1 && -n "${linux}" ]]; then
+    fault="gateway ${NOS_GW} is on no host interface while Linux VMs run"
+  fi
+  if [[ -z "${fault}" ]]; then
+    GW_WAIT_LOGGED=""
+    if [[ "${rc}" -eq 0 && -e "${GW_GAVE_UP}" ]]; then
       log "gateway ${NOS_GW} is on a host interface again; rebuild give-up cleared"
       "${RM_BIN}" -f "${GW_GAVE_UP}"
     fi
@@ -727,28 +757,27 @@ gw_step() {
     GW_BAD=1
     CAUSE=gateway
     # As for a failed self-check, jobs go to GitHub-hosted runners. The VMs keep running, so a returning gateway is seen.
-    set_ubuntu "gateway ${NOS_GW} is missing and the ordered rebuild gave up" || true
+    set_ubuntu "${fault}, and the ordered rebuild gave up" || true
     return 0
   fi
-  ours="$(listed_ours)" || ours=""
-  # With no Linux VM there is no gateway to expect: no evidence either way. VMs exited after 32 to 155 s on 2026-12-02.
-  [[ -n "${ours}" ]] || return 0
-  miss="$(cat "${GW_MISS_FILE}" 2>/dev/null)" || miss=0
-  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
-  miss=$((miss + 1))
-  echo "${miss}" >"${GW_MISS_FILE}" || log "cannot write ${GW_MISS_FILE}"
   GW_BAD=1
   CAUSE=gw-repair
-  log "gateway ${NOS_GW} is on no host interface while Linux VMs run (pass ${miss} of ${NOS_GW_MISS_PASSES})"
-  [[ "${miss}" -ge "${NOS_GW_MISS_PASSES}" ]] || return 0
+  miss="$(gw_miss_add)" || miss=1
+  [[ "${miss}" =~ ^[0-9]+$ ]] || miss=1
+  log "${fault} (fault pass ${miss} of ${NOS_GW_MISS_PASSES} in ${NOS_GW_MISS_WINDOW_S} s)"
+  if [[ "${miss}" -lt "${NOS_GW_MISS_PASSES}" ]]; then
+    # A Linux VM start now could bring the shared bridge back to this side and hide the fault (defect 3).
+    gw_wait_log "no Linux VM starts or restarts while the gateway fault is being counted"
+    return 1
+  fi
   "${RM_BIN}" -f "${GW_MISS_FILE}"
   tries="$(gw_tries)" || tries=0
   [[ "${tries}" =~ ^[0-9]+$ ]] || tries=0
   if [[ "${tries}" -ge "${NOS_GW_REPAIR_MAX}" ]]; then
-    log "gateway ${NOS_GW} still missing after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; giving up until it is back"
+    log "gateway fault still there after ${tries} ordered rebuilds in ${NOS_GW_REPAIR_WINDOW_S} s; giving up until it is gone"
     : >"${GW_GAVE_UP}" || log "cannot write ${GW_GAVE_UP}"
     CAUSE=gateway
-    set_ubuntu "gateway ${NOS_GW} is missing and the ordered rebuild gave up" || true
+    set_ubuntu "${fault}, and the ordered rebuild gave up" || true
     return 0
   fi
   REQ_ID="$(now)"
@@ -759,11 +788,13 @@ gw_step() {
   return 1
 }
 
-# gw_rebuild HOST_RC: one pass of the rebuild. drain: stop and deregister the Linux VMs; wait for the macOS VM to go.
+# gw_rebuild HOST_RC: one pass of the rebuild.
+
+# drain: stop and deregister the Linux VMs, and wait for the macOS VM to go.
 
 # start: the Linux VMs start first; the request ends once NOS_GW is back. Each phase has a time limit.
 gw_rebuild() {
-  local hrc="$1" t n
+  local hrc="$1" t n linux=""
   t="$(now)"
   GW_BAD=1
   CAUSE=gw-repair
@@ -783,7 +814,8 @@ gw_rebuild() {
       fi
       stop_all_slots
       refresh_ls
-      if [[ "${LS_OK}" -ne 1 || -n "$(listed_ours)" ]]; then
+      linux="$(listed_ours)" || linux=""
+      if [[ "${LS_OK}" -ne 1 || -n "${linux}" ]]; then
         gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the Linux VMs to stop"
         return 1
       fi
