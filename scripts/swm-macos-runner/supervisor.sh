@@ -55,13 +55,17 @@ RUNBOOK=https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/swm-m
 # The Linux supervisor writes NET_REQ (id=, phase=, at=, beat=) while it rebuilds; this job answers in NET_ACK.
 NET_REQ="${SWM_NET_DIR}/rebuild-request"
 NET_ACK="${SWM_NET_DIR}/macos-ack"
+# This job writes it while its VM runs and no host interface holds SWM_GW; the Linux supervisor counts each new beat.
+NET_FAULT="${SWM_NET_DIR}/macos-gw-missing"
 # Set once a gateway wait ran out; no later pass waits again until the gateway is seen.
 GW_GAVE_UP="${SWM_STATE_DIR}/linux-gw-gave-up"
 # The id of a request that outlived SWM_NET_HOLD_MAX_S: it holds no later VM and ends no later runner.
 REQ_CAPPED="${SWM_STATE_DIR}/rebuild-capped"
 REQ_ID=""
 STALE_LOGGED=""
-# Per job: the request whose DELETE was last sent, and when; the last slow check.
+# Per job: GW_DOWN=1 while SWM_GW is missing; the request whose DELETE was last sent, and when; the last slow check.
+GW_DOWN=0
+GW_LOGGED=""
 REB_REQ=""
 REB_AT=0
 SLOW_AT=0
@@ -431,8 +435,11 @@ start_vm() {
   "${TART_BIN}" run --no-graphics "${VM}" </dev/null >/dev/null 2>&1 &
   RUN_PID=$!
   # A few seconds over the --wait, so tart's own limit fires first.
-  SWM_OUT="${OUT_FILE}" tt $((SWM_IP_LIMIT_S + 10)) ip --wait "${SWM_IP_LIMIT_S}" "${VM}" ||
+  if ! SWM_OUT="${OUT_FILE}" tt $((SWM_IP_LIMIT_S + 10)) ip --wait "${SWM_IP_LIMIT_S}" "${VM}"; then
+    # The 2026-12-02 15:34 case: the VM ran with no gateway. Report it only while tart run is alive.
+    if [[ -n "${RUN_PID}" ]] && kill -0 "${RUN_PID}" 2>/dev/null; then gw_watch; fi
     set_fail start "no IP within ${SWM_IP_LIMIT_S} s" || return 1
+  fi
   # The pf rules cover only this subnet: any other address means the LAN block may not apply to this VM.
   ip="$(tr -d '[:space:]' <"${OUT_FILE}")"
   if [[ ! "${ip}" =~ ^192\.168\.65\.[0-9]+$ ]]; then
@@ -445,9 +452,33 @@ start_vm() {
     set_fail firewall "IPv6 ok file ${SWM_PF_OK_FILE_V6} not renewed within ${SWM_V6_LIMIT_S} s of the VM start" || return 1
 }
 
+# gw_watch: during a job, check this runner's own gateway. Missing: write NET_FAULT with a new beat. Present: remove it.
+
+# The Linux supervisor counts each new beat toward the ordered rebuild (it owns the request and its 2-in-24-h limit).
+gw_watch() {
+  local rc t
+  GW_DOWN=0
+  [[ -n "${SWM_GW}" ]] || return 0
+  host_has "${SWM_GW}"
+  rc=$?
+  if [[ "${rc}" -eq 1 ]]; then
+    GW_DOWN=1
+    t="$(now)"
+    printf 'state=missing\nvm=%s\nbeat=%s\n' "${VM}" "${t}" >"${NET_FAULT}" || log "cannot write ${NET_FAULT}"
+    if [[ "${GW_LOGGED}" != "${VM}" ]]; then
+      log "gateway ${SWM_GW} is on no host interface while VM ${VM} runs; reported to the Linux supervisor for an ordered rebuild"
+      GW_LOGGED="${VM}"
+    fi
+  elif [[ "${rc}" -eq 0 && -e "${NET_FAULT}" ]]; then
+    "${RM_BIN}" -f "${NET_FAULT}"
+    log "gateway ${SWM_GW} is on a host interface again; fault report removed"
+    GW_LOGGED=""
+  fi
+}
+
 # bounded_check: runs every BOUNDED_CHECK_S during a job (the smaller of SWM_NET_CHECK_S and SWM_UPDATE_IDLE_CHECK_S).
 
-# Fast, on every call: the rebuild request (a file).
+# Fast, on every call: the own gateway (gw_watch) and the rebuild request (a file).
 
 # Slow, every SWM_UPDATE_IDLE_CHECK_S: an update is pending, or SWM_IDLE_MAX_S has passed.
 
@@ -457,10 +488,11 @@ start_vm() {
 bounded_check() {
   local why age=0 t
   t="$(now)"
+  gw_watch
   # runner_up acts once per runner (UP_SEEN) and makes no GitHub call, so the 15 s tick adds no API calls.
 
-  # SWM_UPDATE_IDLE_CHECK_S after the handoff, the runner stayed up: the incident ends.
-  if ((t - JIT_AT >= UI_S)); then runner_up; fi
+  # SWM_UPDATE_IDLE_CHECK_S after the handoff, a runner whose VM still has its gateway counts as up: the incident ends.
+  if [[ "${GW_DOWN}" -eq 0 ]] && ((t - JIT_AT >= UI_S)); then runner_up; fi
   [[ -n "${SL_ID}" ]] || return 1
   if req_live; then
     # The Linux runners wait for this VM to go; a job is never cut short (GitHub refuses the DELETE with 422).
@@ -547,6 +579,7 @@ run_job() {
   SLOW_AT="${JIT_AT}"
   REB_REQ=""
   REB_AT=0
+  GW_DOWN=0
   if [[ ! "${SWM_IDLE_MAX_S}" =~ ^[0-9]+$ ]]; then
     log "SWM_IDLE_MAX_S='${SWM_IDLE_MAX_S}' is not whole seconds; no idle limit for runner ${VM}"
   fi

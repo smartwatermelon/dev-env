@@ -257,7 +257,10 @@ if [[ "${gw}" == yes ]]; then
 else
   printf 'en9: flags=8863<UP> mtu 1500\n\tinet 192.168.64.10 netmask 0xffffff00 broadcast 192.168.64.255\n'
 fi
-printf 'bridge101: flags=8a63<UP> mtu 1500\n\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\n'
+# This runner's own gateway 192.168.65.1, unless S/no-mac-gw exists (a file, so a test can flip it during a job).
+if [[ ! -e "${S}/no-mac-gw" ]]; then
+  printf 'bridge101: flags=8a63<UP> mtu 1500\n\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\n'
+fi
 STUB
 chmod +x "${BIN}"/*
 
@@ -1224,7 +1227,8 @@ check "hold cap: logged" grep -q 'rebuild request 1700000000 still open after 1 
 check "hold cap: request id remembered" grep -qx 1700000000 "${S}/state/rebuild-capped"
 check "hold cap: released answer withdrawn" grep -qx 'state=capped' "${ACK}"
 /bin/rm -f "${GWLOG}"
-STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=3 SWM_NET_HOLD_MAX_S=1 sup once
+# SWM_GW empty: the in-job gateway checks would add their own ifconfig lines to the gate's log.
+STUB_JOB_HANG=1 SWM_UPDATE_IDLE_CHECK_S=1 SWM_JOB_MAX_S=3 SWM_NET_HOLD_MAX_S=1 SWM_GW='' sup once
 check_is "hold cap: the same request holds no later VM start" "ifconfig yes|run|" "$(netorder)"
 check_not "hold cap: the same request ends no later runner" grep -q 'network rebuild requested and runner' "${S}/sup.err"
 check "hold cap: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
@@ -1301,6 +1305,46 @@ req_put 0
 wait "${pid}"
 n="$(count '^DELETE .*/actions/runners/4242 ' "${S}/requests.log")"
 check "not paced: a 500 is retried on each check (${n} DELETEs in a 5 s job)" test "${n}" -ge 3
+
+echo "-- defect_2_own_gateway_missing: while the VM runs and no host interface holds 192.168.65.1, report it"
+# Drill 10:55:30: the Linux VMs took the shared bridge; the macOS VM ran on with no gateway, and nothing saw it.
+FAULT="${S}/net/macos-gw-missing"
+reset
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=10 sup once &
+pid=$!
+wait_for "${S}/in-job"
+: >"${S}/no-mac-gw"
+wait_for "${FAULT}"
+check "own gateway: report written" grep -qx 'state=missing' "${FAULT}"
+check "own gateway: report names the VM" grep -qE '^vm=mimolette-macos-[0-9]+$' "${FAULT}"
+b1="$(sed -n 's/^beat=//p' "${FAULT}")"
+sleep 2.5
+b2="$(sed -n 's/^beat=//p' "${FAULT}")"
+check "own gateway: beat renewed while it lasts" test "${b2}" -gt "${b1}"
+/bin/rm -f "${S}/no-mac-gw"
+wait "${pid}"
+check_not "own gateway: report removed once the gateway is back" test -e "${FAULT}"
+check_is "own gateway: missing logged once" 1 "$(count 'gateway 192.168.65.1 is on no host interface while VM' "${S}/sup.err")"
+check "own gateway: back logged" grep -q 'gateway 192.168.65.1 is on a host interface again; fault report removed' "${S}/sup.err"
+check_not "own gateway: the job was not ended for it" grep -q 'ended idle' "${S}/sup.err"
+check_is "own gateway: no push" 0 "$(pushes)"
+reset
+: >"${S}/no-mac-gw"
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 SWM_GW='' sup once
+check_not "own gateway off: no report with SWM_GW empty" test -e "${FAULT}"
+reset
+STUB_JOB_HANG=1 SWM_NET_CHECK_S=1 SWM_JOB_MAX_S=2 sup once
+check_not "own gateway present: no report" test -e "${FAULT}"
+
+echo "-- no_ip_with_own_gateway_missing: a VM that ran with no IP and no gateway is reported too (2026-12-02 15:34)"
+reset
+: >"${S}/no-mac-gw"
+STUB_NO_IP=1 sup once
+check "no IP, gateway missing: report written" grep -qx 'state=missing' "${FAULT}"
+check_is "no IP, gateway missing: still a failed start" 1 "$(slot fails)"
+reset
+STUB_NO_IP=1 sup once
+check_not "no IP, gateway present: no report" test -e "${FAULT}"
 
 echo "-- test-alert forms"
 reset
