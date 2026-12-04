@@ -5,7 +5,7 @@ unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
 unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
-unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S
+unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -265,6 +265,12 @@ if [[ -n "\${STUB_PEER_GW:-}" ]]; then
   printf 'bridge101: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\\n'
 fi
 STUB
+# pgrep stub: STUB_PGREP is its exit (default 1: no tart run process); logs the pattern.
+cat >"${BIN}/pgrep" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"${S}/pgrep.argv"
+exit "\${STUB_PGREP:-1}"
+STUB
 chmod +x "${BIN}"/*
 
 export PATH="${BIN}:${PATH}"
@@ -272,7 +278,7 @@ export CONTAINER_BIN="${BIN}/container" CURL_BIN="${BIN}/curl" DF_BIN="${BIN}/df
 export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" LAUNCHCTL_BIN="${BIN}/launchctl" SLEEP_BIN="${BIN}/sleep-stub"
 export NOS_STATE_DIR="${S}/state" NOS_PF_OK_FILE="${S}/pf.ok" NOS_DISK_PATH="${S}" NTFY_TOPIC=stubtopic
 export NOS_INTERVAL=60
-export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net"
+export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net" PGREP_BIN="${BIN}/pgrep"
 
 # reset [VAR_VALUE]: fresh state; pf ok file fresh; the org variable set (default mimolette).
 reset() {
@@ -1298,19 +1304,21 @@ check "detect: a failed pass with cause gw-repair" grep -qx 'cause=gw-repair' "$
 check_eq "detect: no push" 0 count . "${S}/ntfy.log"
 check_eq "detect: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
 
-echo "-- ordered_rebuild: waits for the macOS runner, then Linux starts first, then the request ends"
+echo "-- ordered_rebuild: waits for proof the macOS VM is gone, then the Linux VMs, then the request ends"
 nogw STUB_PEER_GW=1
-check_eq "order: still drain while the macOS gateway is up and no answer" drain req phase
+check_eq "order: still drain while the macOS runner has not answered" drain req phase
 check_eq "order: no Linux start while waiting" 2 runs
 check "order: runners deleted during drain" grep -qE '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
-check "order: wait logged" grep -q 'waiting for the macOS runner to end its VM' "${S}/sup.err"
+check "order: wait logged" grep -q 'waiting for the macOS runner to end its VM and answer released' "${S}/sup.err"
 nogw STUB_PEER_GW=1
 check_eq "order: still no Linux start on the next pass" 2 runs
 ack_released
+: >"${S}/container.argv"
 nogw STUB_PEER_GW=1
-check_eq "order: phase start after the macOS answer" start req phase
-check_eq "order: the Linux VMs start in that pass" 4 runs
-check "order: logged" grep -q 'Linux VMs stopped and the macOS runner answered released; starting the Linux VMs first' "${S}/sup.err"
+check_eq "order: phase start after the answer and no tart run process" start req phase
+check_eq "order: the two Linux VMs start in that pass" 2 runs
+check "order: pgrep looked for tart run" grep -qF -- '-f (^|/)tart run( |$)' "${S}/pgrep.argv"
+check "order: logged" grep -q 'the macOS runner answered released and no tart run process is left; starting the Linux VMs first' "${S}/sup.err"
 nogw STUB_PEER_GW=1
 check "order: request kept while the gateway is not back" test -e "${REQ}"
 sup once
@@ -1318,38 +1326,70 @@ check_not "order: request removed once the gateway is back" test -e "${REQ}"
 check "order: logged" grep -q 'gateway 192.168.64.1 is back; the macOS runner may start again' "${S}/sup.err"
 check_not "order: incident ended" test -e "${S}/state/incident"
 check_eq "order: no push for a repaired fault" 0 count . "${S}/ntfy.log"
-check_eq "order: no extra starts" 4 runs
+check_eq "order: no extra starts" 2 runs
 
-echo "-- ordered_rebuild_peer_gateway_gone: no answer, but no host interface holds 192.168.65.1 -> go on"
+echo "-- defect_1_gateway_gone_is_not_released: 192.168.65.1 absent while a tart run process lives (drill 12:14:58)"
+# Live: the Linux stop removed the shared bridge, so 192.168.65.1 was on no interface; the old code read "released".
+
+# The macOS VM (PID 21862) ran on with no gateway.
 reset
+sup once
+: >"${S}/container.argv"
 drain_req
-nogw
-check_eq "peer gone: phase start" start req phase
-check "peer gone: logged" grep -q 'no host interface holds the macOS gateway 192.168.65.1' "${S}/sup.err"
-check_eq "peer gone: Linux VMs started" 2 runs
+STUB_PGREP=0 nogw
+check_eq "defect 1: no answer, macOS gateway gone, tart run alive: still drain" drain req phase
+check_eq "defect 1: no Linux start" 0 runs
+check_not "defect 1: the old inference is gone" grep -q 'no host interface holds the macOS gateway' "${S}/sup.err"
+STUB_PGREP=1 nogw
+check_eq "defect 1: no answer and no tart run process: still drain (an answer is required)" drain req phase
+ack_released
+STUB_PGREP=0 nogw
+check_eq "defect 1: answer, but a tart run process lives: still drain" drain req phase
+check "defect 1: logged" grep -q 'but a tart run process is still alive; waiting' "${S}/sup.err"
+STUB_PGREP=3 nogw
+check_eq "defect 1: pgrep error: still drain" drain req phase
+check "defect 1: pgrep error logged" grep -q 'pgrep failed (exit 3)' "${S}/sup.err"
+STUB_PGREP=1 nogw
+check_eq "defect 1: answer and no tart run process: start" start req phase
 reset
 drain_req
 printf 'req=1700000000\nstate=released\nbeat=%s\n' "$(($(date +%s) - 600))" >"${ACK}"
 nogw STUB_PEER_GW=1
 check_eq "old answer: an answer older than 120 s does not count" drain req phase
+printf 'req=1699999999\nstate=released\nbeat=%s\n' "$(date +%s)" >"${ACK}"
+nogw
+check_eq "other request: an answer to another request does not count" drain req phase
+printf 'req=1700000000\nstate=capped\nbeat=%s\n' "$(date +%s)" >"${ACK}"
+nogw
+check_eq "capped: a withdrawn answer does not count" drain req phase
+printf 'req=\nstate=stopped\nbeat=%s\n' "$(($(date +%s) - 5000))" >"${ACK}"
+nogw
+check_eq "stopped: the macOS supervisor exited after its VM: start" start req phase
+check "stopped: logged" grep -q 'the macOS supervisor answered stopped and no tart run process is left' "${S}/sup.err"
+reset
+drain_req
+nogw NOS_PEER_GW=''
+check_eq "no macOS runner configured: start" start req phase
 
 echo "-- ordered_rebuild_waits_for_deregistration: a runner GitHub will not delete blocks the start"
 reset
 sup once
 nogw NOS_GW_MISS_PASSES=1
+ack_released
 nogw STUB_DELETE_BUSY=1
 check_eq "422: still drain" drain req phase
 check "422: logged" grep -q "waiting until slot 1's runner is deleted at GitHub" "${S}/sup.err"
 check_eq "422: no start" 2 runs
+ack_released
 nogw
-check_eq "422: deleted, macOS gateway absent, start" start req phase
+check_eq "422: deleted, answer and no tart run: start" start req phase
 
 echo "-- ordered_rebuild_timeouts: a drain or a start past its limit ends the try and frees the macOS runner"
 reset
 drain_req 100
 nogw STUB_PEER_GW=1 NOS_GW_DRAIN_MAX_S=50
 check_not "drain limit: request removed" test -e "${REQ}"
-check "drain limit: logged" grep -q 'did not let go within 50 s; this try failed' "${S}/sup.err"
+check "drain limit: logged" grep -q 'no proof within 50 s that the macOS VM is gone; this try failed' "${S}/sup.err"
 reset
 mkdir -p "${S}/net"
 printf 'id=1700000000\nphase=start\nat=%s\nbeat=1\n' "$(($(date +%s) - 100))" >"${REQ}"

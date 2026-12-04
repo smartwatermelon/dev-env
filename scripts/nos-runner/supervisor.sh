@@ -24,6 +24,8 @@ LAUNCHCTL_BIN="${LAUNCHCTL_BIN:-launchctl}"
 SLEEP_BIN="${SLEEP_BIN:-sleep}"
 # Read only: the host's interface addresses (the VM gateways).
 IFCONFIG_BIN="${IFCONFIG_BIN:-/sbin/ifconfig}"
+# Read only: is a `tart run` (the macOS runner's VM) still alive? Exit 0 yes, 1 no, else unknown.
+PGREP_BIN="${PGREP_BIN:-/usr/bin/pgrep}"
 # The only job the supervisor ever reloads. Its own label is never passed to launchctl.
 UPD_LABEL="com.nightowlstudio.nos-runner-update"
 
@@ -59,6 +61,7 @@ GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
 GW_BAD=0
 GW_WAIT_LOGGED=""
 PEER_WHY=""
+PEER_WAIT=""
 REQ_ID=""
 REQ_PHASE=""
 REQ_AT=""
@@ -694,11 +697,18 @@ gw_wait_log() {
   log "$1"
 }
 
-# peer_released: the macOS runner holds no VM network: it answered "released" to this request in the last 120 s,
+# peer_released: positive proof that the macOS runner holds no VM network. Both must be true:
 
-# or no host interface holds its gateway, or no macOS runner is set. It answers every SWM_NET_POLL_S while it holds.
+# 1. Its supervisor answered "released" to this request in the last 120 s (written only while no VM of its runs).
+
+#    Or it answered "stopped" (written as it exits, after its VM is gone; it writes "running" when it starts).
+
+# 2. No `tart run` process is left (pgrep). A pgrep error is "not proven".
+
+# A missing macOS gateway is NOT proof: on 2026-12-03 it vanished while the macOS VM ran on. Sets PEER_WHY or PEER_WAIT.
 peer_released() {
-  local k v req="" st="" beat=""
+  local k v req="" st="" beat="" prc=0 t
+  t="$(now)"
   if [[ -z "${NOS_PEER_GW}" ]]; then
     PEER_WHY="no macOS runner is set (NOS_PEER_GW is empty)"
     return 0
@@ -713,17 +723,30 @@ peer_released() {
       esac
     done <"${NET_ACK}"
   fi
-  if [[ "${req}" == "${REQ_ID}" && "${st}" == released && "${beat}" =~ ^[0-9]+$ ]] && (($(now) - beat < 120)); then
+  if [[ "${st}" == stopped ]]; then
+    PEER_WHY="the macOS supervisor answered stopped"
+  elif [[ "${req}" == "${REQ_ID}" && "${st}" == released && "${beat}" =~ ^[0-9]+$ ]] && ((t - beat < 120)); then
     PEER_WHY="the macOS runner answered released"
-    return 0
+  else
+    PEER_WAIT="waiting for the macOS runner to end its VM and answer released (it may be running a job)"
+    return 1
   fi
-  # Its gateway goes when its VM stops (seen 2026-12-03 08:41:50). A runner on old code never answers; this covers it.
-  host_has "${NOS_PEER_GW}"
-  if [[ $? -eq 1 ]]; then
-    PEER_WHY="no host interface holds the macOS gateway ${NOS_PEER_GW}"
-    return 0
-  fi
-  return 1
+  # Unproven live: BSD pgrep -f matches this extended regex against the full argument list.
+  "${PGREP_BIN}" -f '(^|/)tart run( |$)' >/dev/null 2>&1 || prc=$?
+  case "${prc}" in
+    0)
+      PEER_WAIT="${PEER_WHY}, but a tart run process is still alive; waiting"
+      return 1
+      ;;
+    1)
+      PEER_WHY="${PEER_WHY} and no tart run process is left"
+      return 0
+      ;;
+    *)
+      PEER_WAIT="${PEER_WHY}, but pgrep failed (exit ${prc}), so no macOS VM is not proven; waiting"
+      return 1
+      ;;
+  esac
 }
 # slot_id_left: true (and prints the slot) while a slot still has a runner id to deregister. A start would skip it.
 slot_id_left() {
@@ -808,7 +831,7 @@ gw_step() {
 
 # gw_rebuild HOST_RC: one pass of the rebuild.
 
-# drain: stop and deregister the Linux VMs, and wait for the macOS VM to go.
+# drain: stop and deregister the Linux VMs, and wait for proof that no macOS VM runs.
 
 # start: the Linux VMs start first; the request ends once NOS_GW is back. Each phase has a time limit.
 gw_rebuild() {
@@ -826,7 +849,7 @@ gw_rebuild() {
       req_put drain "${REQ_AT}"
       # A failed try returns 0 on purpose: both runners go on as before it, and the next detection counts toward the limit.
       if ((t - REQ_AT >= NOS_GW_DRAIN_MAX_S)); then
-        log "ordered rebuild ${REQ_ID}: the macOS runner did not let go within ${NOS_GW_DRAIN_MAX_S} s; this try failed"
+        log "ordered rebuild ${REQ_ID}: no proof within ${NOS_GW_DRAIN_MAX_S} s that the macOS VM is gone; this try failed"
         req_end
         return 0
       fi
@@ -842,7 +865,7 @@ gw_rebuild() {
         return 1
       fi
       if ! peer_released; then
-        gw_wait_log "ordered rebuild ${REQ_ID}: waiting for the macOS runner to end its VM (it may be running a job)"
+        gw_wait_log "ordered rebuild ${REQ_ID}: ${PEER_WAIT}"
         return 1
       fi
       req_put start "${t}"
