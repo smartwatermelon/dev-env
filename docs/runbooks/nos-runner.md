@@ -331,13 +331,18 @@ The pages:
   MIMOLETTE itself reached GitHub (section 13). Link: section 13.
   "NOS Linux runners: a test VM on MIMOLETTE cannot reach GitHub, but MIMOLETTE itself can. Jobs move to GitHub-hosted
   runners. Follow the runbook."
+- **L-HOLDER** (text PROPOSED 2026-12-04, not yet approved): the holder VM (section 13) failed 3 tries in a row
+  (`NOS_HOLDER_START_TRIES`): it did not start, or it exited within 300 s of its start. Sent at once, not after 1
+  hour, and once per run of failed tries. Link: section 13.
+  "NOS Linux runners: the VM that keeps the runner network up on MIMOLETTE did not start after 3 tries. Runners start
+  without it. Follow the runbook."
 - **L-OK**, quiet: the first good pass after a page. "NOS Linux runners: fixed. Runners start again."
 
 **Updater:** LU-STALE after 24 hours with no good pass, and LU-OK after it (section 5).
 
 **Logged, never sent:** the supervisor's switch of `NOS_RUNNER` (`kind=failover`), a failed write of it
-(`kind=variable-write`), a new wrong-network marker (`kind=subnet-marker`), a holder VM that will not start
-(`kind=holder-start`, section 13), and a changed updater plist
+(`kind=variable-write`), a new wrong-network marker (`kind=subnet-marker`), each failed holder try before
+L-HOLDER (`kind=holder-start` or `kind=holder-exit`, section 13), and a changed updater plist
 (`kind=updater-plist`, from `install.sh`). The watchdog sends nothing at a failover, nor for a new
 variable or a hold.
 
@@ -494,8 +499,13 @@ this workaround.
   - The idle rule (`NOS_IDLE_MAX_S`), a job, a failover and a stop or restart of the supervisor never stop it.
   - It stops in only three cases: the LAN guard is not confirmed or a VM is on the wrong network (sections 9 and 11;
     it is a VM that could reach the LAN), an ordered rebuild (below), and `NOS_HOLDER` set to anything but 1.
-  - When it is gone, the next pass starts it again, before any runner VM. When it will not start, the runner VMs still
-    start; the log says so once (`kind=holder-start`) and every pass tries again.
+  - When it is gone, the next pass starts it again, before any runner VM. A failed start, or an exit within 300 s of
+    its start, is a failed try. Every pass tries again. While the failed tries are under `NOS_HOLDER_START_TRIES`
+    (3), no runner VM starts. At the limit the supervisor sends L-HOLDER once (section 8), and the runner VMs start
+    without the holder. It keeps trying the holder on every pass, with no second page. After 300 s of holder
+    uptime the count goes back to 0, and a new run of failures can page again.
+  - To fix it, read the log (`grep holder: ~/Library/Logs/nos-runner.log`), then check the runner image
+    (`container image list`) and the container service (`container system status`).
   - A new runner image does not replace it. It keeps the image it started with until a rebuild or its own exit.
 - **Canary (detect, Linux side).** Every 60 s (`NOS_CANARY_EVERY_S`), once the holder is that old, the Linux supervisor
   runs a check inside the holder (`container exec`): is the gateway a complete entry in the VM's ARP table, does
