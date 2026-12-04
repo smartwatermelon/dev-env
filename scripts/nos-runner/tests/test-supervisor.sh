@@ -1361,11 +1361,27 @@ check_eq "holder image change: not stopped" 0 holder_stops
 echo "-- holder_restarted_when_gone"
 reset
 sup once
-grep -vx nos-net-holder "${S}/running" >"${S}/running.tmp" || true
-cat "${S}/running.tmp" >"${S}/running"
+# holder_gone: the holder VM exited (it leaves the stub's running list).
+holder_gone() {
+  grep -vx nos-net-holder "${S}/running" >"${S}/running.tmp" || true
+  cat "${S}/running.tmp" >"${S}/running"
+}
+sed "s/^started=.*/started=$(($(date +%s) - 600))/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+holder_gone
 sup once
 check_eq "holder gone: started again" 2 holder_runs
 check "holder gone: logged" grep -q 'holder: nos-net-holder is gone (started [0-9]*); starting it again' "${S}/sup.err"
+# A holder that exits soon after each start: started again on every pass, logged once.
+reset
+sup once
+for _ in 1 2 3; do
+  holder_gone
+  sup once
+done
+check_eq "holder exits at once: started again on each pass" 4 holder_runs
+check_eq "holder exits at once: logged once" 1 count 'exited within 300 s of its start' "${S}/sup.err"
+check "holder exits at once: ALERT class=none" grep -q 'ALERT class=none pool=nos kind=holder-exit$' "${S}/sup.err"
+check_not "holder exits at once: not the plain gone line" grep -q 'is gone (started' "${S}/sup.err"
 
 echo "-- holder_start_failure_does_not_block_runners"
 reset
@@ -1583,6 +1599,8 @@ sup once
 echo none >"${S}/bridge"
 NOS_GW_MISS_WINDOW_S=abc sup once || true
 check "window: a bad value is logged" grep -q "NOS_GW_MISS_WINDOW_S='abc' is not whole seconds; using 900" "${S}/sup.err"
+NOS_GW_MISS_WINDOW_S=0900 sup once || true
+check "window: a zero-padded value is logged, not read as octal" grep -q "NOS_GW_MISS_WINDOW_S='0900' is not whole seconds" "${S}/sup.err"
 echo "$(($(date +%s) - 200))" >"${S}/state/gw-miss"
 NOS_GW_MISS_WINDOW_S=10 sup once || true
 check_eq "window: widened to 360 s, so a pass 200 s old still counts" 2 count . "${S}/state/gw-miss"
@@ -1602,6 +1620,7 @@ check "macOS report: a failed pass with cause gw-repair" grep -qx 'cause=gw-repa
 age_slot 1
 NOS_IDLE_MAX_S=3600 sup once || true
 check_eq "macOS report: the same report counts once" 1 count . "${S}/state/gw-miss"
+check "macOS report: the beat counted is on disk" test -s "${S}/state/gw-peer-seen"
 check_eq "macOS report: still a fault while fresh: no idle restart" 0 stops
 check_eq "macOS report: still a fault while fresh: no start" 0 runs
 check "macOS report: still a failed pass" grep -qx 'cause=gw-repair' "${S}/state/incident"
@@ -1635,6 +1654,16 @@ check_not "macOS report: an old report is ignored" test -e "${S}/state/gw-miss"
 mac_report
 NOS_PEER_GW='' sup once
 check_not "macOS report: ignored with no macOS runner set" test -e "${S}/state/gw-miss"
+# The seen file cannot be written (a directory in its place): the report is not counted, so it cannot count every pass.
+reset
+shared linux
+sup once
+mkdir -p "${S}/state/gw-peer-seen"
+mac_report 30
+sup once || true
+sup once || true
+check_not "seen file unwritable: no fault pass counted" test -e "${S}/state/gw-miss"
+check "seen file unwritable: logged" grep -q 'gw-peer-seen; report not counted' "${S}/sup.err"
 
 echo "-- no_false_detection: GitHub down, ifconfig failing, or no VM listed -> no rebuild"
 reset
@@ -1787,6 +1816,8 @@ canary_due
 sup once
 check_not "canary fault: count cleared once the canary is ok" test -e "${S}/state/canary-miss"
 check_not "canary fault: incident ended" test -e "${S}/state/incident"
+# As for every cause, the supervisor never writes mimolette back; the watchdog does after healthy checks (runbook section 6).
+check_eq "canary fault: NOS_RUNNER left for the watchdog to move back" ubuntu-latest cat "${S}/var.value"
 check_eq "canary fault: then L-OK" 2 count . "${S}/ntfy.log"
 
 echo "-- canary_fail_host_fail: a GitHub or internet outage is not a VM fault"
@@ -1817,6 +1848,18 @@ check_eq "garbled: unknown" unknown canary result
 canary_due
 STUB_CANARY="canary gw=fail dns=ok gh=ok" sup once
 check_eq "gateway entry missing but DNS and GitHub fine: ok" ok canary result
+
+echo "-- canary_bad_settings: a garbled holder start time or fail count is logged, not silent"
+reset
+sup once
+printf 'started=garbage\n' >"${S}/state/holder"
+sup once
+check "bad start time: logged" grep -q 'has no start time; reset to now' "${S}/sup.err"
+check "bad start time: reset" grep -qE '^started=[0-9]+$' "${S}/state/holder"
+canary_due
+NOS_CANARY_FAIL_PASSES=0 sup once
+check "bad fail count: logged" grep -q "NOS_CANARY_FAIL_PASSES='0' is not a whole number above 0; using 3" "${S}/sup.err"
+check_eq "bad fail count: an ok canary moves nothing" mimolette cat "${S}/var.value"
 
 # --- A8: the supervisor reloads the updater's job when install.sh (run by the updater) leaves the marker.
 UPD_MARK_REL="state/pending/load-com.nightowlstudio.nos-runner-update"

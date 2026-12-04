@@ -64,6 +64,8 @@ GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
 HOLDER=nos-net-holder
 HOLDER_FILE="${NOS_STATE_DIR}/holder"
 HOLDER_FAIL_FILE="${NOS_STATE_DIR}/holder-failed"
+# Set while the holder exits soon after each start, so that loop is logged once.
+HOLDER_FLAP_FILE="${NOS_STATE_DIR}/holder-flap"
 CANARY_FILE="${NOS_STATE_DIR}/canary"
 CANARY_MISS_FILE="${NOS_STATE_DIR}/canary-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
@@ -675,11 +677,12 @@ gw_tries() {
 # A bad value is logged and replaced by 900. Without the floor, slow passes would freeze VM starts for good.
 gw_window() {
   local w="${NOS_GW_MISS_WINDOW_S}" floor=0
-  if [[ ! "${w}" =~ ^[0-9]+$ ]]; then
+  # No leading zeros: bash arithmetic reads 08 as a bad octal number.
+  if [[ ! "${w}" =~ ^(0|[1-9][0-9]*)$ ]]; then
     log "NOS_GW_MISS_WINDOW_S='${w}' is not whole seconds; using 900"
     w=900
   fi
-  if [[ "${NOS_INTERVAL}" =~ ^[0-9]+$ && "${NOS_GW_MISS_PASSES}" =~ ^[0-9]+$ ]]; then
+  if [[ "${NOS_INTERVAL}" =~ ^[1-9][0-9]*$ && "${NOS_GW_MISS_PASSES}" =~ ^[1-9][0-9]*$ ]]; then
     floor=$((2 * NOS_GW_MISS_PASSES * NOS_INTERVAL))
   fi
   if ((w < floor)); then
@@ -733,8 +736,8 @@ peer_fault() {
   ((t - beat < 120)) || return 1
   seen="$(cat "${PEER_SEEN_FILE}" 2>/dev/null)" || seen=""
   if [[ "${seen}" != "${beat}" ]]; then
-    PEER_NEW=1
-    printf '%s\n' "${beat}" >"${PEER_SEEN_FILE}" || log "cannot write ${PEER_SEEN_FILE}"
+    # Counted only once its beat is on disk: an unwritable file must not count one report on every pass.
+    if printf '%s\n' "${beat}" >"${PEER_SEEN_FILE}"; then PEER_NEW=1; else log "cannot write ${PEER_SEEN_FILE}; report not counted"; fi
   fi
   return 0
 }
@@ -856,7 +859,7 @@ holder_start() {
 
 # A listed holder is never replaced, not even for a new NOS_IMAGE; only a rebuild or its own exit starts a new one.
 holder_tend() {
-  local started=""
+  local started="" t
   if [[ "${NOS_HOLDER}" != 1 ]]; then
     holder_stop "the holder is off (NOS_HOLDER=${NOS_HOLDER})" || true
     return 0
@@ -864,11 +867,29 @@ holder_tend() {
   if listed "${HOLDER}"; then
     # Adopt a holder with no state file (state dir removed by hand): the canary waits a full interval from now.
     if [[ ! -f "${HOLDER_FILE}" ]]; then printf 'started=%s\nimage=unknown\n' "$(now)" >"${HOLDER_FILE}" || true; fi
+    if [[ -e "${HOLDER_FLAP_FILE}" ]]; then
+      started="$(sed -n 's/^started=//p' "${HOLDER_FILE}" 2>/dev/null)" || started=""
+      t="$(now)"
+      if [[ "${started}" =~ ^[0-9]+$ ]] && ((t - started >= 300)); then
+        log "holder: ${HOLDER} has run for 300 s; its exits are logged again"
+        "${RM_BIN}" -f "${HOLDER_FLAP_FILE}"
+      fi
+    fi
     return 0
   fi
   if [[ -f "${HOLDER_FILE}" ]]; then
     started="$(sed -n 's/^started=//p' "${HOLDER_FILE}")" || started=""
-    log "holder: ${HOLDER} is gone (started ${started:-?}); starting it again"
+    t="$(now)"
+    if [[ "${started}" =~ ^[0-9]+$ ]] && ((t - started < 300)); then
+      # container run -d can return 0 and the VM still exit at once: such a loop is logged once, not on every pass.
+      if [[ ! -e "${HOLDER_FLAP_FILE}" ]]; then
+        log "holder: ${HOLDER} exited within 300 s of its start; starting it again on every pass (logged once)"
+        log_none holder-exit
+        : >"${HOLDER_FLAP_FILE}" || log "cannot write ${HOLDER_FLAP_FILE}"
+      fi
+    else
+      log "holder: ${HOLDER} is gone (started ${started:-?}); starting it again"
+    fi
     "${RM_BIN}" -f "${HOLDER_FILE}"
   fi
   holder_start || true
@@ -896,18 +917,28 @@ EOF
 # No result counts neither way. NOS_CANARY_FAIL_PASSES counted checks in a row: CAUSE canary, jobs to GitHub-hosted.
 
 # The canary alone never starts a rebuild. Unproven live: `container exec NAME CMD ARGS...` on container 1.7.1.
+
+# It runs only on a pass with no gateway fault: on a fault pass the gateway check acts, and the canary waits.
 canary_step() {
-  local t last started rc=0 line f w="" d="" h="" verdict host=- miss prev
+  local t last started rc=0 line f w="" d="" h="" verdict host=- miss prev need="${NOS_CANARY_FAIL_PASSES}"
   [[ "${NOS_HOLDER}" == 1 && "${NOS_CANARY_EVERY_S}" =~ ^[1-9][0-9]*$ ]] || return 0
   listed "${HOLDER}" || return 0
   t="$(now)"
   started="$(sed -n 's/^started=//p' "${HOLDER_FILE}" 2>/dev/null)" || started=""
-  [[ "${started}" =~ ^[0-9]+$ ]] || started="${t}"
+  if [[ ! "${started}" =~ ^[0-9]+$ ]]; then
+    log "canary: ${HOLDER_FILE} has no start time; reset to now, so the canary runs one interval from now"
+    printf 'started=%s\nimage=unknown\n' "${t}" >"${HOLDER_FILE}" || log "cannot write ${HOLDER_FILE}"
+    started="${t}"
+  fi
+  [[ "${need}" =~ ^[1-9][0-9]*$ ]] || need=3
   last="$(sed -n 's/^at=//p' "${CANARY_FILE}" 2>/dev/null)" || last=0
   # An outage or a missing result is logged when it begins, not on every check.
   prev="$(sed -n 's/^result=//p' "${CANARY_FILE}" 2>/dev/null)" || prev=""
   [[ "${last}" =~ ^[0-9]+$ ]] || last=0
   if ((t - started >= NOS_CANARY_EVERY_S && t - last >= NOS_CANARY_EVERY_S)) && running; then
+    if [[ "${need}" != "${NOS_CANARY_FAIL_PASSES}" ]]; then
+      log "NOS_CANARY_FAIL_PASSES='${NOS_CANARY_FAIL_PASSES}' is not a whole number above 0; using 3"
+    fi
     bounded "${NOS_CANARY_TIMEOUT_S}" "${CONTAINER_BIN}" exec "${HOLDER}" /bin/bash -c "${CANARY_SH}" canary "${NOS_GW}" || rc=$?
     line="$(grep '^canary ' "${CTR_OUT}" 2>/dev/null | tail -n 1)" || line=""
     for f in ${line#canary }; do
@@ -943,7 +974,7 @@ canary_step() {
       fault)
         miss=$((miss + 1))
         echo "${miss}" >"${CANARY_MISS_FILE}" || log "cannot write ${CANARY_MISS_FILE}"
-        log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h} while the host reaches GitHub (failed check ${miss} of ${NOS_CANARY_FAIL_PASSES})"
+        log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h} while the host reaches GitHub (failed check ${miss} of ${need})"
         ;;
       outage)
         if [[ "${prev}" != outage ]]; then
@@ -955,7 +986,7 @@ canary_step() {
   fi
   miss="$(cat "${CANARY_MISS_FILE}" 2>/dev/null)" || miss=0
   [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
-  if [[ "${miss}" -ge "${NOS_CANARY_FAIL_PASSES}" ]]; then
+  if [[ "${miss}" -ge "${need}" ]]; then
     GW_BAD=1
     CAUSE=canary
     set_ubuntu "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)" || true
