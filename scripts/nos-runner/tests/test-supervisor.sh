@@ -6,7 +6,7 @@ unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
 unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
 unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN NOS_HOLDER NOS_HOLDER_CPUS
-unset NOS_HOLDER_MEMORY
+unset NOS_HOLDER_MEMORY NOS_CANARY_EVERY_S NOS_CANARY_TIMEOUT_S NOS_CANARY_FAIL_PASSES
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../supervisor.sh"
@@ -110,6 +110,12 @@ case "\$1" in
     done
     [[ ! -f "\${S}/shared" ]] || echo none >"\${S}/bridge"
     ;;
+  exec)
+    # The canary: STUB_CANARY is its line (default all ok); STUB_CANARY_NONE prints nothing.
+    echo "\$2" >>"\${S}/exec.names"
+    [[ -z "\${STUB_CANARY_NONE:-}" ]] || exit 1
+    echo "\${STUB_CANARY:-canary gw=ok dns=ok gh=ok}"
+    ;;
 esac
 STUB
 
@@ -185,6 +191,12 @@ case "\${method} \${url}" in
     if [[ -f "\${S}/var.value" ]]; then setvar; reply '' 204; else reply '{"message":"Not Found"}' 404; fi
     ;;
   "POST "*/actions/variables) setvar; reply '' 201 ;;
+  # The canary's host-side probe (no method, no token): STUB_HOST_DOWN fails it as curl would (exit 6).
+  " https://api.github.com/")
+    echo host >>"\${S}/host-probe.log"
+    if [[ -n "\${STUB_HOST_DOWN:-}" ]]; then exit 6; fi
+    reply '{}' 200
+    ;;
   "DELETE "*/actions/runners/*)
     if [[ -n "\${STUB_DELETE_BUSY:-}" ]]; then
       reply '{"message":"Runner \\"x\\" is currently running a job and cannot be deleted."}' 422
@@ -1712,6 +1724,80 @@ end_pid TERM
 check_not "stop: request removed on SIGTERM" test -e "${REQ}"
 check "stop: logged" grep -q 'ordered rebuild request removed, so the macOS runner goes on' "${S}/sup.err"
 check "stop: the RM_BIN stub removed it" grep -qF "${REQ}" "${S}/rm.argv"
+
+# --- Canary (the holder's view).
+# canary_due: make the holder and the last canary look old, so the next pass runs the canary.
+canary_due() {
+  local old
+  old="$(($(date +%s) - 600))"
+  sed "s/^started=.*/started=${old}/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+  if [[ -f "${S}/state/canary" ]]; then
+    sed "s/^at=.*/at=${old}/" "${S}/state/canary" >"${S}/state/canary.new" && cat "${S}/state/canary.new" >"${S}/state/canary"
+  fi
+}
+canary() { sed -n "s/^$1=//p" "${S}/state/canary" 2>/dev/null; }
+DEAD="canary gw=fail dns=fail gh=fail"
+
+echo "-- canary_waits_for_the_holder_and_its_interval"
+reset
+sup once
+sup once
+check_not "canary: not run on a young holder" test -e "${S}/exec.names"
+canary_due
+sup once
+check_eq "canary: run in the holder" nos-net-holder cat "${S}/exec.names"
+check "canary: result ok" test "$(canary result)" = ok
+check_eq "canary: gh ok" ok canary gh
+check_not "canary: no host probe when the canary is ok" test -e "${S}/host-probe.log"
+sup once
+check_eq "canary: not again inside its interval" 1 count . "${S}/exec.names"
+reset
+sup once
+canary_due
+NOS_CANARY_EVERY_S=0 sup once
+check_not "canary off: no exec" test -e "${S}/exec.names"
+
+echo "-- canary_fail_host_ok: a VM network fault is counted"
+reset
+sup once
+for i in 1 2; do
+  canary_due
+  STUB_CANARY="${DEAD}" sup once
+done
+check_eq "canary fault: two failed checks counted" 2 cat "${S}/state/canary-miss"
+check_eq "canary fault: result fault" fault canary result
+check_eq "canary fault: host ok" ok canary host
+check_eq "canary fault: NOS_RUNNER kept" mimolette cat "${S}/var.value"
+check_not "canary fault: no incident" test -e "${S}/state/incident"
+
+echo "-- canary_fail_host_fail: a GitHub or internet outage is not a VM fault"
+reset
+sup once
+for i in 1 2 3 4; do
+  canary_due
+  STUB_CANARY="${DEAD}" STUB_HOST_DOWN=1 sup once
+done
+check_eq "outage: result outage" outage canary result
+check_eq "outage: host fail" fail canary host
+check_not "outage: nothing counted" test -e "${S}/state/canary-miss"
+check_eq "outage: NOS_RUNNER untouched" mimolette cat "${S}/var.value"
+check_not "outage: no incident" test -e "${S}/state/incident"
+check_eq "outage: logged once" 1 count 'and the host cannot reach GitHub either' "${S}/sup.err"
+
+echo "-- canary_no_result: an exec failure or garbled line counts neither way"
+reset
+sup once
+canary_due
+STUB_CANARY_NONE=1 sup once
+check_eq "no result: unknown" unknown canary result
+check_not "no result: nothing counted" test -e "${S}/state/canary-miss"
+check_not "no result: no host probe" test -e "${S}/host-probe.log"
+canary_due
+STUB_CANARY="canary gw=maybe" sup once
+check_eq "garbled: unknown" unknown canary result
+canary_due
+STUB_CANARY="canary gw=fail dns=ok gh=ok" sup once
+check_eq "gateway entry missing but DNS and GitHub fine: ok" ok canary result
 
 # --- A8: the supervisor reloads the updater's job when install.sh (run by the updater) leaves the marker.
 UPD_MARK_REL="state/pending/load-com.nightowlstudio.nos-runner-update"

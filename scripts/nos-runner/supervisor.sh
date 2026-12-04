@@ -64,6 +64,8 @@ GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
 HOLDER=nos-net-holder
 HOLDER_FILE="${NOS_STATE_DIR}/holder"
 HOLDER_FAIL_FILE="${NOS_STATE_DIR}/holder-failed"
+CANARY_FILE="${NOS_STATE_DIR}/canary"
+CANARY_MISS_FILE="${NOS_STATE_DIR}/canary-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
 GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
 GW_BAD=0
@@ -600,7 +602,7 @@ tend_slots() {
   done
 }
 
-# --- Gateway check, holder VM and ordered rebuild (incident 2026-12-02, drill 2026-12-03) ---
+# --- Gateway check, holder VM, canary and ordered rebuild (incident 2026-12-02, drill 2026-12-03) ---
 
 # A macOS VM network built while the Linux network has no VM shares one host bridge with it.
 
@@ -872,7 +874,88 @@ holder_tend() {
   holder_start || true
 }
 
-# gw_step (after a good self-check): the gateway checks, the holder and the rebuild.
+# --- Canary: the holder's own view of the network ---
+
+# CANARY_SH runs inside the holder with bash; $1 is the gateway. Prints "canary gw=ok|fail dns=ok|fail gh=ok|fail".
+
+# gw: /proc/net/arp holds the gateway as a complete entry (flags not 0x0) after the DNS and HTTPS tries.
+
+# dns: getent, as smoke.sh does. gh: any HTTP answer from api.github.com (a 403 rate limit still proves the route).
+read -r -d '' CANARY_SH <<'EOF' || true
+g="$1"; w=fail; d=fail; h=fail
+if timeout 6 getent hosts api.github.com >/dev/null 2>&1; then d=ok; fi
+if curl -sS -m 8 -o /dev/null https://api.github.com/ >/dev/null 2>&1; then h=ok; fi
+while read -r ip _ fl _; do if [ "$ip" = "$g" ] && [ "$fl" != 0x0 ]; then w=ok; fi; done </proc/net/arp
+echo "canary gw=$w dns=$d gh=$h"
+EOF
+
+# canary_step: at most every NOS_CANARY_EVERY_S, once the holder is that old, run CANARY_SH in it (container exec).
+
+# A failed check counts only when the host itself reaches GitHub. Host failing too: an outage, counted neither way.
+
+# No result counts neither way. This records and logs the result; nothing acts on the count yet.
+
+# The canary alone never starts a rebuild. Unproven live: `container exec NAME CMD ARGS...` on container 1.7.1.
+canary_step() {
+  local t last started rc=0 line f w="" d="" h="" verdict host=- miss prev
+  [[ "${NOS_HOLDER}" == 1 && "${NOS_CANARY_EVERY_S}" =~ ^[1-9][0-9]*$ ]] || return 0
+  listed "${HOLDER}" || return 0
+  t="$(now)"
+  started="$(sed -n 's/^started=//p' "${HOLDER_FILE}" 2>/dev/null)" || started=""
+  [[ "${started}" =~ ^[0-9]+$ ]] || started="${t}"
+  last="$(sed -n 's/^at=//p' "${CANARY_FILE}" 2>/dev/null)" || last=0
+  # An outage or a missing result is logged when it begins, not on every check.
+  prev="$(sed -n 's/^result=//p' "${CANARY_FILE}" 2>/dev/null)" || prev=""
+  [[ "${last}" =~ ^[0-9]+$ ]] || last=0
+  if ((t - started >= NOS_CANARY_EVERY_S && t - last >= NOS_CANARY_EVERY_S)) && running; then
+    bounded "${NOS_CANARY_TIMEOUT_S}" "${CONTAINER_BIN}" exec "${HOLDER}" /bin/bash -c "${CANARY_SH}" canary "${NOS_GW}" || rc=$?
+    line="$(grep '^canary ' "${CTR_OUT}" 2>/dev/null | tail -n 1)" || line=""
+    for f in ${line#canary }; do
+      case "${f}" in
+        gw=ok | gw=fail) w="${f#gw=}" ;;
+        dns=ok | dns=fail) d="${f#dns=}" ;;
+        gh=ok | gh=fail) h="${f#gh=}" ;;
+        *) ;;
+      esac
+    done
+    if [[ -z "${w}" || -z "${d}" || -z "${h}" ]]; then
+      verdict=unknown
+    elif [[ "${d}" == ok && "${h}" == ok ]]; then
+      verdict=ok
+    elif "${CURL_BIN}" -sS --max-time 10 -o /dev/null "${GITHUB_API_URL}/" >/dev/null 2>&1; then
+      verdict=fault
+      host=ok
+    else
+      verdict=outage
+      host=fail
+    fi
+    printf 'at=%s\nresult=%s\ngw=%s\ndns=%s\ngh=%s\nhost=%s\n' "${t}" "${verdict}" "${w:--}" "${d:--}" "${h:--}" "${host}" \
+      >"${CANARY_FILE}" || log "cannot write ${CANARY_FILE}"
+    miss="$(cat "${CANARY_MISS_FILE}" 2>/dev/null)" || miss=0
+    [[ "${miss}" =~ ^[0-9]+$ ]] || miss=0
+    case "${verdict}" in
+      ok)
+        if [[ "${miss}" -gt 0 ]]; then
+          log "canary: ok again after ${miss} failed checks"
+          "${RM_BIN}" -f "${CANARY_MISS_FILE}"
+        fi
+        ;;
+      fault)
+        miss=$((miss + 1))
+        echo "${miss}" >"${CANARY_MISS_FILE}" || log "cannot write ${CANARY_MISS_FILE}"
+        log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h} while the host reaches GitHub (failed check ${miss})"
+        ;;
+      outage)
+        if [[ "${prev}" != outage ]]; then
+          log "canary: inside ${HOLDER} gw=${w} dns=${d} gh=${h}, and the host cannot reach GitHub either: a GitHub or internet outage; not counted"
+        fi
+        ;;
+      *) if [[ "${prev}" != unknown ]]; then log "canary: no result from ${HOLDER} (exit ${rc}); not counted"; fi ;;
+    esac
+  fi
+}
+
+# gw_step (after a good self-check): the gateway checks, the holder, the canary and the rebuild.
 
 # Returns 1 when nothing may start or restart this pass: a fault pass (defect 3), or a rebuild in its drain phase.
 
@@ -912,6 +995,7 @@ gw_step() {
       "${RM_BIN}" -f "${GW_GAVE_UP}"
     fi
     holder_tend
+    canary_step
     return 0
   fi
   if [[ -e "${GW_GAVE_UP}" ]]; then
