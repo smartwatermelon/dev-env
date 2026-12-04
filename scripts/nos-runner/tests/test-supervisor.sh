@@ -1371,7 +1371,7 @@ holder_gone
 sup once
 check_eq "holder gone: started again" 2 holder_runs
 check "holder gone: logged" grep -q 'holder: nos-net-holder is gone (started [0-9]*); starting it again' "${S}/sup.err"
-# A holder that exits soon after each start: started again on every pass, logged once.
+# A holder that exits soon after each start: each exit is a failed try; the runner VMs wait until the limit.
 reset
 sup once
 for _ in 1 2 3; do
@@ -1379,22 +1379,57 @@ for _ in 1 2 3; do
   sup once
 done
 check_eq "holder exits at once: started again on each pass" 4 holder_runs
-check_eq "holder exits at once: logged once" 1 count 'exited within 300 s of its start' "${S}/sup.err"
+check_eq "holder exits at once: each exit counted" 3 count 'exited within 300 s of its start' "${S}/sup.err"
 check "holder exits at once: ALERT class=none" grep -q 'ALERT class=none pool=nos kind=holder-exit$' "${S}/sup.err"
 check_not "holder exits at once: not the plain gone line" grep -q 'is gone (started' "${S}/sup.err"
+check_eq "holder exits at once: one L-HOLDER page at the limit" 1 count 'kind=L-HOLDER' "${S}/sup.err"
 
-echo "-- holder_start_failure_does_not_block_runners"
+echo "-- holder_start_failure_holds_runners_then_pages"
 reset
 STUB_HOLDER_RUN_FAIL=1 sup once
 STUB_HOLDER_RUN_FAIL=1 sup once
-check_eq "holder fails: runner slots still start" 2 runs
-check_eq "holder fails: logged once" 1 count 'holder: container run nos-net-holder failed' "${S}/sup.err"
+check_eq "holder fails: runner VMs wait before the limit" 0 runs
+check_eq "holder fails: a try on each pass" 2 count 'holder: container run nos-net-holder failed' "${S}/sup.err"
 check "holder fails: ALERT class=none" grep -q 'ALERT class=none pool=nos kind=holder-start$' "${S}/sup.err"
+check "holder fails: the wait is logged" grep -q 'no runner VM starts while nos-net-holder is retried (2 of 3' "${S}/sup.err"
+check_eq "holder fails: no push before the limit" 0 count . "${S}/ntfy.log"
 check_not "holder fails: not a failed pass" test -e "${S}/state/incident"
-check_eq "holder fails: no push" 0 count . "${S}/ntfy.log"
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder fails 3 times: one page" 1 count . "${S}/ntfy.log"
+check "holder fails 3 times: ALERT class=page kind=L-HOLDER" grep -q 'ALERT class=page pool=nos kind=L-HOLDER$' "${S}/sup.err"
+check "holder fails 3 times: page text" grep -qx 'NOS Linux runners: the VM that keeps the runner network up on MIMOLETTE did not start after 3 tries. Runners start without it. Follow the runbook.' "${S}/ntfy.msg"
+check "holder fails 3 times: link to section 13" grep -q 'nos-runner.md#13-the-job-vms-have-no-gateway$' "${S}/ntfy.click"
+check_eq "holder fails 3 times: runner VMs start anyway" 2 runs
+STUB_HOLDER_RUN_FAIL=1 sup once
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder still fails: tried on every pass" 5 holder_runs
+check_eq "holder still fails: logged up to the limit only" 3 count 'holder: container run nos-net-holder failed' "${S}/sup.err"
+check_eq "holder still fails: no second page" 1 count . "${S}/ntfy.log"
 sup once
 check "holder fails: started once it works" grep -qx nos-net-holder "${S}/running"
-check_not "holder fails: failure marker cleared" test -e "${S}/state/holder-failed"
+check "holder fails: count kept until 300 s up" test -e "${S}/state/holder-tries"
+sed "s/^started=.*/started=$(($(date +%s) - 300))/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+sup once
+check_not "holder up 300 s: count cleared" test -e "${S}/state/holder-tries"
+check_not "holder up 300 s: page mark cleared" test -e "${S}/state/holder-paged"
+holder_gone
+sed "s/^started=.*/started=$(($(date +%s) - 600))/" "${S}/state/holder" >"${S}/state/holder.new" && cat "${S}/state/holder.new" >"${S}/state/holder"
+for _ in 1 2 3; do STUB_HOLDER_RUN_FAIL=1 sup once; done
+check_eq "new failure run: pages again" 2 count . "${S}/ntfy.log"
+# An unsent page (no topic) is sent on the next failed try.
+reset
+for _ in 1 2 3; do STUB_HOLDER_RUN_FAIL=1 NTFY_TOPIC='' sup once; done
+check_not "holder page unsent: not marked paged" test -e "${S}/state/holder-paged"
+STUB_HOLDER_RUN_FAIL=1 sup once
+check_eq "holder page unsent: sent on the next try" 1 count . "${S}/ntfy.log"
+# A bad NOS_HOLDER_START_TRIES falls back to 3; 1 pages on the first failure and holds nothing.
+reset
+for _ in 1 2; do STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=x sup once; done
+check_eq "bad tries setting: falls back to 3" 0 runs
+reset
+STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=1 sup once
+check_eq "tries 1: page at once" 1 count . "${S}/ntfy.log"
+check_eq "tries 1: runner VMs start" 2 runs
 
 echo "-- holder_switch_off"
 reset

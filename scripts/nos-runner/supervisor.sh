@@ -63,9 +63,11 @@ GW_MISS_FILE="${NOS_STATE_DIR}/gw-miss"
 # Holder VM: never a slot. Its name is outside mimolette-*, so reconcile, tend_slots and the idle rule never touch it.
 HOLDER=nos-net-holder
 HOLDER_FILE="${NOS_STATE_DIR}/holder"
-HOLDER_FAIL_FILE="${NOS_STATE_DIR}/holder-failed"
-# Set while the holder exits soon after each start, so that loop is logged once.
-HOLDER_FLAP_FILE="${NOS_STATE_DIR}/holder-flap"
+# Failed holder tries in a row (a failed start, or an exit within 300 s of its start); cleared after 300 s of uptime.
+HOLDER_TRIES_FILE="${NOS_STATE_DIR}/holder-tries"
+# Set once the L-HOLDER page for the current run of failed tries was delivered.
+HOLDER_PAGED_FILE="${NOS_STATE_DIR}/holder-paged"
+HOLDER_FAILED_PASS=0
 CANARY_FILE="${NOS_STATE_DIR}/canary"
 CANARY_MISS_FILE="${NOS_STATE_DIR}/canary-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
@@ -842,18 +844,57 @@ holder_start() {
   ctr run -d --rm --name "${HOLDER}" -c "${NOS_HOLDER_CPUS}" -m "${NOS_HOLDER_MEMORY}" \
     --entrypoint /bin/sleep "${NOS_IMAGE}" infinity || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
-    # Logged once per run of failures. The runner slots still start: no holder is the state before it existed.
-    if [[ ! -e "${HOLDER_FAIL_FILE}" ]]; then
-      log "holder: container run ${HOLDER} failed (rc ${rc}); retrying every pass; the runner slots go on"
-      log_none holder-start
-      : >"${HOLDER_FAIL_FILE}" || log "cannot write ${HOLDER_FAIL_FILE}"
-    fi
+    holder_fail holder-start "container run ${HOLDER} failed (rc ${rc})"
     return 1
   fi
-  if [[ -e "${HOLDER_FAIL_FILE}" ]]; then "${RM_BIN}" -f "${HOLDER_FAIL_FILE}"; fi
   printf 'started=%s\nimage=%s\n' "${t}" "${NOS_IMAGE}" >"${HOLDER_FILE}" || log "cannot write ${HOLDER_FILE}"
   RUNNING="${RUNNING}"$'\n'"${HOLDER}"
   log "holder: started ${HOLDER} (image ${NOS_IMAGE})"
+}
+# holder_limit: NOS_HOLDER_START_TRIES as a whole number above 0, else 3.
+holder_limit() {
+  if [[ "${NOS_HOLDER_START_TRIES}" =~ ^[1-9][0-9]*$ ]]; then echo "${NOS_HOLDER_START_TRIES}"; else echo 3; fi
+}
+# holder_tries: the failed tries counted in the current run (0 when none).
+holder_tries() {
+  local n
+  n="$(cat "${HOLDER_TRIES_FILE}" 2>/dev/null)" || n=0
+  [[ "${n}" =~ ^[0-9]+$ ]] || n=0
+  echo "${n}"
+}
+# holder_fail KIND WHY: count one failed try (at most one per pass). At the limit: one L-HOLDER page per run.
+
+# Owner decision 2026-12-04: retry every pass; runner VMs wait until the limit, then start without the holder.
+holder_fail() {
+  local n lim
+  lim="$(holder_limit)"
+  n="$(holder_tries)"
+  if [[ "${HOLDER_FAILED_PASS}" -eq 0 ]]; then
+    HOLDER_FAILED_PASS=1
+    n=$((n + 1))
+    echo "${n}" >"${HOLDER_TRIES_FILE}" || log "cannot write ${HOLDER_TRIES_FILE}"
+    if [[ "${n}" -le "${lim}" ]]; then
+      log "holder: $2 (failed try ${n} of ${lim}); trying again next pass"
+      log_none "$1"
+    fi
+  fi
+  [[ "${n}" -ge "${lim}" && ! -e "${HOLDER_PAGED_FILE}" ]] || return 0
+  # PROPOSED text (2026-12-04), not yet approved by Andrew.
+  notify 4 L-HOLDER "NOS Linux runners: the VM that keeps the runner network up on MIMOLETTE did not start after ${lim} tries. Runners start without it. Follow the runbook." \
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+  # Only a page ntfy took counts; otherwise the next failed try sends it again.
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then : >"${HOLDER_PAGED_FILE}" || log "cannot write ${HOLDER_PAGED_FILE}"; fi
+  log "holder: ${n} failed tries; the runner VMs start without the holder, and every pass tries it again"
+}
+# holder_hold: 0 while the holder is down and its failed tries are under the limit: no runner VM starts this pass.
+holder_hold() {
+  local n
+  [[ "${NOS_HOLDER}" == 1 ]] || return 1
+  listed "${HOLDER}" && return 1
+  n="$(holder_tries)"
+  [[ "${n}" -gt 0 && "${n}" -lt "$(holder_limit)" ]] || return 1
+  gw_wait_log "holder: no runner VM starts while ${HOLDER} is retried (${n} of $(holder_limit) failed tries)"
+  return 0
 }
 # holder_tend: off: stop a listed holder. On: start one when none is listed.
 
@@ -867,12 +908,13 @@ holder_tend() {
   if listed "${HOLDER}"; then
     # Adopt a holder with no state file (state dir removed by hand): the canary waits a full interval from now.
     if [[ ! -f "${HOLDER_FILE}" ]]; then printf 'started=%s\nimage=unknown\n' "$(now)" >"${HOLDER_FILE}" || true; fi
-    if [[ -e "${HOLDER_FLAP_FILE}" ]]; then
+    # 300 s of uptime ends a run of failed tries: the next failure starts a new count and may page again.
+    if [[ -e "${HOLDER_TRIES_FILE}" || -e "${HOLDER_PAGED_FILE}" ]]; then
       started="$(sed -n 's/^started=//p' "${HOLDER_FILE}" 2>/dev/null)" || started=""
       t="$(now)"
       if [[ "${started}" =~ ^[0-9]+$ ]] && ((t - started >= 300)); then
-        log "holder: ${HOLDER} has run for 300 s; its exits are logged again"
-        "${RM_BIN}" -f "${HOLDER_FLAP_FILE}"
+        log "holder: ${HOLDER} has run for 300 s; failed-try count cleared"
+        "${RM_BIN}" -f "${HOLDER_TRIES_FILE}" "${HOLDER_PAGED_FILE}"
       fi
     fi
     return 0
@@ -881,12 +923,8 @@ holder_tend() {
     started="$(sed -n 's/^started=//p' "${HOLDER_FILE}")" || started=""
     t="$(now)"
     if [[ "${started}" =~ ^[0-9]+$ ]] && ((t - started < 300)); then
-      # container run -d can return 0 and the VM still exit at once: such a loop is logged once, not on every pass.
-      if [[ ! -e "${HOLDER_FLAP_FILE}" ]]; then
-        log "holder: ${HOLDER} exited within 300 s of its start; starting it again on every pass (logged once)"
-        log_none holder-exit
-        : >"${HOLDER_FLAP_FILE}" || log "cannot write ${HOLDER_FLAP_FILE}"
-      fi
+      # container run -d can return 0 and the VM still exit at once: that counts as a failed try.
+      holder_fail holder-exit "${HOLDER} exited within 300 s of its start"
     else
       log "holder: ${HOLDER} is gone (started ${started:-?}); starting it again"
     fi
@@ -1157,6 +1195,7 @@ gw_rebuild() {
 # pass_body: one pass. Returns 1 on a failed self-check, token or slot check (CAUSE set), or when a signal cut it short.
 pass_body() {
   local ok=1
+  HOLDER_FAILED_PASS=0
   local_check || ok=0
   if [[ "${LS_OK}" -eq 1 ]]; then reconcile; fi
   # The LAN guard may be off: stop every VM now, before anything that needs the network or a token.
@@ -1187,6 +1226,8 @@ pass_body() {
   deregister_pending
   # A rebuild in its drain phase starts nothing, and restarts nothing it just stopped.
   if ! gw_step; then return 1; fi
+  # The holder starts before any runner VM; while it is retried under its limit, the runner VMs wait.
+  if holder_hold; then return 0; fi
   running || return 1
   restart_stale_slots
   running || return 1
