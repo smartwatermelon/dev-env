@@ -62,6 +62,8 @@ _nos_conf_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${NOS_HOLDER_MEMORY:=1g}"
 # Failed holder tries in a row before one L-HOLDER page; until then the runner VMs wait, after it they start anyway.
 : "${NOS_HOLDER_START_TRIES:=3}"
+# After a failed move of the holder to a new image, the next try waits this long (the updater checks every 600 s).
+: "${NOS_HOLDER_SWAP_RETRY_S:=600}"
 # Canary: every NOS_CANARY_EVERY_S the holder checks its gateway, DNS and GitHub from inside; 0 turns it off.
 
 # NOS_CANARY_FAIL_PASSES failed checks in a row, each while the host reached GitHub, move jobs to GitHub-hosted runners.

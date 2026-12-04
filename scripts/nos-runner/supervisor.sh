@@ -71,6 +71,8 @@ HOLDER="${HOLDER_A}"
 HOLDER_FILE="${NOS_STATE_DIR}/holder"
 # Set while a spare holder on a new image runs beside the current one: name=, image=, started=.
 HOLDER_SWAP_FILE="${NOS_STATE_DIR}/holder-swap"
+# The image of the last failed swap and when (image=, at=): no new try for it until NOS_HOLDER_SWAP_RETRY_S has passed.
+HOLDER_SWAP_TRIED="${NOS_STATE_DIR}/holder-swap-tried"
 # Failed holder tries in a row (a failed start, or an exit within 300 s of its start); cleared after 300 s of uptime.
 HOLDER_TRIES_FILE="${NOS_STATE_DIR}/holder-tries"
 # Set once the L-HOLDER page for the current run of failed tries was delivered.
@@ -904,11 +906,14 @@ slot_id_left() {
 
 # holder_stop WHY: stop the holder when it is listed. 0 once it is gone.
 holder_stop() {
-  local n rc=0
+  local n rc=0 any=0
   for n in "${HOLDER_A}" "${HOLDER_B}"; do
+    if listed "${n}"; then any=1; fi
     holder_stop_one "${n}" "$1" || rc=1
   done
   [[ "${rc}" -eq 0 ]] || return 1
+  # As before decision 3: with no holder listed, the state stays (holder_tend reads started= to spot an early exit).
+  [[ "${any}" -eq 1 ]] || return 0
   "${RM_BIN}" -f "${HOLDER_FILE}" "${HOLDER_SWAP_FILE}"
 }
 # holder_stop_one NAME WHY: stop one holder VM when it is listed. 0 once it is gone.
@@ -1075,6 +1080,67 @@ holder_tend() {
     "${RM_BIN}" -f "${HOLDER_FILE}"
   fi
   holder_start || true
+}
+
+# holder_swap: on a clean pass, move the holder to NOS_IMAGE with an overlap, so one holder runs at every moment.
+
+# Pass 1 starts a spare under the other name. A later pass checks it (canary): good, the spare becomes the holder and
+
+# the old one stops; bad, the spare stops and the old one stays. Owner decision 2026-12-04; no page for a failed swap.
+holder_swap() {
+  local t cur_img="" sn="" k v ti="" ta="" retry="${NOS_HOLDER_SWAP_RETRY_S}" old rc=0
+  [[ "${NOS_HOLDER}" == 1 && -n "${NOS_IMAGE}" && "${NOS_CANARY_EVERY_S}" =~ ^[1-9][0-9]*$ ]] || return 0
+  listed "${HOLDER}" || return 0
+  # Never while a fault is counted, a give-up stands, a canary proof is pending or the holder is retried.
+  [[ ! -e "${CANARY_MISS_FILE}" && ! -e "${CANARY_REBUILD_FILE}" && ! -e "${CANARY_GAVE_UP}" && ! -e "${GW_GAVE_UP}" ]] || return 0
+  [[ "$(gw_miss_now)" == 0 && "$(holder_tries)" == 0 ]] || return 0
+  t="$(now)"
+  if [[ -f "${HOLDER_SWAP_FILE}" ]]; then
+    sn="$(sed -n 's/^name=//p' "${HOLDER_SWAP_FILE}")" || sn=""
+    # holder_fix ran this pass: the swap file names a listed spare that is not the holder.
+    listed "${sn}" || return 0
+    canary_probe "${sn}"
+    if [[ "${CP_VERDICT}" != ok ]]; then
+      log "holder: spare ${sn} on ${NOS_IMAGE} failed its check (${CP_VERDICT}: gw=${CP_W:--} dns=${CP_D:--} gh=${CP_H:--}); ${HOLDER} kept"
+      holder_stop_one "${sn}" "it failed its check" || true
+      "${RM_BIN}" -f "${HOLDER_SWAP_FILE}"
+      printf 'image=%s\nat=%s\n' "${NOS_IMAGE}" "${t}" >"${HOLDER_SWAP_TRIED}" || log "cannot write ${HOLDER_SWAP_TRIED}"
+      return 0
+    fi
+    old="${HOLDER}"
+    # Name the spare first: a crash before the stop leaves two holders, and holder_fix stops the one not named.
+    holder_set "${sn}" "${NOS_IMAGE}" "$(sed -n 's/^started=//p' "${HOLDER_SWAP_FILE}")"
+    "${RM_BIN}" -f "${HOLDER_SWAP_FILE}" "${HOLDER_SWAP_TRIED}"
+    log "holder: spare ${sn} on ${NOS_IMAGE} passed its check; it is now the holder; stopping ${old}"
+    holder_stop_one "${old}" "replaced by ${sn} on ${NOS_IMAGE}" || true
+    return 0
+  fi
+  cur_img="$(sed -n 's/^image=//p' "${HOLDER_FILE}" 2>/dev/null)" || cur_img=""
+  [[ "${cur_img}" != "${NOS_IMAGE}" ]] || return 0
+  if [[ -f "${HOLDER_SWAP_TRIED}" ]]; then
+    while IFS='=' read -r k v; do
+      case "${k}" in
+        image) ti="${v}" ;;
+        at) ta="${v}" ;;
+        *) ;;
+      esac
+    done <"${HOLDER_SWAP_TRIED}"
+    [[ "${retry}" =~ ^[0-9]+$ ]] || retry=600
+    if [[ "${ti}" == "${NOS_IMAGE}" && "${ta}" =~ ^[0-9]+$ ]] && ((t - ta < retry)); then return 0; fi
+  fi
+  running || return 0
+  sn="$(holder_other "${HOLDER}")"
+  ctr run -d --rm --name "${sn}" -c "${NOS_HOLDER_CPUS}" -m "${NOS_HOLDER_MEMORY}" \
+    --entrypoint /bin/sleep "${NOS_IMAGE}" infinity || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    log "holder: spare ${sn} on ${NOS_IMAGE} did not start (rc ${rc}); ${HOLDER} kept; next try in ${retry} s"
+    printf 'image=%s\nat=%s\n' "${NOS_IMAGE}" "${t}" >"${HOLDER_SWAP_TRIED}" || log "cannot write ${HOLDER_SWAP_TRIED}"
+    # A half-started spare must not stay: holder_fix stops a second holder with no swap file.
+    return 0
+  fi
+  printf 'name=%s\nimage=%s\nstarted=%s\n' "${sn}" "${NOS_IMAGE}" "${t}" >"${HOLDER_SWAP_FILE}" || log "cannot write ${HOLDER_SWAP_FILE}"
+  RUNNING="${RUNNING}"$'\n'"${sn}"
+  log "holder: started spare ${sn} on ${NOS_IMAGE} beside ${HOLDER} (${cur_img:-unknown}); it is checked next pass"
 }
 
 # --- Canary: the holder's own view of the network ---
@@ -1282,6 +1348,7 @@ gw_step() {
     holder_tend
     # 1: the canary ordered a rebuild; nothing starts this pass.
     canary_step || return 1
+    if [[ "${GW_BAD}" -eq 0 ]]; then holder_swap; fi
     return 0
   fi
   if [[ -e "${GW_GAVE_UP}" ]]; then

@@ -80,10 +80,11 @@ case "\$1" in
       if [[ "\${prev}" == --env-file ]]; then envf="\${a}"; fi
       prev="\${a}"
     done
-    # The holder VM has no env file: its runs are logged apart and fail only with STUB_HOLDER_RUN_FAIL.
-    if [[ "\${name}" == nos-net-holder ]]; then
+    # Holder VMs (both names) have no env file: logged apart; STUB_HOLDER_RUN_FAIL fails both, STUB_SPARE_RUN_FAIL the -2.
+    if [[ "\${name}" == nos-net-holder || "\${name}" == nos-net-holder-2 ]]; then
       echo "\$*" >>"\${S}/holder.argv"
       [[ -z "\${STUB_HOLDER_RUN_FAIL:-}" ]] || exit 1
+      [[ "\${name}" != nos-net-holder-2 || -z "\${STUB_SPARE_RUN_FAIL:-}" ]] || exit 1
       [[ ! -f "\${S}/shared" ]] || echo linux >"\${S}/bridge"
       echo "\${name}" >>"\${S}/running"
       echo "\${name}"
@@ -114,6 +115,11 @@ case "\$1" in
     # The canary: STUB_CANARY is its line (default all ok); STUB_CANARY_NONE prints nothing.
     echo "\$2" >>"\${S}/exec.names"
     [[ -z "\${STUB_CANARY_NONE:-}" ]] || exit 1
+    # STUB_CANARY_SPARE is the line for nos-net-holder-2 only (a spare on a new image).
+    if [[ "\$2" == nos-net-holder-2 && -n "\${STUB_CANARY_SPARE:-}" ]]; then
+      echo "\${STUB_CANARY_SPARE}"
+      exit 0
+    fi
     echo "\${STUB_CANARY:-canary gw=ok dns=ok gh=ok}"
     ;;
 esac
@@ -1370,11 +1376,6 @@ end_pid HUP
 check_eq "holder SIGHUP: holder kept" 0 holder_stops
 sup once
 check_eq "holder adopted after a restart: not started again" 1 holder_runs
-reset
-sup once
-NOS_IMAGE=nos-runner:2.338.2-bbbbbbbbbbbb sup once
-check_eq "holder image change: the running holder is not replaced" 1 holder_runs
-check_eq "holder image change: not stopped" 0 holder_stops
 
 echo "-- holder_restarted_when_gone"
 reset
@@ -1449,6 +1450,109 @@ reset
 STUB_HOLDER_RUN_FAIL=1 NOS_HOLDER_START_TRIES=1 sup once
 check_eq "tries 1: page at once" 1 count . "${S}/ntfy.log"
 check_eq "tries 1: runner VMs start" 2 runs
+
+echo "-- holder_image_swap: a spare on the new image runs before the old holder stops"
+NEW=nos-runner:2.338.2-bbbbbbbbbbbb
+NEW2=nos-runner:2.339.0-cccccccccccc
+spare_runs() { count '^run .*--name nos-net-holder-2 ' "${S}/container.argv"; }
+hstate() { sed -n "s/^$1=//p" "${S}/state/holder"; }
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+check_eq "swap: spare started on the new image" 1 count "^run .*--name nos-net-holder-2 .*${NEW} infinity" "${S}/container.argv"
+check "swap: swap in progress" test -e "${S}/state/holder-swap"
+check_eq "swap: old holder not stopped yet" 0 holder_stops
+check_eq "swap: two holders run" 2 count '^nos-net-holder' "${S}/running"
+NOS_IMAGE="${NEW}" sup once
+check "swap: the spare was checked" grep -qx nos-net-holder-2 "${S}/exec.names"
+check "swap: the spare is the holder" test "$(hstate name)" = nos-net-holder-2
+check_eq "swap: on the new image" "${NEW}" hstate image
+check_eq "swap: the old holder stopped" 1 holder_stops
+check "swap: the spare started before the old holder stopped" test "$(grep -n -- '--name nos-net-holder-2 ' "${S}/order.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -nx 'container stop nos-net-holder' "${S}/order.log" | head -n 1 | cut -d: -f1)"
+check_not "swap: done" test -e "${S}/state/holder-swap"
+check_eq "swap: runner VMs untouched" 0 stops
+NOS_IMAGE="${NEW}" sup once
+check "swap: stable afterward" test "$(spare_runs)" -eq 1
+check_eq "swap: no further stop" 1 holder_stops
+NOS_IMAGE="${NEW2}" sup once
+NOS_IMAGE="${NEW2}" sup once
+check_eq "swap back: the first name is the holder again" nos-net-holder hstate name
+check_eq "swap back: on the newer image" "${NEW2}" hstate image
+check_eq "swap back: the -2 holder stopped" 1 count '^stop nos-net-holder-2$' "${S}/container.argv"
+check_eq "swap: no page" 0 count . "${S}/ntfy.log"
+
+echo "-- holder_image_swap_failure_keeps_the_old_holder"
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+STUB_CANARY_SPARE="canary gw=fail dns=fail gh=fail" NOS_IMAGE="${NEW}" sup once
+check_eq "swap fails: the spare stopped" 1 count '^stop nos-net-holder-2$' "${S}/container.argv"
+check_eq "swap fails: the old holder kept" 0 holder_stops
+check "swap fails: the old holder still listed" grep -qx nos-net-holder "${S}/running"
+check_not "swap fails: the old holder keeps its name" grep -qx 'name=nos-net-holder-2' "${S}/state/holder"
+check "swap fails: logged" grep -q 'spare nos-net-holder-2 on .* failed its check (fault' "${S}/sup.err"
+check_not "swap fails: not a canary fault of the holder" test -e "${S}/state/canary-miss"
+check_eq "swap fails: no page" 0 count . "${S}/ntfy.log"
+NOS_IMAGE="${NEW}" sup once
+check_eq "swap fails: no new try before the retry time" 1 spare_runs
+NOS_IMAGE="${NEW}" NOS_HOLDER_SWAP_RETRY_S=0 sup once
+check_eq "swap fails: tried again at the next check" 2 spare_runs
+reset
+sup once
+STUB_SPARE_RUN_FAIL=1 NOS_IMAGE="${NEW}" sup once
+check "spare does not start: logged" grep -q 'spare nos-net-holder-2 on .* did not start (rc 1); nos-net-holder kept' "${S}/sup.err"
+check "spare does not start: old holder still listed" grep -qx nos-net-holder "${S}/running"
+check_not "spare does not start: no swap in progress" test -e "${S}/state/holder-swap"
+
+echo "-- holder_image_swap_cut_short: each crash point leaves a state the next pass settles"
+# The old holder exits during the overlap: the spare becomes the holder, and no new holder starts.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+holder_gone
+NOS_IMAGE="${NEW}" sup once
+check_eq "old gone: the spare is the holder" nos-net-holder-2 hstate name
+check_eq "old gone: no holder start" 1 holder_runs
+check_not "old gone: swap file cleared" test -e "${S}/state/holder-swap"
+# Crash after the spare was named the holder, before the old one stopped: the next pass stops the old one.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+printf 'started=%s\nimage=%s\nname=nos-net-holder-2\n' "$(date +%s)" "${NEW}" >"${S}/state/holder"
+NOS_IMAGE="${NEW}" sup once
+check_eq "named, not stopped: the old holder stopped" 1 holder_stops
+check "named, not stopped: the spare runs" grep -qx nos-net-holder-2 "${S}/running"
+check_not "named, not stopped: swap file cleared" test -e "${S}/state/holder-swap"
+# The spare is gone with the swap file left: the swap is dropped and the old holder stays.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+grep -vx nos-net-holder-2 "${S}/running" >"${S}/running.tmp" || true
+cat "${S}/running.tmp" >"${S}/running"
+sup once
+check "spare gone: logged" grep -q 'spare nos-net-holder-2 is gone; image swap dropped, nos-net-holder kept' "${S}/sup.err"
+check "spare gone: old holder kept" grep -qx nos-net-holder "${S}/running"
+check_eq "spare gone: nothing stopped" 0 holder_stops
+# Two holders and no swap file (state lost): the one the state does not name stops.
+reset
+sup once
+echo nos-net-holder-2 >>"${S}/running"
+sup once
+check_eq "two holders, no swap: the unnamed one stopped" 1 count '^stop nos-net-holder-2$' "${S}/container.argv"
+check_eq "two holders, no swap: the named one kept" 0 holder_stops
+# A fault during the overlap: no swap step, both run; the rebuild stops both and drops the swap.
+reset
+sup once
+NOS_IMAGE="${NEW}" sup once
+NOS_IMAGE="${NEW}" nogw
+check "fault in overlap: swap kept" test -e "${S}/state/holder-swap"
+check_eq "fault in overlap: neither holder stopped" 0 count '^stop nos-net-holder' "${S}/container.argv"
+check_not "fault in overlap: the spare not checked" grep -qx nos-net-holder-2 "${S}/exec.names"
+NOS_IMAGE="${NEW}" nogw
+NOS_IMAGE="${NEW}" nogw
+check_eq "fault in overlap: rebuild ordered" drain req phase
+check_eq "fault in overlap: both holders stopped" 2 count '^stop nos-net-holder' "${S}/container.argv"
+check_not "fault in overlap: swap dropped" test -e "${S}/state/holder-swap"
 
 echo "-- holder_switch_off"
 reset
