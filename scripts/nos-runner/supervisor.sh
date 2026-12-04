@@ -26,6 +26,8 @@ SLEEP_BIN="${SLEEP_BIN:-sleep}"
 IFCONFIG_BIN="${IFCONFIG_BIN:-/sbin/ifconfig}"
 # Read only: is a `tart run` (the macOS runner's VM) still alive? Exit 0 yes, 1 no, else unknown.
 PGREP_BIN="${PGREP_BIN:-/usr/bin/pgrep}"
+# Stops only the macOS runner's own VM (mimolette-macos-*), and only when its supervisor gave no answer (decision 7).
+TART_BIN="${TART_BIN:-$(_default_bin tart)}"
 # The only job the supervisor ever reloads. Its own label is never passed to launchctl.
 UPD_LABEL="com.nightowlstudio.nos-runner-update"
 
@@ -72,6 +74,11 @@ CANARY_FILE="${NOS_STATE_DIR}/canary"
 CANARY_MISS_FILE="${NOS_STATE_DIR}/canary-miss"
 GW_TRIES_FILE="${NOS_STATE_DIR}/gw-attempts"
 GW_GAVE_UP="${NOS_STATE_DIR}/gw-gave-up"
+# The request id whose macOS runner VM this supervisor stopped: one stop per request, so it never loops.
+MAC_STOPPED_FILE="${NOS_STATE_DIR}/gw-mac-stopped"
+# The request id the L-FOREIGN page went out for: one page per request.
+FOREIGN_PAGED_FILE="${NOS_STATE_DIR}/gw-foreign-paged"
+PEER_FOREIGN=0
 # Set when a canary fault ordered a rebuild; passes stay bad (cause gw-repair) until a good canary check proves the fix.
 CANARY_REBUILD_FILE="${NOS_STATE_DIR}/canary-rebuild"
 # Set when a canary fault found no rebuild try left; cleared by a good canary check.
@@ -759,18 +766,21 @@ gw_miss_now() {
   awk -v t="${t}" -v w="${w}" '/^[0-9]+$/ && t - $1 < w { n++ } END { print n + 0 }' "${GW_MISS_FILE}"
 }
 
-# peer_released: positive proof that the macOS runner holds no VM network. Both must be true:
+# peer_released: proof that the macOS runner holds no VM network. Sets PEER_WHY, or PEER_WAIT (and PEER_FOREIGN).
 
-# 1. Its supervisor answered "released" to this request in the last 120 s (written only while no VM of its runs).
+# 1. Its supervisor answered "released" to this request in the last 120 s, or "stopped" (written as it exits).
 
-#    Or it answered "stopped" (written as it exits, after its VM is gone; it writes "running" when it starts).
+# 2. No `tart run` process is left (pgrep). A pgrep error is "not proven". Any tart run that is not a runner VM blocks.
 
-# 2. No `tart run` process is left (pgrep). A pgrep error is "not proven".
+# A missing macOS gateway is NOT proof: on 2026-12-03 it vanished while the macOS VM ran on.
 
-# A missing macOS gateway is NOT proof: on 2026-12-03 it vanished while the macOS VM ran on. Sets PEER_WHY or PEER_WAIT.
+# Owner decision 2026-12-04: no answer NOS_PEER_ANSWER_S after the drain began, and only runner VMs: stop them, once.
+
+# No answer and no tart run at all: the macOS supervisor is down or runs older code; the rebuild goes on.
 peer_released() {
-  local k v req="" st="" beat="" prc=0 t
+  local k v req="" st="" beat="" prc=0 t out="" line name runners="" foreign="" answered=0 wait_s="${NOS_PEER_ANSWER_S}"
   t="$(now)"
+  PEER_FOREIGN=0
   if [[ -z "${NOS_PEER_GW}" ]]; then
     PEER_WHY="no macOS runner is set (NOS_PEER_GW is empty)"
     return 0
@@ -787,28 +797,77 @@ peer_released() {
   fi
   if [[ "${st}" == stopped ]]; then
     PEER_WHY="the macOS supervisor answered stopped"
+    answered=1
   elif [[ "${req}" == "${REQ_ID}" && "${st}" == released && "${beat}" =~ ^[0-9]+$ ]] && ((t - beat < 120)); then
     PEER_WHY="the macOS runner answered released"
-  else
+    answered=1
+  fi
+  # Unproven live: BSD pgrep -lf prints "PID ARGS..." and matches this extended regex against the full argument list.
+  out="$("${PGREP_BIN}" -lf '(^|/)tart run( |$)' 2>/dev/null)" || prc=$?
+  if [[ "${prc}" -ne 0 && "${prc}" -ne 1 ]]; then
+    PEER_WAIT="pgrep failed (exit ${prc}), so no macOS VM is not proven; waiting"
+    return 1
+  fi
+  if [[ "${prc}" -eq 0 ]]; then
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] || continue
+      name="${line##* }"
+      # The macOS runner names its VMs mimolette-macos-EPOCH and boots them as the last argument of tart run.
+      if [[ "${name}" =~ ^mimolette-macos-[0-9]+$ ]]; then runners="${runners} ${name}"; else foreign="${line#* }"; fi
+    done <<<"${out}"
+    # pgrep found a process but printed nothing usable: not proven either way.
+    if [[ -z "${runners}" && -z "${foreign}" ]]; then foreign="unreadable pgrep output"; fi
+  fi
+  # Decision 8: never stopped; it blocks the rebuild until it ends.
+  if [[ -n "${foreign}" ]]; then
+    PEER_FOREIGN=1
+    PEER_WAIT="another macOS VM is running (${foreign}); it is not the runner's, so it is not stopped; waiting for it to end"
+    return 1
+  fi
+  if [[ "${answered}" -eq 1 ]]; then
+    if [[ -z "${runners}" ]]; then
+      PEER_WHY="${PEER_WHY} and no tart run process is left"
+      return 0
+    fi
+    PEER_WAIT="${PEER_WHY}, but a tart run process is still alive; waiting"
+    return 1
+  fi
+  [[ "${wait_s}" =~ ^[1-9][0-9]*$ ]] || wait_s=120
+  if [[ ! "${REQ_AT}" =~ ^[0-9]+$ ]] || ((t - REQ_AT < wait_s)); then
     PEER_WAIT="waiting for the macOS runner to end its VM and answer released (it may be running a job)"
     return 1
   fi
-  # Unproven live: BSD pgrep -f matches this extended regex against the full argument list.
-  "${PGREP_BIN}" -f '(^|/)tart run( |$)' >/dev/null 2>&1 || prc=$?
-  case "${prc}" in
-    0)
-      PEER_WAIT="${PEER_WHY}, but a tart run process is still alive; waiting"
-      return 1
-      ;;
-    1)
-      PEER_WHY="${PEER_WHY} and no tart run process is left"
-      return 0
-      ;;
-    *)
-      PEER_WAIT="${PEER_WHY}, but pgrep failed (exit ${prc}), so no macOS VM is not proven; waiting"
-      return 1
-      ;;
-  esac
+  if [[ -z "${runners}" ]]; then
+    PEER_WHY="the macOS supervisor gave no answer in ${wait_s} s and no tart run process is left (it is down or runs older code)"
+    return 0
+  fi
+  if [[ "$(cat "${MAC_STOPPED_FILE}" 2>/dev/null)" == "${REQ_ID}" ]]; then
+    # One stop per request: a VM that came back is not stopped again (a capped macOS hold, or a restart loop).
+    PEER_WAIT="the macOS runner VM (${runners# }) runs again after this supervisor stopped it once for this request; waiting"
+    return 1
+  fi
+  printf '%s\n' "${REQ_ID}" >"${MAC_STOPPED_FILE}" || log "cannot write ${MAC_STOPPED_FILE}"
+  for name in ${runners}; do
+    log "ordered rebuild ${REQ_ID}: the macOS supervisor gave no answer in ${wait_s} s; stopping the macOS runner VM ${name} (a job on it is lost)"
+    bounded 60 "${TART_BIN}" stop "${name}" || log "tart stop ${name} failed"
+  done
+  prc=0
+  "${PGREP_BIN}" -lf '(^|/)tart run( |$)' >/dev/null 2>&1 || prc=$?
+  if [[ "${prc}" -eq 1 ]]; then
+    PEER_WHY="the macOS supervisor gave no answer in ${wait_s} s, this supervisor stopped the macOS runner VM (${runners# }), and no tart run process is left"
+    return 0
+  fi
+  PEER_WAIT="stopped the macOS runner VM (${runners# }), but a tart run process is still alive (pgrep exit ${prc}); waiting"
+  return 1
+}
+# foreign_alert: a foreign tart run blocks the rebuild. Jobs go to GitHub-hosted runners; one L-FOREIGN page per request.
+foreign_alert() {
+  set_ubuntu "another macOS VM blocks the ordered rebuild" || true
+  [[ "$(cat "${FOREIGN_PAGED_FILE}" 2>/dev/null)" != "${REQ_ID}" ]] || return 0
+  # Text approved 2026-12-04.
+  notify 4 L-FOREIGN "NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners." \
+    "https://github.com/smartwatermelon/dev-env/blob/main/docs/runbooks/nos-runner.md#13-the-job-vms-have-no-gateway"
+  if [[ "${NOTIFY_OK}" -eq 1 ]]; then printf '%s\n' "${REQ_ID}" >"${FOREIGN_PAGED_FILE}" || log "cannot write ${FOREIGN_PAGED_FILE}"; fi
 }
 # slot_id_left: true (and prints the slot) while a slot still has a runner id to deregister. A start would skip it.
 slot_id_left() {
@@ -1041,6 +1100,11 @@ canary_step() {
     if [[ -e "${CANARY_REBUILD_FILE}" ]]; then
       GW_BAD=1
       CAUSE=gw-repair
+      last="$(sed -n 's/^at=//p' "${CANARY_REBUILD_FILE}" 2>/dev/null)" || last=""
+      # Unproven for NOS_PAGE_AFTER_S (no check ran or answered): cause canary, so L-CANARY can still go out.
+      prev="${NOS_PAGE_AFTER_S}"
+      [[ "${prev}" =~ ^[0-9]+$ ]] || prev=3600
+      if [[ ! "${last}" =~ ^[0-9]+$ ]] || ((t - last >= prev)); then CAUSE=canary; fi
     fi
     return 0
   fi
@@ -1063,7 +1127,7 @@ canary_step() {
   CAUSE=gw-repair
   # The new holder must fail NOS_CANARY_FAIL_PASSES checks again before the next rebuild.
   "${RM_BIN}" -f "${CANARY_MISS_FILE}"
-  : >"${CANARY_REBUILD_FILE}" || log "cannot write ${CANARY_REBUILD_FILE}"
+  printf 'at=%s\n' "${t}" >"${CANARY_REBUILD_FILE}" || log "cannot write ${CANARY_REBUILD_FILE}"
   gw_order "${tries}" "the holder VM cannot reach GitHub while MIMOLETTE can (${miss} canary checks)"
   return 1
 }
@@ -1198,6 +1262,7 @@ gw_rebuild() {
         return 1
       fi
       if ! peer_released; then
+        if [[ "${PEER_FOREIGN}" -eq 1 ]]; then foreign_alert; fi
         gw_wait_log "ordered rebuild ${REQ_ID}: ${PEER_WAIT}"
         return 1
       fi

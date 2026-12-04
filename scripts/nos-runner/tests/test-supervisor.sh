@@ -5,7 +5,7 @@ unset CDPATH
 unset BASH_ENV GH_TOKEN NOS_TOKEN GITHUB_API_URL NOS_IMAGE NOS_API_STATUS_FILE
 unset NOS_ORG NOS_SLOTS NOS_CPUS NOS_MEMORY NOS_LABEL NOS_MIN_FREE_GB NTFY_BASE JQ_BIN NOS_CONTAINER_TIMEOUT
 unset NOS_PAGE_AFTER_S NOS_RELOAD_WAIT_S IFCONFIG_BIN NOS_NET_DIR NOS_GW NOS_PEER_GW NOS_GW_MISS_PASSES NOS_GW_REPAIR_MAX
-unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN NOS_HOLDER NOS_HOLDER_CPUS
+unset NOS_GW_REPAIR_WINDOW_S NOS_GW_DRAIN_MAX_S NOS_GW_UP_S NOS_GW_MISS_WINDOW_S PGREP_BIN TART_BIN NOS_PEER_ANSWER_S NOS_HOLDER NOS_HOLDER_CPUS
 unset NOS_HOLDER_MEMORY NOS_CANARY_EVERY_S NOS_CANARY_TIMEOUT_S NOS_CANARY_FAIL_PASSES
 
 HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -287,11 +287,29 @@ if [[ -n "\${STUB_PEER_GW:-}" ]]; then
   printf 'bridge101: flags=8a63<UP> mtu 1500\\n\\tinet 192.168.65.1 netmask 0xffffff00 broadcast 192.168.65.255\\n'
 fi
 STUB
-# pgrep stub: STUB_PGREP is its exit (default 1: no tart run process); logs the pattern.
+# pgrep stub: STUB_PGREP forces its exit (0 prints one runner VM line); else it lists ${S}/tart-procs (exit 1 when empty).
 cat >"${BIN}/pgrep" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"${S}/pgrep.argv"
-exit "\${STUB_PGREP:-1}"
+if [[ -n "\${STUB_PGREP:-}" ]]; then
+  [[ "\${STUB_PGREP}" != 0 ]] || echo "21862 /opt/homebrew/bin/tart run --no-graphics mimolette-macos-1700000000"
+  exit "\${STUB_PGREP}"
+fi
+if [[ -s "${S}/tart-procs" ]]; then
+  cat "${S}/tart-procs"
+  exit 0
+fi
+exit 1
+STUB
+# tart stub: logs its arguments; "stop NAME" removes NAME's line from tart-procs unless STUB_TART_STOP_FAIL is set.
+cat >"${BIN}/tart" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"${S}/tart.argv"
+if [[ "\$1" == stop && -z "\${STUB_TART_STOP_FAIL:-}" && -f "${S}/tart-procs" ]]; then
+  grep -v " \$2\\\$" "${S}/tart-procs" >"${S}/tart-procs.tmp" || true
+  cat "${S}/tart-procs.tmp" >"${S}/tart-procs"
+fi
+exit 0
 STUB
 chmod +x "${BIN}"/*
 
@@ -300,7 +318,7 @@ export CONTAINER_BIN="${BIN}/container" CURL_BIN="${BIN}/curl" DF_BIN="${BIN}/df
 export SECURITY_BIN="${BIN}/security" OPENSSL_BIN="${BIN}/openssl" LAUNCHCTL_BIN="${BIN}/launchctl" SLEEP_BIN="${BIN}/sleep-stub"
 export NOS_STATE_DIR="${S}/state" NOS_PF_OK_FILE="${S}/pf.ok" NOS_DISK_PATH="${S}" NTFY_TOPIC=stubtopic
 export NOS_INTERVAL=60
-export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net" PGREP_BIN="${BIN}/pgrep"
+export IFCONFIG_BIN="${BIN}/ifconfig" NOS_NET_DIR="${S}/net" PGREP_BIN="${BIN}/pgrep" TART_BIN="${BIN}/tart"
 
 # reset [VAR_VALUE]: fresh state; pf ok file fresh; the org variable set (default mimolette).
 reset() {
@@ -1498,7 +1516,7 @@ nogw STUB_PEER_GW=1
 check_eq "order: phase start after the answer and no tart run process" start req phase
 check_eq "order: the holder starts first" nos-net-holder first_run_name
 check_eq "order: then the two runners, in that pass" 2 runs
-check "order: pgrep looked for tart run" grep -qF -- '-f (^|/)tart run( |$)' "${S}/pgrep.argv"
+check "order: pgrep looked for tart run" grep -qF -- '-lf (^|/)tart run( |$)' "${S}/pgrep.argv"
 check "order: logged" grep -q 'the macOS runner answered released and no tart run process is left; starting the Linux VMs first' "${S}/sup.err"
 nogw STUB_PEER_GW=1
 check "order: request kept while the gateway is not back" test -e "${REQ}"
@@ -1554,6 +1572,82 @@ reset
 drain_req
 nogw NOS_PEER_GW=''
 check_eq "no macOS runner configured: start" start req phase
+
+echo "-- silent_macos_supervisor: no answer in 120 s and only the runner's VM -> stop it once, then rebuild"
+MACVM="21862 /opt/homebrew/bin/tart run --no-graphics mimolette-macos-1700000000"
+FOREIGNVM="31337 /opt/homebrew/bin/tart run my-dev-vm"
+reset
+drain_req 60
+echo "${MACVM}" >"${S}/tart-procs"
+nogw
+check_eq "silent: under 120 s, still drain" drain req phase
+check_not "silent: under 120 s, nothing stopped" test -e "${S}/tart.argv"
+drain_req 130
+: >"${S}/container.argv"
+nogw
+check_eq "silent: the runner VM stopped by name" "stop mimolette-macos-1700000000" cat "${S}/tart.argv"
+check "silent: the stop logged" grep -q 'gave no answer in 120 s; stopping the macOS runner VM mimolette-macos-1700000000 (a job on it is lost)' "${S}/sup.err"
+check_eq "silent: then phase start" start req phase
+check_eq "silent: the holder starts first" nos-net-holder first_run_name
+check "silent: why logged" grep -q 'this supervisor stopped the macOS runner VM (mimolette-macos-1700000000), and no tart run process is left' "${S}/sup.err"
+# A VM that does not go away, or comes back: never stopped twice for one request.
+reset
+drain_req 130
+echo "${MACVM}" >"${S}/tart-procs"
+STUB_TART_STOP_FAIL=1 nogw
+check_eq "silent, VM stays: still drain" drain req phase
+check "silent, VM stays: wait logged" grep -q 'but a tart run process is still alive (pgrep exit 0); waiting' "${S}/sup.err"
+STUB_TART_STOP_FAIL=1 nogw
+STUB_TART_STOP_FAIL=1 nogw
+check_eq "silent, VM stays: one stop per request" 1 count . "${S}/tart.argv"
+check "silent, VM stays: the second wait logged" grep -q 'runs again after this supervisor stopped it once for this request' "${S}/sup.err"
+check_eq "silent, VM stays: no Linux start" 0 holder_runs
+# No answer and no tart run at all: an old or stopped macOS supervisor does not hold the rebuild (either install order).
+reset
+drain_req 130
+nogw
+check_eq "no answer, no VM: start" start req phase
+check "no answer, no VM: logged" grep -q 'gave no answer in 120 s and no tart run process is left (it is down or runs older code)' "${S}/sup.err"
+check_not "no answer, no VM: nothing stopped" test -e "${S}/tart.argv"
+# An answer with a runner VM still alive is the old wait: nothing is stopped.
+reset
+drain_req 600
+echo "${MACVM}" >"${S}/tart-procs"
+ack_released
+nogw
+check_eq "answered, VM alive: still drain" drain req phase
+check_not "answered, VM alive: nothing stopped" test -e "${S}/tart.argv"
+
+echo "-- foreign_tart_vm: blocks the rebuild, is never stopped, one L-FOREIGN page per request"
+reset
+sup once
+drain_req 600
+printf '%s\n%s\n' "${FOREIGNVM}" "${MACVM}" >"${S}/tart-procs"
+nogw
+nogw
+check_eq "foreign: still drain" drain req phase
+check_not "foreign: no VM stopped, not even the runner's" test -e "${S}/tart.argv"
+check "foreign: wait logged" grep -q "another macOS VM is running (/opt/homebrew/bin/tart run my-dev-vm); it is not the runner's" "${S}/sup.err"
+check_eq "foreign: jobs moved to GitHub-hosted runners" ubuntu-latest cat "${S}/var.value"
+check_eq "foreign: one page over two passes" 1 count . "${S}/ntfy.log"
+check "foreign: L-FOREIGN text (approved)" grep -qx 'NOS Linux: rebuild blocked by another macOS VM. Jobs on GitHub runners.' "${S}/ntfy.msg"
+check_eq "foreign: link" "${GL}" cat "${S}/ntfy.click"
+check "foreign: ALERT log line" grep -q 'supervisor: ALERT class=page pool=nos kind=L-FOREIGN$' "${S}/sup.err"
+echo "${MACVM}" >"${S}/tart-procs"
+ack_released
+nogw
+check_eq "foreign gone: still waits for the runner VM the macOS side answered for" drain req phase
+: >"${S}/tart-procs"
+nogw
+check_eq "foreign gone: the rebuild goes on by itself" start req phase
+check_eq "foreign gone: still one page" 1 count . "${S}/ntfy.log"
+# A new request is a new fault: it may page again.
+printf 'id=1700000500\nphase=drain\nat=%s\nbeat=1\n' "$(($(date +%s) - 600))" >"${REQ}"
+echo "${FOREIGNVM}" >"${S}/tart-procs"
+# The first pass stops the Linux VMs of the last start; the second reaches the macOS check.
+nogw
+nogw
+check_eq "foreign, new request: a second page" 2 count . "${S}/ntfy.log"
 
 echo "-- ordered_rebuild_waits_for_deregistration: a runner GitHub will not delete blocks the start"
 reset
@@ -1871,6 +1965,14 @@ check_not "canary rebuild fixed it: incident ended" test -e "${S}/state/incident
 check_eq "canary rebuild fixed it: no page at all" 0 count . "${S}/ntfy.log"
 # As for every cause, the supervisor never writes mimolette back; the watchdog does after healthy checks (runbook section 6).
 check_eq "canary rebuild fixed it: NOS_RUNNER left for the watchdog" ubuntu-latest cat "${S}/var.value"
+# A canary rebuild that no check proves within NOS_PAGE_AFTER_S turns into cause canary, so it can still page.
+reset
+sup once
+canary_fail 3
+finish_rebuild
+printf 'at=%s\n' "$(($(date +%s) - 3700))" >"${S}/state/canary-rebuild"
+STUB_CANARY_NONE=1 sup once || true
+check "canary rebuild unproven for an hour: cause canary" grep -qx 'cause=canary' "${S}/state/incident"
 
 echo "-- canary_rebuild_does_not_fix: second rebuild, then give up and page L-CANARY"
 reset
