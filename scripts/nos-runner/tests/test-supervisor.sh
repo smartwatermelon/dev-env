@@ -1583,6 +1583,12 @@ NOS_SLOTS=0 sup once
 STUB_VM_IP=10.0.5.2/24 NOS_SLOTS=0 sup once || true
 check "holder off the subnet: is a network fault" grep -q 'VM nos-net-holder 10.0.5.2/24 is outside 192.168.64.0/24' "${S}/sup.err"
 check_eq "holder off the subnet: stopped" 1 holder_stops
+# A spare holder (the other name, during an image move) is checked too.
+reset
+mkdir -p "${S}"
+echo nos-net-holder-2 >"${S}/running"
+STUB_VM_IP=10.0.5.2/24 NOS_SLOTS=0 sup once || true
+check "spare holder off the subnet: is a network fault" grep -q 'VM nos-net-holder-2 10.0.5.2/24 is outside 192.168.64.0/24' "${S}/sup.err"
 
 echo "-- gateway_missing_detected: VMs listed and no gateway on NOS_GW_MISS_PASSES fault passes -> rebuild request"
 reset

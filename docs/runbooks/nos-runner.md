@@ -637,7 +637,10 @@ On MIMOLETTE, in a GUI login session:
    launchctl bootout "gui/$(id -u)/com.smartwatermelon.swm-macos-runner"
    launchctl bootout "gui/$(id -u)/com.nightowlstudio.nos-runner"
    container stop nos-net-holder
+   container stop nos-net-holder-2
    ```
+
+   The holder runs under one of the two names (two during an image move), so one of these may say it does not exist.
 
 4. Check that nothing is left. Each command prints nothing when all are gone (it can take a few seconds):
 
@@ -665,6 +668,6 @@ On MIMOLETTE, in a GUI login session:
 7. Release both holds (section 6 here, and section 6 of `docs/runbooks/swm-macos-runner.md`).
 
 The 2026-12-03 runs used `launchctl bootout`, `bootstrap` and `kickstart -k` on these two jobs; the command lines
-above are built from the labels in this runbook, not copied from those runs. The `container stop nos-net-holder` and
-`pgrep` lines are new with the holder and have not yet been run on MIMOLETTE. To let the automatic rebuild try again
+above are built from the labels in this runbook, not copied from those runs. The `container stop nos-net-holder` lines and the
+`pgrep` line are new with the holder and have not yet been run on MIMOLETTE. To let the automatic rebuild try again
 before 24 hours pass, delete `~/.local/state/nos-runner/gw-attempts`.

@@ -235,13 +235,13 @@ pf_ok_fresh() {
   [[ -n "${hit}" ]]
 }
 
-# bad_vm_ip: print "NAME IP" for the first mimolette-* or holder VM whose IPv4 (IP column) is outside 192.168.64.0/24.
+# bad_vm_ip: print "NAME IP" for the first mimolette-* or holder VM (either name) whose IPv4 is outside 192.168.64.0/24.
 
 # Verified IP form: 192.168.64.3/24. A row with no IPv4 there (no IP yet) is logged, not a failure. No IP column fails.
 bad_vm_ip() {
-  printf '%s\n' "${RUNNING}" | awk -v h="${HOLDER}" '
+  printf '%s\n' "${RUNNING}" | awk -v a="${HOLDER_A}" -v b="${HOLDER_B}" '
     NR == 1 { for (i = 1; i <= NF; i++) if ($i == "IP") c = i; if (!c) { print "header no-IP-column"; exit } next }
-    $1 !~ /^mimolette-/ && $1 != h { next }
+    $1 !~ /^mimolette-/ && $1 != a && $1 != b { next }
     $c !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { print $1 > "/dev/stderr"; next }
     $c !~ /^192\.168\.64\.[0-9]+(\/[0-9]+)?$/ { print $1 " " $c; exit }' 2>"${CTR_OUT}.noip"
   local noip=""
