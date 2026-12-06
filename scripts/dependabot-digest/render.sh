@@ -103,6 +103,7 @@ else
       def act: {
         "main-red": "Fix the default branch first; it is red on the same checks.",
         "red-check": "Fix the bump: a check fails on this PR.",
+        "base-unverified": "Not shown to be the bump: the base branch has no recent result for the failing check. Re-run it on the base branch, then on this PR.",
         "timeout": "Re-run, or look at slow checks.",
         "no-checks": "Add a required check such as standards-check.",
         "no-sanity-check": "Name a sanity check (tests or build) in the auto-merge caller.",
@@ -147,11 +148,17 @@ else
     jq -r '
       # The one fact that explains this row. Naming the specific check beats a
       # generic status: "build" sends someone to a file, "UNSTABLE" does not.
+      # dev-env#331: failures the base branch has no recent result for.
+      def unverified:
+        if ((.unverifiedFailures // []) | length) > 0
+          then " — not re-checked on the base branch: " + (.unverifiedFailures | join(", "))
+          else "" end;
       def reason:
         if .bucket == "checks-unreadable" then
           "CHECK DATA INCOMPLETE: " + (.unreadableChecks | tostring)
           + " check(s) unreadable — treat nothing here as green"
         elif .bucket == "needs-work" then "required check failed: " + (.blockingFailures | join(", "))
+          + unverified
         elif .bucket == "hook-blocked" then (.hookBlockers | join("; "))
         elif .bucket == "advisory-red" then
           (if (.ownFailures | length) > 0
@@ -161,6 +168,7 @@ else
              then (if (.ownFailures | length) > 0 then " — plus " else "" end)
                + "inherited from a red base branch: " + (.inheritedFailures | join(", "))
              else "" end)
+          + unverified
           + (if .baseRedKnown then "" else " (base branch state unreadable, so attribution is unverified)" end)
         elif .bucket == "waiting-on-ci" then "required checks still running"
         elif .bucket == "update-branch" then "behind its base branch"
@@ -175,7 +183,7 @@ else
 
   render_bucket checks-unreadable "Check results could not be read" \
     "The token could not read these PRs' check results, so their status is unknown — not green. GitHub returns the rollup with the right count and nulls the checks it will not show, which reads as \"nothing failing\" unless caught. A fine-grained token cannot be granted Checks: read at all (github.com/orgs/community/discussions/129512). Do not merge on the strength of this section."
-  render_bucket ready-to-merge "Ready for a merge-lock" \
+  render_bucket ready-to-merge "Ready to merge" \
     "Every required check passed and the pre-merge hook has no mechanical objection. The hook still runs its AI review on merge, which can block on content — this list means nothing stands in the way yet, not that the merge will succeed."
   render_bucket update-branch "Needs a branch update" \
     "Mergeable, but behind the base branch. Comment \`@dependabot rebase\` on each."
@@ -192,26 +200,6 @@ else
   render_bucket held "Held" \
     "Parked by a label or still a draft. Listed for completeness."
 
-  # Paste-ready authorization lines. Merge-locks are human-only by design, so
-  # the digest gets the reader as close to the command as it can without
-  # running it. Only ready-to-merge PRs appear: offering a lock line for a PR
-  # with failing builds would be the digest arguing for a bad merge.
-  locks="$(jq -sr '
-    [.[] | select(.bucket == "ready-to-merge")]
-    | group_by(.repo)
-    | .[]
-    | "merge-lock authorize " + (.[0].repo) + "#" + ([.[].number] | map(tostring) | join(",")) + " \"ok\""
-  ' <<<"${input}")"
-  if [[ -n "${locks}" ]]; then
-    echo "## Authorize"
-    echo
-    echo "Run locally; each lock lasts 30 minutes."
-    echo
-    echo '```bash'
-    echo "${locks}"
-    echo '```'
-    echo
-  fi
 fi
 
 # dev-env#179. Keep three outcomes apart: warnings, clean, not checked.

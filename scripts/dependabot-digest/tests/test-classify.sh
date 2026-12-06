@@ -252,6 +252,64 @@ else
   _pass "a non-numeric DIGEST_STALE_HOURS is refused"
 fi
 
+# dev-env#331: a pass on the base branch proves nothing when it is older than
+# the PR's failure (an audit check turns red when an advisory is published), or
+# when the base never ran the check. Built from the o/baseunknown record: one
+# failing non-required check, "build", at 2026-09-01T06:00Z.
+base331="${WORK}/base331.ndjson"
+tmpl() {
+  jq -c --arg repo "$1" --argjson red "$2" --argjson checks "$3" --argjson labels "$4" '
+    select(.repo == "o/baseunknown")
+    | .repo = $repo | .baseRed = $red | .labels += $labels
+    | (if $checks == "omit" then del(.baseChecks) else .baseChecks = $checks end)
+    | .checks |= map(.at = "2026-09-01T06:00:00Z")' "${FIX}/synthetic.ndjson"
+}
+{
+  tmpl o/stalebase '[]' '{"build":{"conclusion":"SUCCESS","at":"2026-08-20T00:00:00Z"}}' '[]'
+  tmpl o/nobase '[]' '{}' '[]'
+  tmpl o/freshbase '[]' '{"build":{"conclusion":"SUCCESS","at":"2026-09-01T03:00:00Z"}}' '[]'
+  tmpl o/gatestale '[]' '{"build":{"conclusion":"SUCCESS","at":"2026-08-20T00:00:00Z"}}' \
+    '["dependabot-blocked","dependabot-blocked:red-check"]'
+  tmpl o/gatefresh '[]' '{"build":{"conclusion":"SUCCESS","at":"2026-09-01T03:00:00Z"}}' \
+    '["dependabot-blocked","dependabot-blocked:red-check"]'
+  tmpl o/oldrecord '[]' '"omit"' '[]'
+  tmpl o/daybase '[]' '{"build":{"conclusion":"SUCCESS","at":"2026-08-31T08:00:00Z"}}' '[]'
+} >"${base331}"
+# Mixed: one failure inherited, one unverified. The base is red, so fix it first.
+jq -c 'select(.repo == "o/inherited") | .repo = "o/mixed"
+  | .checks += [{"name":"build","conclusion":"FAILURE","status":"COMPLETED","required":false,"at":"2026-09-01T06:00:00Z"}]
+  | .baseChecks = {"audit-gate":{"conclusion":"FAILURE","at":"2026-09-01T00:00:00Z"}}' \
+  "${FIX}/synthetic.ndjson" >>"${base331}"
+bout="${WORK}/base331.out"
+if ! bash "${CLASSIFY}" <"${base331}" >"${bout}" 2>"${WORK}/base331.err"; then
+  _fail "classify.sh exited non-zero on the dev-env#331 records"
+fi
+expect_nm o/stalebase "true base-unverified" "a base pass 12 days older than the failure proves nothing" "${bout}"
+expect_nm o/nobase "true base-unverified" "a check the base never ran is not green there" "${bout}"
+expect_nm o/freshbase "true red-check" "a base pass 3 hours before the failure makes it the PR's own" "${bout}"
+expect_nm o/gatestale "true base-unverified" "the gate's red-check label does not override an unverified base" "${bout}"
+expect_nm o/gatefresh "true red-check" "the gate's red-check label stands when the base is fresh" "${bout}"
+expect_nm o/oldrecord "true red-check" "a record without baseChecks keeps the old rule" "${bout}"
+expect_nm o/daybase "true base-unverified" "a base pass 22 hours old is outside the 6-hour default (projectinsomnia#253)" "${bout}"
+expect_nm o/mixed "true main-red" "inherited plus unverified: the base is red, so fix it first" "${bout}"
+unv="$(jq -c 'select(.repo == "o/stalebase") | [.unverifiedFailures, .ownFailures]' "${bout}")"
+if [[ "${unv}" == '[["build"],[]]' ]]; then
+  _pass "o/stalebase: build is unverified, not own"
+else
+  _fail "o/stalebase: expected [[\"build\"],[]], got ${unv}"
+fi
+if DIGEST_BASE_FRESH_HOURS=1000 bash "${CLASSIFY}" <"${base331}" \
+  | jq -e -r 'select(.repo == "o/stalebase") | .notMergedReason == "red-check"' >/dev/null 2>&1; then
+  _pass "DIGEST_BASE_FRESH_HOURS widens the window"
+else
+  _fail "DIGEST_BASE_FRESH_HOURS=1000 did not make a 12-day-old base pass count"
+fi
+if DIGEST_BASE_FRESH_HOURS=day bash "${CLASSIFY}" <"${base331}" >/dev/null 2>&1; then
+  _fail "a non-numeric DIGEST_BASE_FRESH_HOURS was accepted"
+else
+  _pass "a non-numeric DIGEST_BASE_FRESH_HOURS is refused"
+fi
+
 if [[ "${fail}" -eq 0 ]]; then
   echo "test-classify: all assertions passed"
 else

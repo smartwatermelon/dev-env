@@ -9,9 +9,8 @@ name: Dependabot Digest
 # had accumulated across nine repos, the oldest twelve days old, before anyone
 # looked (dev-env#120).
 #
-# The digest only reports. It never merges: merges require a human-created
-# merge-lock, which is the deliberate design (Protocol 6) and not something a
-# scheduled job should route around.
+# The digest only reports. It never merges: a merge needs someone to judge the
+# PR first, and a scheduled job should not route around that.
 
 on:
   schedule:
