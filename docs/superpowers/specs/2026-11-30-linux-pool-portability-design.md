@@ -1,6 +1,6 @@
 # Host-neutral Linux runner pool (draft)
 
-**Status: draft, 2026-11-30; revised 2026-12-07. Docs only; no code changes. Andrew answered Q1 to Q12 on 2026-12-07; each answer is recorded under "Open questions", and the rest of the spec follows them. New questions that the answers raise are under "Questions raised by the decisions". The code references were re-read on `main` at 4d746cc.**
+**Status: draft, 2026-11-30; revised 2026-12-07. Docs only; no code changes. Andrew answered Q1 to Q12 on 2026-12-07; each answer is recorded under "Open questions", and the rest of the spec follows them. The four questions those answers raised (R1 to R4) were answered the same day and are recorded under "Questions raised by the decisions". The code references were re-read on `main` at 4d746cc.**
 
 ## Goal
 
@@ -11,13 +11,15 @@ Linux runners can be moved to another machine."
 So the Linux pools stay on MIMOLETTE for now, and the code must let a Linux
 pool move to another host later (D2 in the rollout spec names an Intel
 NUC7i5BNH). The move must not weaken any security property of today's pool.
-Part 5 of the rollout adds a second Linux pool (`SWM_RUNNER`) on MIMOLETTE,
-and the same mechanism must serve both: a new pool on the same host, and the
-same pool on a new host.
+Part 5 of the rollout adds a second Linux pool (`SWM_RUNNER`), and the same
+mechanism must serve both: a new pool on a host, and the same pool on a new
+host.
 
 Andrew's decision on 2026-12-07 (Q3, A): every Linux pool (NOS and swm Linux)
 moves to the NUC, and MIMOLETTE keeps the macOS pool only. If Kata fails the
-H0 spike, the Linux pools stay on MIMOLETTE (Q1, A).
+H0 spike, the Linux pools stay on MIMOLETTE (Q1, A). Part 5 waits for the NUC:
+the swm Linux pool lands directly on the NUC after H0 to H7, and MIMOLETTE
+never runs a second Linux pool (R1, A).
 
 Prior work this builds on:
 
@@ -59,7 +61,7 @@ Seams the first discovery pass missed:
 | 15 | Coupling to the macOS pool on the same host | `config.sh:36-58` (`NOS_GW=192.168.64.1`, `NOS_PEER_GW=192.168.65.1`, `NOS_NET_DIR=~/.local/state/runner-net`, rebuild limits); `supervisor.sh:26` and `:648-653` (`IFCONFIG_BIN`, `host_has`: is a gateway on a host interface); `:56-62` (rebuild request, macOS answer and macOS fault report, all in the shared dir); `:28` and `:794-886` (`peer_released`: `pgrep` for `tart run`, `:820`, `:879`); `:30`, `:829-830` and `:874-877` (`tart stop` on `mimolette-macos-*`); `:887-896` (L-FOREIGN page); `:1713-1715` and `:1768-1772` (the request's dir and beat); `scripts/swm-macos-runner/config.sh:56-76` (`SWM_LINUX_GW=192.168.64.1`, `SWM_NET_DIR`, `SWM_GW=192.168.65.1`) | The Linux supervisor reads the host's interfaces and the macOS runner's processes and files, and can stop the macOS runner's VM. All of it exists for one fault: the two pools' Apple VM networks sharing one host bridge (`supervisor.sh:634-646`, runbook section 13). On a host with no macOS runner it must be off. The comment at `scripts/swm-macos-runner/config.sh:60` says to turn `SWM_LINUX_GW` off "for when the Linux runners live on another machine". These values exist only as `config.sh` defaults (runbook section 13: the plist carries no knobs) |
 | 16 | Holder VM and canary | `config.sh:59-74` (`NOS_HOLDER=1`, `NOS_HOLDER_CPUS=1`, `NOS_HOLDER_MEMORY=1g`, canary settings); `supervisor.sh:65-97` (names and state files); `:927-1166` (start, adopt, swap); `:1004-1020` (`holder_start`: the runner image with `/bin/sleep`, no env file, no JIT); `:1168-1329` (canary: `container exec` into the holder, `:1175`, with a script that reads `/proc/net/arp`, `:1203-1214`); `:1785-1786` (on SIGTERM the holder is left running) | The VM driver needs two calls it did not have: a run with another entrypoint, and an exec. The holder keeps the host's Linux VM network from ever having zero VMs (`:644`), and costs 1 CPU and 1 GB at all times. Whether a Linux host needs it is not verified. A stopped supervisor leaves it running, so a move must stop it |
 | 17 | Shared files on one host | `update.sh:90-93` and `scripts/swm-macos-runner/update.sh:107-108` (`~/.local/state/dev-env-clone.lock`, the same path in both updaters, for the one clone); `config.sh:42` (`runner-net`, seam 15) | The code is host-neutral (a lock file under `$HOME`), but it is a fact of the host: every updater on a host shares one clone and orders its git step by this lock |
-| 18 | One VM network, one owner | `supervisor.sh:218-220` (`listed_linux` sees only this pool's prefix and holder names), `:1414-1421` (`gw_order` stops this pool's slots and holder), `:1440-1457` (the drain waits until `listed_linux` is empty), `:56-58` (one request file per `NOS_NET_DIR`) | The holder, the gateway check and the ordered rebuild belong to one supervisor, but the VM network belongs to the host. With two Linux pools on MIMOLETTE's one Apple network, one pool's drain does not stop the other pool's VMs, so the "Linux side at zero VMs" step of the proven repair (`:642`) is not reached. Two pools with the same `NOS_NET_DIR` would also write the same request file |
+| 18 | One VM network, one owner | `supervisor.sh:218-220` (`listed_linux` sees only this pool's prefix and holder names), `:1414-1421` (`gw_order` stops this pool's slots and holder), `:1440-1457` (the drain waits until `listed_linux` is empty), `:56-58` (one request file per `NOS_NET_DIR`) | The holder, the gateway check and the ordered rebuild belong to one supervisor, but the VM network belongs to the host. With two Linux pools on MIMOLETTE's one Apple network, one pool's drain does not stop the other pool's VMs, so the "Linux side at zero VMs" step of the proven repair (`:642`) is not reached. Two pools with the same `NOS_NET_DIR` would also write the same request file. MIMOLETTE never runs a second Linux pool (R1), so this matters only if the NUC needs a holder or an ordered rebuild: H0 finds out (R2) |
 
 ### Already host-neutral
 
@@ -237,11 +239,16 @@ macOS but Linux routes through a different hook). Each drops
 `ip saddr ${NOS_VM_SUBNET}` to the private set, with no accept rule for DNS
 to the gateway (Q11, A: unlike `net/nos-runner.pf:4`), so the gateway and the
 LAN DNS are dropped like any private address. Each also drops every IPv6
-packet from the job bridge (Q11, A). A drop in any nftables base chain is
-final, so Docker's own rules in other tables cannot reopen it. Verification:
-`nft -j list table inet nos_runner` and a rule count, as `check_v4_anchor`
-does today. DNS: each job gets a public resolver with `--dns` (Q11, A); its
-address is the host-file value `HOST_JOB_DNS`, not chosen here. Today on
+packet from the job bridge (Q11, A). In `forward`, DNS (port 53, udp and
+tcp) from `${NOS_VM_SUBNET}` is accepted only to the `HOST_JOB_DNS`
+addresses, and dropped to any other address (R4). A drop in any nftables
+base chain is final, so Docker's own rules in other tables cannot reopen it.
+Verification: `nft -j list table inet nos_runner` and a rule count, as
+`check_v4_anchor` does today. DNS: each job gets the public resolvers with
+`--dns` (Q11, A). The host-file value is `HOST_JOB_DNS="1.1.1.1 1.0.0.1
+9.9.9.9"`: Cloudflare first, Quad9 as the fallback (R4). glibc's
+`resolv.conf` uses at most 3 nameservers, tried in order on a timeout (from
+memory, not verified; see Unverified). Today on
 MIMOLETTE jobs resolve through the gateway, which forwards to the host's
 resolvers, and those include the LAN DNS (NOS spec, Q1). Ok file:
 `/run/nos-runner-guard.ok`.
@@ -316,7 +323,7 @@ against a fixed key list:
   (`apple-container` or `docker-kata`), `HOST_SVC_DRIVER` (`launchd` or
   `systemd`), `HOST_GUARD_DRIVER` (`pf` or `nftables`), `HOST_SECRET_DRIVER`
   (`keychain` or `systemd-creds`), `HOST_ARCH`, `HOST_POOLS` (which pools run
-  here), `HOST_JOB_DNS` (Linux, Q11), the macOS coupling values (seam 15),
+  here), `HOST_JOB_DNS` (Linux, Q11; `1.1.1.1 1.0.0.1 9.9.9.9`, R4), the macOS coupling values (seam 15),
   and per pool on this host: name prefix, holder on or off and its names,
   subnet, slots, CPUs, memory, free-disk floor, LAN probe addresses. On the
   NUC: 1 slot per pool, 4 CPUs each (Q6, B), tunable later.
@@ -337,27 +344,27 @@ file.
 **Alert texts.** A page is not a prefix plus a message: each is an approved
 sentence (seam 8), and some name the host, its log path, its runtime's
 restart command or where its key lives. Those facts come from the host file
-and the drivers, not the pool file. The host-specific texts change in the
-cut-over (C1, Q2); their new wording is not chosen here.
+and the drivers, not the pool file. At the cut-over (C1) only the host name
+in the approved v2 texts becomes a host-file value; every other approved word
+stays the same, so MIMOLETTE's texts stay byte-identical (R3, A). The
+Linux-specific texts (Linux commands and log paths) are drafted with the
+H-step drivers and go to Andrew for word-for-word approval then.
 
-**Part 5** is then a new `pools/swm-linux.conf`, `swm-linux` added to
-`HOST_POOLS` in `hosts/mimolette.conf`, and a second instance install. Both
-Linux pools on MIMOLETTE share Apple `container`, its 192.168.64.0/24 network
-and the NOS pf anchor, so both read `/var/run/nos-runner-pf.ok`. The guard
-needs no new rules and `install-pf.sh` needs no sudo run (verify in part 5
-that the second pool's VMs get addresses in 192.168.64.0/24). The name
-prefixes and holder names must differ (seam 7), and seam 18 (one network, two
-pools) is open: see "Questions raised by the decisions". **A host move** is the
-same pool listed in a new host file and then removed from the old one.
+**Part 5** waits for the NUC (R1, A): after H0 to H7 it is a new
+`pools/swm-linux.conf`, `swm-linux` added to `HOST_POOLS` in the NUC's host
+file, and a second instance install there. MIMOLETTE never runs a second
+Linux pool. The name prefixes and holder names of the two pools on the NUC
+must differ (seam 7). Whether the NUC's job network needs an owner for a
+holder or an ordered rebuild at all is H0's question (seam 18, R2). **A host
+move** is the same pool listed in a new host file and then removed from the
+old one.
 
-**RAM on MIMOLETTE for part 5.** MIMOLETTE has 16 GB. Today: NOS 2 slots x
-4 GB (`config.sh:7-9`), the NOS holder VM at 1 GB (`config.sh:64`), macOS
-1 slot x 6144 MB (`scripts/swm-macos-runner/config.sh:11`), and the
-`buildkit` builder VM at 2 GB (NOS spec, Q2). These are configured limits,
-not measured use, and they add up to about 17 GB before macOS itself. My
-reading, not a decision: part 5's "existing RAM budget" means the swm Linux
-pool takes slots from NOS or shares them; the host file is where such a split
-would live. Measure real use before part 5.
+**RAM on MIMOLETTE.** MIMOLETTE has 16 GB. Today: NOS 2 slots x 4 GB
+(`config.sh:7-9`), the NOS holder VM at 1 GB (`config.sh:64`), macOS 1 slot x
+6144 MB (`scripts/swm-macos-runner/config.sh:11`), and the `buildkit` builder
+VM at 2 GB (NOS spec, Q2). These are configured limits, not measured use, and
+they add up to about 17 GB before macOS itself. No second Linux pool is added
+to MIMOLETTE (R1, A), so this budget does not grow before the NOS pool moves.
 
 ### Watchdog
 
@@ -409,27 +416,30 @@ S1 to S6 preserve behaviour. S0 may change the pf rules, S7 is not built
 | S5 | Subnet and data path as config (seams 6, 12); `NOS_GUARD_OK_FILE` alias | Existing subnet tests; one with another subnet value |
 | S6 | Host and pool files, with today's defaults, including the macOS coupling values (seam 15) | A MIMOLETTE install with no files renders the same plists and libexec bytes as before |
 | S7 | Two-host failover (seam 14). **Not built: Q10 is B.** Required first if a pool ever runs on two or more hosts for good (see Q10). The design, kept for then: before it writes the fallback, the supervisor reads the org's runners and skips the write when an online runner with the pool label is not one of its own prefix; it still stops its own slots, and its own incident still pages after 1 hour | Stub runners list with a peer runner online: no PATCH, own slots stopped. No peer: today's PATCH, byte for byte. Runner list read fails: write the fallback (fail closed to hosted) |
-| C1 | One cut-over, before part 5 (Q2, B and Q7, B): the label rename (for example `nos-linux`) and the code directory rename (for example `scripts/linux-runner/`). The names are examples, not decided. It covers `NOS_LABEL` (`config.sh:11`), the overwrite check (`supervisor.sh:498`), `pools.js:74`, `decide.js:12`, the host-specific alert texts (seam 8, "Watchdog"), the runbook, the unit names and libexec path (`install.sh:18-22`), the updater's watch and install paths (`update.sh:167-181`), and the macOS pool's paths into this directory (seam 10). Before it: check that no workflow in the fleet names `mimolette` literally (dev-env's own workflows do not, checked at 4d746cc). One failover event | Both test suites; `npm --prefix workers/nos-runner-watchdog test`; an exact-bytes check of the new `VAR_BODY` and labels. The running updater calls `scripts/nos-runner/install.sh` by path (`update.sh:181`), so after the rename it cannot find it: the cut-over needs a planned install by hand on MIMOLETTE |
-
-### In part 5
-
-| Step | Change | Test approach |
-|---|---|---|
-| P1 | `pools/swm-linux.conf`, second instance on MIMOLETTE, fork guard required | Two-pool test: two state dirs, two prefixes, two sets of holder names, one stubbed `container`; neither stops the other's VMs |
-| P2 | Watchdog `POOLS` entry and cron | `npm --prefix workers/nos-runner-watchdog test` with a third pool |
+| C1 | One cut-over, before part 5 (Q2, B and Q7, B): the label rename (for example `nos-linux`) and the code directory rename (for example `scripts/linux-runner/`). The names are examples, not decided. It covers `NOS_LABEL` (`config.sh:11`), the overwrite check (`supervisor.sh:498`), `pools.js:74`, `decide.js:12`, the host-specific alert texts (seam 8, "Watchdog"), the runbook, the unit names and libexec path (`install.sh:18-22`), the updater's watch and install paths (`update.sh:167-181`), and the macOS pool's paths into this directory (seam 10). In the alert texts only the host name becomes a host-file value; every other approved word stays (R3, A). Before it: check that no workflow in the fleet names `mimolette` literally (dev-env's own workflows do not, checked at 4d746cc). One failover event | Both test suites; `npm --prefix workers/nos-runner-watchdog test`; an exact-bytes check of the new `VAR_BODY` and labels; with MIMOLETTE's host file, every rendered alert text (supervisor, updater, watchdog) equals today's bytes (R3). The running updater calls `scripts/nos-runner/install.sh` by path (`update.sh:181`), so after the rename it cannot find it: the cut-over needs a planned install by hand on MIMOLETTE |
 
 ### When the real host exists
 
 | Step | Change | Test approach |
 |---|---|---|
-| H0 | Spike on the NUC (throwaway): Kata runs the image; the nftables guard blocks the LAN, the host, the gateway's DNS and all IPv6 from the job bridge; `--dns` to a public resolver works; jobs cannot reach each other; `exec` into a Kata VM works; one JIT job passes. If Kata fails, the Linux pools stay on MIMOLETTE (Q1, A) | Manual, like the NOS spike (Q1 to Q2 there). Results written into this spec |
+| H0 | Spike on the NUC (throwaway): Kata runs the image; the nftables guard blocks the LAN, the host, the gateway's DNS and all IPv6 from the job bridge; DNS through `--dns` to the `HOST_JOB_DNS` addresses works, and DNS to any other address is blocked; jobs cannot reach each other; `exec` into a Kata VM works; one JIT job passes. Does Docker with Kata on the NUC need a holder VM or an ordered rebuild (seams 16, 18)? If not, seam 18 is closed; if yes, the question goes back to Andrew with the H0 data (R2, A). If Kata fails, the Linux pools stay on MIMOLETTE (Q1, A) | Manual, like the NOS spike (Q1 to Q2 there). Results written into this spec |
 | H1 | Multi-arch Containerfile (seam 5) | Image hash test; build both arches in CI only if cheap, else on the hosts |
 | H2 | `drivers/vm-docker-kata.sh` | The S3 contract test with a stubbed `docker` |
 | H3 | `drivers/svc-systemd.sh` and unit templates, with the updater reload | Stubbed `systemctl`; rendered units compared to fixtures |
 | H4 | `drivers/guard-nftables.sh` and its root timer | Stubbed `nft`, the same cases as `test-pf-guard.sh` (fail removes ok file, wrong rule count fails, one set's failure keeps the other's ok file) |
 | H5 | `systemd-creds` secret driver | Stubbed reader; refuses a missing credentials dir |
-| H6 | `smoke.sh` on Linux with host probe addresses: DNS through the public resolver resolves; DNS to the gateway, IPv6 and a second job are blocked | Run on the new host only, like today |
+| H6 | `smoke.sh` on Linux with host probe addresses: DNS resolves through each `HOST_JOB_DNS` address (1.1.1.1, 1.0.0.1, 9.9.9.9); DNS to the gateway, to the LAN DNS and to any other public address is blocked; IPv6 and a second job are blocked | Run on the new host only, like today |
 | H7 | Runbook for the new host, and an `install.sh --remove` that writes the planned-stop marker and stops the holder | Install test for remove |
+
+### In part 5 (after H0 to H7, on the NUC)
+
+Part 5 waits for the NUC (R1, A). The swm Linux pool lands directly there;
+MIMOLETTE never runs a second Linux pool.
+
+| Step | Change | Test approach |
+|---|---|---|
+| P1 | `pools/swm-linux.conf`, second instance on the NUC, fork guard required | Two-pool test: two state dirs, two prefixes, two sets of holder names, one stubbed `docker`; neither stops the other's VMs |
+| P2 | Watchdog `POOLS` entry and cron | `npm --prefix workers/nos-runner-watchdog test` with a third pool |
 
 ## What the new host must have
 
@@ -440,7 +450,7 @@ S1 to S6 preserve behaviour. S0 may change the pf rules, S7 is not built
 | RAM | `NOS_MEMORY` 4 GB x 1 slot x 2 pools = 8 GB for jobs, plus 1 GB per holder if Linux keeps it (`config.sh:64`), plus per-VM overhead (measure in H0; Kata's base VM memory may add to the limit), plus the OS and image builds (about 2 to 4 GB). 16 GB recommended, 12 GB minimum before Kata's overhead is known | One job per pool at once |
 | Disk | SSD. `NOS_MIN_FREE_GB` 20 (`config.sh:10`) free at all times, plus every image tag (old tags are never removed, runbook section 5), plus each job's writable layer. 120 GB or more recommended | The supervisor fails over below the floor |
 | OS | Ubuntu Server 24.04 LTS (Q12, A), with nftables and `systemd-creds` | Same base as the image; its systemd 255 has `systemd-creds`; nftables is its default firewall backend |
-| Network | Wired; outbound HTTPS to GitHub, ntfy.sh and package registries; outbound DNS to the public resolver in `HOST_JOB_DNS`; no inbound ports; a job subnet that overlaps none of its LAN ranges; known LAN ranges for the smoke probes | Same as MIMOLETTE: nothing connects in |
+| Network | Wired; outbound HTTPS to GitHub, ntfy.sh and package registries; outbound DNS to the public resolvers in `HOST_JOB_DNS` (1.1.1.1, 1.0.0.1, 9.9.9.9); no inbound ports; a job subnet that overlaps none of its LAN ranges; known LAN ranges for the smoke probes | Same as MIMOLETTE: nothing connects in |
 | Power | Powers on after a power loss (BIOS setting); no login needed | The service starts at boot |
 | Use | Dedicated to runners (Q5, A) | The supervisor's user is in the `docker` group, which is root-equivalent |
 
@@ -497,9 +507,8 @@ Preconditions: H0 to H7 merged; host checklist done; the C1 cut-over done
 5. **Retire.** After the 30-day rollback window (Q8, B), remove the pool's
    install and the old image tags on MIMOLETTE. Remove the pool's Keychain
    item there and revoke MIMOLETTE's key for the pool's App in GitHub (Q4, A)
-   only if no pool left on MIMOLETTE uses that item or key: the macOS pool
-   reads `swm-runner-app-key` (seam 10), and the rollout plan does not say
-   which App part 5's pool uses. Remove the pool's pf rules only if no other
+   only if no pool left on MIMOLETTE uses that item or key (the macOS pool
+   reads `swm-runner-app-key`, seam 10). Remove the pool's pf rules only if no other
    pool on MIMOLETTE uses them.
 
 **Rollback.** During the parallel run: remove the new host's instance; the
@@ -643,25 +652,31 @@ Ubuntu Server 24.04 LTS.
 
 ## Questions raised by the decisions
 
-None of these is decided here.
+The first revision raised these four. Andrew answered all four on
+2026-12-07.
 
-1. **Part 5 and Q3.** The rollout plan lands the swm Linux pool on MIMOLETTE
-   in part 5 (`docs/superpowers/plans/2026-11-23-runner-fleet-rollout-part1.md`,
-   parts table). Q3 (A) moves every Linux pool to the NUC. Does part 5 still
-   land on MIMOLETTE first and move later with NOS, or wait for the NUC (after
-   H0 to H7)? Landing on MIMOLETTE first means more RAM on a host whose
-   configured limits are already about 17 GB of 16 GB ("RAM on MIMOLETTE for
-   part 5"), and it means solving seam 18 there.
-2. **Two Linux pools on one VM network (seam 18).** Which supervisor owns the
-   holder, the gateway check and the ordered rebuild for the host's network,
-   or does that move to a per-host piece? This applies to MIMOLETTE if part 5
-   lands there, and to the NUC if Linux keeps the holder and the rebuild
-   (seam 16, H0).
-3. **New alert wording (Q2).** The host-specific texts in the supervisor, the
-   updater and the watchdog change in the C1 cut-over (seam 8, "Watchdog").
-   The v2 texts were approved word for word; the new words are not chosen.
-4. **Public resolver (Q11).** Which resolver address or addresses jobs use.
-   The spec makes it the host-file value `HOST_JOB_DNS`.
+1. **R1. Part 5 and Q3. Decided (Andrew, 2026-12-07): A.** Part 5 waits for
+   the NUC; the swm Linux pool lands directly on the NUC after H0 to H7. No
+   second Linux pool on MIMOLETTE. The question was: the rollout plan lands
+   the swm Linux pool on MIMOLETTE in part 5
+   (`docs/superpowers/plans/2026-11-23-runner-fleet-rollout-part1.md`, parts
+   table), and Q3 (A) moves every Linux pool to the NUC. Does part 5 land on
+   MIMOLETTE first and move later with NOS, or wait for the NUC?
+2. **R2. Two Linux pools on one VM network (seam 18). Decided (Andrew,
+   2026-12-07): A.** Defer until H0 shows whether Docker with Kata on the NUC
+   needs a holder or an ordered rebuild at all. If not, the question goes
+   away; if yes, it comes back to Andrew with the H0 data. The question was:
+   which supervisor owns the holder, the gateway check and the ordered
+   rebuild for the host's network, or does that move to a per-host piece?
+3. **R3. New alert wording (Q2). Decided (Andrew, 2026-12-07): A.** At C1,
+   only the host name becomes a host-file value; all other approved v2 words
+   stay, so MIMOLETTE's output is identical. Linux-specific texts (Linux
+   commands and log paths) are drafted with the H-step drivers and brought to
+   Andrew for word-for-word approval then.
+4. **R4. Public resolver (Q11). Decided (Andrew, 2026-12-07): A, with B as
+   the fallback.** `HOST_JOB_DNS` = `1.1.1.1 1.0.0.1 9.9.9.9`: Cloudflare
+   first, Quad9 third as the fallback. The guard must allow DNS to exactly
+   these addresses.
 
 ## Unverified
 
@@ -671,6 +686,9 @@ None of these is decided here.
   share `bridge100`. S0 tests it (Q9).
 - Podman's support for Kata's shim-v2 runtime.
 - Whether Kata under Docker needs rootful Docker.
+- That glibc's `resolv.conf` uses at most 3 nameservers and tries them in
+  order on a timeout (R4). From memory; check it against the glibc
+  documentation before H6.
 - Whether a Linux host needs the holder VM (seam 16). It exists for a fault
   seen with Apple's VM networks.
 - `container exec` on container 1.7.1: the code marks it unproven live
