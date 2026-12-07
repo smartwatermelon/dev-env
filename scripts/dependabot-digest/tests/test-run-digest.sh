@@ -132,7 +132,10 @@ case "$1" in
   api)
     if [[ "$*" == "api user"* ]]; then echo 'twistedmelonman'
     elif [[ "$*" == *defaultBranchRef* ]]; then
-      echo '{"data":{"repository":{"defaultBranchRef":{"target":{"statusCheckRollup":{"contexts":{"nodes":[]}}}}}}}'
+      echo '{"data":{"repository":{"defaultBranchRef":{"target":{"statusCheckRollup":{"contexts":{"nodes":[
+        {"name":"validate","conclusion":"SUCCESS","completedAt":"2026-08-30T00:00:00Z"},
+        {"name":"validate","conclusion":"FAILURE","completedAt":"2026-08-31T00:00:00Z"},
+        {"context":"netlify/x","state":"SUCCESS","createdAt":"2026-08-29T00:00:00Z"}]}}}}}}}'
     elif [[ "$*" == *graphql* ]]; then
       cat <<'JSON'
 {"data":{"repository":{"pullRequest":{
@@ -152,6 +155,22 @@ STUB
 chmod +x "${BIN}/gh"
 populated="$(PATH="${BIN}:${PATH}" DIGEST_OWNERS="one" DIGEST_TOKEN_ONE="t" \
   bash "${DIR}/run-digest.sh" --dry-run 2>/dev/null)"
+
+# dev-env#331: collect.sh records when each base-branch check last finished,
+# keeping the latest of repeated names, and when each PR check finished.
+collected="$(PATH="${BIN}:${PATH}" GH_TOKEN="t" bash "${DIR}/collect.sh" one 2>/dev/null)"
+base_checks="$(jq -c '.baseChecks' <<<"${collected}" 2>/dev/null)"
+want_checks='{"netlify/x":{"conclusion":"SUCCESS","at":"2026-08-29T00:00:00Z"},"validate":{"conclusion":"FAILURE","at":"2026-08-31T00:00:00Z"}}'
+if [[ "${base_checks}" == "${want_checks}" ]]; then
+  _pass "collect.sh records the latest base result and its time for each check"
+else
+  _fail "baseChecks wrong: ${base_checks:-<none>}"
+fi
+if [[ "$(jq -c '.baseRed' <<<"${collected}" 2>/dev/null)" == '["validate"]' ]]; then
+  _pass "collect.sh still lists the red base checks"
+else
+  _fail "baseRed wrong: $(jq -c '.baseRed' <<<"${collected}" 2>/dev/null)"
+fi
 if grep -q "1 open Dependabot PRs" <<<"${populated}" \
   && grep -q "one/repo#1" <<<"${populated}"; then
   _pass "a populated queue is surveyed and rendered"

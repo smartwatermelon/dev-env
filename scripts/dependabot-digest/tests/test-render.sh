@@ -86,19 +86,27 @@ _has '<!-- dependabot-digest:v1 -->' \
   "carries the upsert marker, so the issue is matched by marker not title"
 
 # The single most important property: a PR whose builds fail must never appear
-# in the authorize block. Merge-lock lines are an invitation to merge, and
-# every one of the four real PRs is MERGEABLE with required checks green.
-authorize_section="$(sed -n '/^## Authorize/,$p' "${body}")"
+# in the ready section. That section is an invitation to merge, and every one
+# of the four real PRs is MERGEABLE with required checks green.
+ready_section="$(sed -n '/^## Ready to merge/,/^## /p' "${body}")"
 for pr in kebab-tax-netlify cleanroom amelia-boone; do
-  if grep -qF "${pr}" <<<"${authorize_section}"; then
-    _fail "${pr} appears in the authorize block despite failing builds"
+  if grep -qF "${pr}" <<<"${ready_section}"; then
+    _fail "${pr} appears in the ready section despite failing builds"
   else
-    _pass "${pr} is not offered a merge-lock line"
+    _pass "${pr} is not listed as ready to merge"
   fi
 done
 
-_has 'merge-lock authorize o/ready#1 "ok"' \
-  "emits a paste-ready lock line for a genuinely ready PR"
+if grep -qF '[o/ready#1](https://github.com/o/ready/pull/1)' <<<"${ready_section}"; then
+  _pass "a genuinely ready PR is listed as ready to merge"
+else
+  _fail "o/ready#1 is missing from the ready section"
+fi
+if grep -qi 'merge-lock' "${body}"; then
+  _fail "the digest still mentions merge-lock, which is retired (dev-env#331)"
+else
+  _pass "the digest does not mention the retired merge-lock"
+fi
 
 # The digest must not promise a merge it cannot promise: the hook runs an AI
 # review that can block on content no classifier can predict.
@@ -276,6 +284,22 @@ _has '| [o/inherited#8](https://github.com/o/inherited/pull/8) | main-red | Fix 
   "a PR red only on checks the base branch fails is sent to the default branch"
 _has '| [o/baseunknown#11](https://github.com/o/baseunknown/pull/11) | red-check | Fix the bump: a check fails on this PR. |' \
   "with the base branch unreadable, the red PR is not blamed on main"
+# dev-env#331: a failure the base branch has no recent result for is not
+# blamed on the bump, and the row names the check to re-run on the base.
+jq -c 'select(.repo == "o/baseunknown") | .repo = "o/stalebase" | .baseRed = []
+  | .baseChecks = {"build":{"conclusion":"SUCCESS","at":"2026-08-20T00:00:00Z"}}
+  | .checks |= map(.at = "2026-09-01T06:00:00Z")' "${FIX}/synthetic.ndjson" \
+  | bash "${DIR}/classify.sh" | bash "${DIR}/render.sh" >"${WORK}/stale.md" 2>/dev/null
+if grep -qF '| [o/stalebase#11](https://github.com/o/stalebase/pull/11) | base-unverified | Not shown to be the bump' "${WORK}/stale.md"; then
+  _pass "a PR red on a check the base has not re-run is not sent to fix the bump"
+else
+  _fail "the base-unverified row is wrong: $(grep -F 'o/stalebase#11' "${WORK}/stale.md" | head -1)"
+fi
+if grep -qF 'not re-checked on the base branch: build' "${WORK}/stale.md"; then
+  _pass "the bucket row names the check the base branch has not re-run"
+else
+  _fail "the bucket row does not name the unverified check"
+fi
 if sed -n '/^## Not merged automatically/,/^## /p' "${body}" | grep -qF '[o/held#'; then
   _fail "a held PR is listed as not merged"
 else

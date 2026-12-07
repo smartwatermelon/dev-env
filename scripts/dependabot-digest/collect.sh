@@ -36,8 +36,8 @@ query($owner:String!, $repo:String!, $number:Int!) {
       autoMergeRequest { enabledAt }
       labels(first:20) { nodes { name } }
       commits(last:1) { nodes { commit { statusCheckRollup { contexts(first:100) { nodes {
-        ... on CheckRun { name conclusion status isRequired(pullRequestNumber:$number) }
-        ... on StatusContext { context state isRequired(pullRequestNumber:$number) }
+        ... on CheckRun { name conclusion status completedAt isRequired(pullRequestNumber:$number) }
+        ... on StatusContext { context state createdAt isRequired(pullRequestNumber:$number) }
       } } } } } }
     }
   }
@@ -88,6 +88,7 @@ fi
 #
 # Queried once per repo and cached, since several PRs usually share a repo.
 declare -A BASE_RED_CACHE=()
+declare -A BASE_CHECKS_CACHE=()
 
 # Quoted heredocs for the same reason as above: GraphQL variables and jq
 # expressions must reach their interpreters unexpanded by the shell.
@@ -96,8 +97,8 @@ query($owner:String!, $repo:String!) {
   repository(owner:$owner, name:$repo) {
     defaultBranchRef { target { ... on Commit { statusCheckRollup {
       contexts(first:100) { nodes {
-        ... on CheckRun { name conclusion }
-        ... on StatusContext { context state }
+        ... on CheckRun { name conclusion completedAt }
+        ... on StatusContext { context state createdAt }
       } } } } } }
   }
 }
@@ -111,24 +112,50 @@ read -r -d '' base_red_filter <<'JQ'
  | (.name // .context)]
 JQ
 
-base_red_for() {
+# Every check on the default-branch head, with the time it last finished. A
+# pass on main proves nothing about a PR failure from days later: an audit
+# check fails when a new advisory is published, and a release-age check passes
+# once time goes by, with no new commit (dev-env#331). classify.sh needs the
+# time to tell a fresh pass from a stale one, and an absent check from a green
+# one. For a name that occurs more than once, the latest result wins.
+read -r -d '' base_checks_filter <<'JQ'
+[.data.repository.defaultBranchRef.target.statusCheckRollup.contexts.nodes[]?
+ | select((.name // .context) != null)
+ | {name: (.name // .context), conclusion: (.conclusion // .state),
+    at: (.completedAt // .createdAt)}]
+| group_by(.name)
+| map(sort_by(.at // "") | last)
+| map({key: .name, value: {conclusion, at}}) | from_entries
+JQ
+
+# Sets base_red and base_checks for one repo. It runs in the main shell, not
+# in $(...): a subshell would lose the cache, and every PR would query again.
+load_base() {
   local nwo="$1" o="${1%%/*}" r="${1#*/}"
   if [[ -n "${BASE_RED_CACHE[${nwo}]-}" ]]; then
-    printf '%s' "${BASE_RED_CACHE[${nwo}]}"
+    base_red="${BASE_RED_CACHE[${nwo}]}"
+    base_checks="${BASE_CHECKS_CACHE[${nwo}]}"
     return 0
   fi
-  local out
-  out="$(gh api graphql -f query="${base_red_query}" \
-    -F owner="${o}" -F repo="${r}" 2>/dev/null \
-    | jq -c "${base_red_filter}" 2>/dev/null)"
+  local raw out checks
+  raw="$(gh api graphql -f query="${base_red_query}" \
+    -F owner="${o}" -F repo="${r}" 2>/dev/null)"
+  out="$(jq -c "${base_red_filter}" 2>/dev/null <<<"${raw}")"
+  checks="$(jq -c "${base_checks_filter}" 2>/dev/null <<<"${raw}")"
   # An unreadable or malformed answer must not masquerade as "main is green",
   # which would relabel inherited red as the PR's own fault. Emit null so the
   # renderer can say the base state is unknown.
   if [[ -z "${out}" ]] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"${out}"; then
     out='null'
   fi
+  if [[ "${out}" == 'null' || -z "${checks}" ]] \
+    || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"${checks}"; then
+    checks='null'
+  fi
   BASE_RED_CACHE["${nwo}"]="${out}"
-  printf '%s' "${out}"
+  BASE_CHECKS_CACHE["${nwo}"]="${checks}"
+  base_red="${out}"
+  base_checks="${checks}"
 }
 
 # Materialize the PR list before looping. Reading it from a process
@@ -145,7 +172,7 @@ fi
 while IFS=$'\t' read -r nwo number; do
   [[ -z "${nwo}" ]] && continue
   repo="${nwo#*/}"
-  base_red="$(base_red_for "${nwo}")"
+  load_base "${nwo}"
   # Keep stderr: GraphQL reports the reason a read failed (a permission the
   # token lacks, a rate limit, a repo it cannot see), and that reason is the
   # only thing that makes this failure diagnosable. Discarding it once cost an
@@ -196,7 +223,7 @@ while IFS=$'\t' read -r nwo number; do
   # measured 2026-09-11, where 11 of 12 contexts were null while only the
   # StatusContext survived. Mapped naively that becomes "no failing checks and
   # no required checks", which classifies a PR with seven red builds as
-  # ready-to-merge and offers a merge-lock line for it. Refuse instead: an
+  # ready-to-merge and lists it as safe to merge. Refuse instead: an
   # unreadable check is not an absent one.
   # A readable context always carries a name (CheckRun) or a context
   # (StatusContext). A nulled one carries neither, and arrives as `{}`.
@@ -211,12 +238,14 @@ while IFS=$'\t' read -r nwo number; do
       "rather than fail. Refusing to continue." >&2
     exit 1
   fi
-  jq -c --arg nwo "${nwo}" --argjson base_red "${base_red}" '
+  jq -c --arg nwo "${nwo}" --argjson base_red "${base_red}" \
+    --argjson base_checks "${base_checks}" '
     .data.repository.pullRequest as $pr
     | ([$pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
         | {name: (.name // .context),
            conclusion: (.conclusion // .state),
            status: (.status // "COMPLETED"),
+           at: (.completedAt // .createdAt),
            required: (.isRequired == true)}]) as $checks
     | {repo: $nwo, number: $pr.number, title: $pr.title,
        createdAt: $pr.createdAt, updatedAt: $pr.updatedAt,
@@ -226,6 +255,7 @@ while IFS=$'\t' read -r nwo number; do
        autoMerge: ($pr.autoMergeRequest != null),
        labels: [$pr.labels.nodes[]?.name],
        baseRed: $base_red,
+       baseChecks: $base_checks,
        checks: $checks}
   ' <<<"${detail}"
 done <<<"${pr_list}"

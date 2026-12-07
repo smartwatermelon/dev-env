@@ -15,7 +15,6 @@
 #   - NEUTRAL on a REQUIRED check blocks, except the Netlify and Seer
 #     prefixes below. Other NEUTRAL is advisory (claude-config#726).
 #   - CHANGES_REQUESTED review decision blocks.          [hook lines 587-628]
-#   - a merge-lock is always required.                   [hook lines ~540]
 #
 # One hook gate is deliberately NOT predicted: the AI pre-merge analysis can
 # return BLOCK_MERGE on content grounds. No static classifier can anticipate
@@ -24,8 +23,7 @@
 #
 # Buckets, in the order a human should act on them:
 #
-#   ready-to-merge   Mechanical gates pass. Needs a merge-lock, then the AI
-#                    review still has a vote.
+#   ready-to-merge   Mechanical gates pass. The AI review still has a vote.
 #   update-branch    Mergeable but BEHIND its base; needs a rebase first.
 #   conflicted       DIRTY: a real conflict only Dependabot can resolve.
 #   needs-work       A REQUIRED check failed: genuinely needs code changes.
@@ -37,6 +35,10 @@
 #   held             A human labelled it to stay put, or it is a draft.
 #
 # notMerged (dev-env#228): open DIGEST_STALE_HOURS or more, or gate-labeled.
+#
+# base-unverified: main passed the check, but over DIGEST_BASE_FRESH_HOURS (6) before the PR failed (dev-env#331).
+
+# Not run on main (absent, SKIPPED, NEUTRAL, PENDING, in flight): the PR owns it. PR-only checks cannot be re-run on main.
 set -uo pipefail
 unset CDPATH
 
@@ -52,6 +54,12 @@ neutral_ok='["Pages changed","Header rules","Redirect rules","Seer"]'
 stale_hours="${DIGEST_STALE_HOURS:-6}"
 if [[ ! "${stale_hours}" =~ ^[0-9]+$ ]]; then
   echo "classify.sh: DIGEST_STALE_HOURS must be a whole number, got '${stale_hours}'" >&2
+  exit 2
+fi
+
+fresh_hours="${DIGEST_BASE_FRESH_HOURS:-6}"
+if [[ ! "${fresh_hours}" =~ ^[0-9]+$ ]]; then
+  echo "classify.sh: DIGEST_BASE_FRESH_HOURS must be a whole number, got '${fresh_hours}'" >&2
   exit 2
 fi
 
@@ -81,7 +89,7 @@ if [[ "${in_count}" -eq 0 ]]; then
 fi
 
 output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_ok}" \
-  --argjson stale_hours "${stale_hours}" '
+  --argjson stale_hours "${stale_hours}" --argjson fresh_hours "${fresh_hours}" '
   # A check counts as failed only on a conclusive negative. SKIPPED and NEUTRAL
   # are deliberately absent: SKIPPED means the job chose not to run, and NEUTRAL
   # is handled separately because the hook treats it as blocking rather than as
@@ -141,9 +149,28 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
   | .inheritedFailures = (
       if $base_red == null then []
       else [$all_failed[] | select($base_red | index(.))] end)
+  # Unverified: only a stale SUCCESS on main. Not run there: own. No baseChecks (old record): own.
+  | (.baseChecks // null) as $base_checks
+  | (($req_failed + $advisory_failed)
+     | group_by(.name) | map({key: .[0].name, value: (map(.at // null) | max)})
+     | from_entries) as $failed_at
+  | ([$all_failed[]
+      | select($base_red != null and $base_checks != null)
+      | select(($base_red | index(.)) | not)
+      | . as $n
+      | ($base_checks[$n] // null) as $bc
+      | select($bc != null and $bc.conclusion == "SUCCESS")
+      | ($bc.at // null) as $b
+      | ($failed_at[$n] // null) as $p
+      | select($b == null
+          or ((($p // (now | todate)) | fromdateiso8601) - ($b | fromdateiso8601)
+              > $fresh_hours * 3600))]) as $unverified
+  | .unverifiedFailures = $unverified
   | .ownFailures = (
       if $base_red == null then $all_failed
-      else [$all_failed[] | select(($base_red | index(.)) | not)] end)
+      else [$all_failed[]
+            | select(($base_red | index(.)) | not)
+            | select(. as $n | $unverified | index($n) | not)] end)
   | .hookBlockers = (
       [$neutral_blocking[] | "NEUTRAL: " + .name]
       + (if $changes_requested then ["review: CHANGES_REQUESTED"] else [] end))
@@ -171,14 +198,24 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
   | (any(.labels[]; . == "dependabot-blocked" or startswith("dependabot-blocked:"))) as $gate_blocked
   | .gateReason = $gate_reason
   | .notMerged = (.bucket != "held" and ($gate_blocked or .ageHours >= $stale_hours))
+  | (if .bucket == "needs-work" or .bucket == "advisory-red" then
+       (if .baseRedKnown and (.ownFailures | length) == 0 and (.inheritedFailures | length) > 0
+          then "main-red"
+        elif .baseRedKnown and (.ownFailures | length) == 0 and (.unverifiedFailures | length) > 0
+          then "base-unverified"
+        else "red-check" end)
+     else null end) as $red_reason
   | .notMergedReason = (
       if .notMerged | not then null
+      # The gate labels red-check without looking at the base branch. When
+      # this script can show the base is red, or cannot show the PR is at
+      # fault, its own reason is the better one (dev-env#331).
+      elif $gate_reason == "red-check" and ($red_reason == "main-red" or $red_reason == "base-unverified")
+        then $red_reason
       elif $gate_reason != null then $gate_reason
       elif $gate_blocked then "unknown"
       elif .bucket == "checks-unreadable" then "cannot-evaluate"
-      elif .bucket == "needs-work" or .bucket == "advisory-red" then
-        (if .baseRedKnown and (.ownFailures | length) == 0 and (.inheritedFailures | length) > 0
-         then "main-red" else "red-check" end)
+      elif $red_reason != null then $red_reason
       elif .bucket == "conflicted" then "conflicted"
       elif .bucket == "update-branch" then "behind"
       elif .bucket == "hook-blocked" then "hook-blocked"
