@@ -36,13 +36,9 @@
 #
 # notMerged (dev-env#228): open DIGEST_STALE_HOURS or more, or gate-labeled.
 #
-# A failed check is the PR's own only when the base branch passed that check
-# recently: at most DIGEST_BASE_FRESH_HOURS (default 6) before the PR's
-# failure, or later. An old pass, or no run at all, proves nothing
-# (dev-env#331), so such a failure is "unverified" and the reason is
-# base-unverified, not red-check. Any window is a heuristic: an advisory can be
-# published at any time. 24 hours missed projectinsomnia#253, where main passed
-# 22 hours before the PR failed on an advisory published in between.
+# base-unverified: main passed the check, but over DIGEST_BASE_FRESH_HOURS (6) before the PR failed (dev-env#331).
+
+# Not run on main (absent, SKIPPED, NEUTRAL, PENDING, in flight): the PR owns it. PR-only checks cannot be re-run on main.
 set -uo pipefail
 unset CDPATH
 
@@ -153,11 +149,7 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
   | .inheritedFailures = (
       if $base_red == null then []
       else [$all_failed[] | select($base_red | index(.))] end)
-  # Not red on the base. Own only if the base passed it recently enough to
-  # rule out time: an audit check turns red when an advisory is published, a
-  # release-age check turns green when a package gets older (dev-env#331).
-  # baseChecks is absent from records made before it existed; those keep the
-  # old rule, where not-red counts as own.
+  # Unverified: only a stale SUCCESS on main. Not run there: own. No baseChecks (old record): own.
   | (.baseChecks // null) as $base_checks
   | (($req_failed + $advisory_failed)
      | group_by(.name) | map({key: .[0].name, value: (map(.at // null) | max)})
@@ -166,7 +158,9 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
       | select($base_red != null and $base_checks != null)
       | select(($base_red | index(.)) | not)
       | . as $n
-      | ($base_checks[$n].at // null) as $b
+      | ($base_checks[$n] // null) as $bc
+      | select($bc != null and $bc.conclusion == "SUCCESS")
+      | ($bc.at // null) as $b
       | ($failed_at[$n] // null) as $p
       | select($b == null
           or ((($p // (now | todate)) | fromdateiso8601) - ($b | fromdateiso8601)
