@@ -404,6 +404,7 @@ test("var_write_failure_pages_once_and_keeps_state", async () => {
   assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
     count: 1,
     notified: true,
+    scanPos: 0,
   });
   // R4 and G1: more failed writes, past the skip bound, send no second page.
   for (let i = 0; i < 4; i += 1) await s.tick();
@@ -453,6 +454,7 @@ test("var_write_failure_after_skip_page_is_silent", async (t) => {
   assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
     count: 5,
     notified: true,
+    scanPos: 0,
   });
   assert.ok(lines.includes("ALERT class=none pool=nos kind=blocked"));
 });

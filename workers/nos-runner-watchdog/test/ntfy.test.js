@@ -86,6 +86,7 @@ test("ntfy_skip_alert_retried_and_marked_sent", async () => {
   assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
     count: 6,
     notified: true,
+    scanPos: 0,
   });
 });
 

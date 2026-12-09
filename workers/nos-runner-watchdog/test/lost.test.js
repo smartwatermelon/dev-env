@@ -431,6 +431,8 @@ test("lost_cursor_past_repo_count_is_safe", async () => {
   });
   const s = await tickWith({ dotfiles: [fixture.hypothesis] }, kv);
   assert.equal(reruns(s).length, 1);
+  // The old numeric cursor becomes a base for this tick; the start is reduced mod the repo count.
   const saved = JSON.parse(s.store.map.get(keyOf(MAC, "lostChecked")));
-  assert.equal(saved._cursor, 0);
+  assert.ok(Number.isInteger(saved._cursor.base));
+  assert.equal(saved._cursor.tick, Math.floor(NOW / 600000));
 });

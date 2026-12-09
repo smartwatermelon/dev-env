@@ -180,6 +180,7 @@ test("pool_nos_missing_secret_keeps_old_path", async () => {
   assert.deepEqual(JSON.parse(noToken.store.map.get("skips")), {
     count: 6,
     notified: true,
+    scanPos: 0,
   });
   // A missing key fails before GitHub answers, so by the v2 table it is W-BLIND-OTHER, not W-BLIND-KEY.
   assert.deepEqual(
