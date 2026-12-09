@@ -286,7 +286,8 @@ A run counts as lost when all of these hold:
   A cancelled run, and a job that the fork guard denied, are not re-run either.
 
 At most one re-run per run: attempt 2 is never re-run. The watchdog looks 6 hours back, a few repos per tick.
-It keeps its checked runs in the KV key `swm-macos:lostChecked`, with a `_cursor` field (the repo rotation cursor).
+It keeps its checked runs in the KV key `swm-macos:lostChecked`, with a `_cursor` field (the rotation base: which repo a given tick starts at).
+The key is written only when its runs change or a tick lists fewer repos than planned, not on every tick.
 Entries are dropped after 6 hours. To see a re-run, read the Worker's logs, or look for attempt 2 on the run.
 This rule was written from a guess about how GitHub marks a stopped job, and the restart drill is its first proof.
 

@@ -95,10 +95,12 @@ test("rotation_covers_all_repos_over_ticks", async () => {
   assert.ok(first.length < 12, `tick 1 scanned ${first.length}`);
   assert.ok(!first.includes("r11"));
   assert.equal(stateOf(s.store).misses, 0);
-  assert.equal(stateOf(s.store).cursor, first.length);
+  // A tick that scans fewer than the stride stores where the next tick starts (#333).
+  assert.ok(first.length < POOLS.nos.scanStride);
+  assert.equal(stateOf(s.store).rotation.base, first.length);
 
   s.seq.length = 0;
-  await s.tick();
+  await s.tick(NOW + 10 * 60000);
   const second = scanned();
   assert.equal(second[0], `r${first.length}`);
   assert.deepEqual(
@@ -327,6 +329,7 @@ test("six_skips_page_once", async () => {
   assert.deepEqual(JSON.parse(s.store.map.get("skips")), {
     count: 8,
     notified: true,
+    scanPos: 0,
   });
   assert.equal(s.store.map.get("state"), state);
 });

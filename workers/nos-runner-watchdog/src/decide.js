@@ -7,6 +7,13 @@ export const FALLBACK_PAGE_MS = 4 * 3600000;
 // W-FLAP: the FLAP_SWITCHES-th switch to the fallback inside FLAP_WINDOW_MS pages, at most once per window.
 export const FLAP_SWITCHES = 3;
 export const FLAP_WINDOW_MS = 24 * 3600000;
+// Misses that fail the pool over.
+export const DOWN_MISSES = 2;
+// Counters stop at the largest value any comparison reads (#333), so a quiet tick saves the same state.
+const upTo = (x, cap) => Math.min(x + 1, cap);
+// Goods a recovery needs. Flaps only grow on a failover, which zeroes goods, so a cap at today's need is safe.
+const needGoodsFor = (flaps) =>
+  flaps >= 1 ? 2 * 2 ** Math.min(flaps - 1, RECOVERY_BACKOFF_CAP) : 2;
 
 const FALLBACK = "ubuntu-latest";
 const SELF_HOSTED = "mimolette";
@@ -68,7 +75,9 @@ export function decide(
     busyNames.length === prevNames.length &&
     busyNames.every((n, i) => n === prevNames[i]);
   const sameBusyTicks =
-    queued && allBusy && sameNames ? (prev.sameBusyTicks ?? 0) + 1 : 0;
+    queued && allBusy && sameNames
+      ? upTo(prev.sameBusyTicks ?? 0, HUNG_TICKS)
+      : 0;
 
   if (current !== selfHosted && current !== fallback) {
     // Manual hold: leave the variable alone, alert once per new value.
@@ -103,24 +112,26 @@ export function decide(
     sameBusyTicks >= HUNG_TICKS;
 
   if (unhealthy) {
-    misses += 1;
+    misses = upTo(misses, DOWN_MISSES);
     goods = 0;
     healthyStreak = 0;
   } else if (current === fallback && allBusy) {
     // Neutral: the supervisor keeps idle slots, so all-busy is not recovery.
   } else {
-    goods += 1;
     misses = 0;
-    if (current === selfHosted) healthyStreak += 1;
+    // The streak only clears flaps, and every failover starts it at 0, so with no flaps it is not counted (#333).
+    if (current === selfHosted && flaps >= 1) {
+      healthyStreak = upTo(healthyStreak, STABLE_TICKS);
+    }
     if (healthyStreak >= STABLE_TICKS) flaps = 0;
+    goods = Math.min(goods + 1, needGoodsFor(flaps));
   }
 
-  const needGoods =
-    flaps >= 1 ? 2 * 2 ** Math.min(flaps - 1, RECOVERY_BACKOFF_CAP) : 2;
+  const needGoods = needGoodsFor(flaps);
   let setVar = null;
   let notify = null;
   let rerunStuck = false;
-  if (unhealthy && misses >= 2 && current === selfHosted) {
+  if (unhealthy && misses >= DOWN_MISSES && current === selfHosted) {
     setVar = fallback;
     notify = "down";
     rerunStuck = true;

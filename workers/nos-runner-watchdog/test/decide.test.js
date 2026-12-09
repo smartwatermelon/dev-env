@@ -108,7 +108,8 @@ test("long_queue_all_busy_unchanged_3_ticks_is_unhealthy", () => {
   }
   assert.deepEqual(
     ticks.map((t) => t.next.sameBusyTicks),
-    [0, 1, 2, 3, 4],
+    // Capped at HUNG_TICKS, the largest value the hung check reads (#333).
+    [0, 1, 2, 3, 3],
   );
   assert.equal(ticks[2].next.misses, 0);
   assert.equal(ticks[3].next.misses, 1);

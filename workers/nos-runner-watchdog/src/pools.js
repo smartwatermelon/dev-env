@@ -64,6 +64,7 @@ function pool(p) {
   return { ...p, messages: messages(p), links: links(p) };
 }
 
+// Strides (#333): repos a quiet tick that mints scans, minus 1. It spends 10 calls first; a repo needs 5 free, costs 2.
 export const POOLS = {
   nos: pool({
     id: "nos",
@@ -76,6 +77,8 @@ export const POOLS = {
     visibility: "private",
     prefix: "",
     cron: "*/10 * * * *",
+    // Reserve 4: a repo starts while used <= 31, at 10, 12, ... 30. 11 repos.
+    scanStride: 10,
     rerunLost: false,
     name: "NOS Linux runners",
     runbook: "nos-runner.md",
@@ -97,6 +100,10 @@ export const POOLS = {
     visibility: "all",
     prefix: "swm-macos:",
     cron: "5,15,25,35,45,55 * * * *",
+    // Reserve 4 + 6 (lost phase): a repo starts while used <= 25, at 10, 12, ... 24. 8 repos.
+    scanStride: 7,
+    // The scan ends at 26; with no state put, lists start at 27, 28, ... 35. 9 lists.
+    lostStride: 8,
     rerunLost: true,
     // Optional: with any App secret missing the tick goes quiet. NOS is not optional, so a lost secret stays loud.
     optional: true,

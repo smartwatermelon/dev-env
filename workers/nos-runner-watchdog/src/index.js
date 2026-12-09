@@ -34,8 +34,50 @@ const NTFY_TRIES = 3;
 const PROBE_COST = 4;
 // Left free by the scan on a rerunLost pool: the lostChecked get, one failed-runs list, one probe.
 const LOST_SHARE = 1 + 1 + PROBE_COST;
-// lostChecked also holds the lost-phase repo cursor under this key; a "<repo>#<runId>" key can never equal it.
+// lostChecked also holds the lost-phase rotation under this key; a "<repo>#<runId>" key can never equal it.
 const CURSOR_KEY = "_cursor";
+// Both pool crons fire every 10 minutes; the tick index numbers the ticks (#333).
+export const PERIOD_MS = 10 * 60000;
+const tickOf = (now) =>
+  Number.isFinite(now) ? Math.floor(now / PERIOD_MS) : 0;
+const mod = (x, n) => (n > 0 ? ((x % n) + n) % n : 0);
+const validRot = (rot) =>
+  Number.isInteger(rot?.base) && Number.isInteger(rot?.tick);
+
+/** Predicted start (not reduced mod n) of a rotation {base, tick} at this tick: base plus one stride per tick. */
+export function predictStart(rot, tick, stride) {
+  return rot.base + Math.max(0, tick - rot.tick) * stride;
+}
+
+/**
+ * Rotation to store after a pass from start that covered done repos, and how far it advanced.
+ * A pass of a full stride keeps the prediction. A shorter one rebases the next tick on the first repo it missed.
+ */
+export function nextRotation(rot, { start, done, n, tick, stride }) {
+  if (n === 0)
+    return { rot: validRot(rot) ? rot : { base: 0, tick }, advance: 0 };
+  if (done >= Math.min(stride, n)) {
+    const kept =
+      validRot(rot) && mod(predictStart(rot, tick, stride), n) === start;
+    return {
+      rot: kept ? rot : { base: start, tick },
+      advance: done >= n ? n : stride,
+    };
+  }
+  return { rot: { base: mod(start + done, n), tick: tick + 1 }, advance: done };
+}
+
+// JSON with sorted keys, so a change of key order alone is not a change.
+function canon(v) {
+  if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+  if (v && typeof v === "object") {
+    const keys = Object.keys(v)
+      .filter((k) => v[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
 
 // Logs name the failed call and status only, never a URL, token or topic.
 const describe = (e) =>
@@ -93,16 +135,31 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
   };
 
   const stateRaw = await kv.get("state");
-  const prev = parseOr(
-    stateRaw,
-    { lastVar: null, misses: 0, goods: 0 },
-    "state",
-  );
+  const stored = parseOr(stateRaw, null, "state");
+  const prev = stored ?? { lastVar: null, misses: 0, goods: 0 };
+  // A missing or corrupt state is always written; otherwise only a changed one (#333).
+  const prevCanon = stored === null ? null : canon(stored);
   const pendingRaw = await kv.get("pendingReruns");
   const pending = parseOr(pendingRaw, [], "pendingReruns");
   // Skip tracking lives outside state, which a skipped tick must not touch. A good tick only reads it.
   const skipsRaw = await kv.get("skips");
   const skips = parseOr(skipsRaw, null, "skips");
+  // Scan rotation: predicted from the tick time, so a quiet tick stores no cursor. Old state's cursor is a base for this tick.
+  const tick = tickOf(now);
+  const rot = validRot(prev.rotation)
+    ? prev.rotation
+    : { base: Number.isInteger(prev.cursor) ? prev.cursor : 0, tick };
+  // A down sweep goes on from where its last pass ended, even after a missed cron run (state is written every sweep tick).
+  const sweeping =
+    prev.lastVar === pool.fallback &&
+    (prev.downSweepLeft ?? 0) > 0 &&
+    Number.isInteger(prev.sweepNext);
+  // After skipped ticks, start where the first of them would have, so the skips leave no repo out.
+  const scanPos = Number.isInteger(skips?.scanPos)
+    ? skips.scanPos
+    : sweeping
+      ? prev.sweepNext
+      : predictStart(rot, tick, pool.scanStride);
   // A drill request sends one test alert after the state put. Value "page" tests the page priority (G3).
   const drill = await kv.get("drill");
   // ntfy.sh drops many Worker connections (522), so retry network errors and 5xx.
@@ -151,7 +208,8 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
         logClass("none", kind);
       }
     }
-    await kv.put("skips", JSON.stringify({ count, notified }));
+    // The skips record (written anyway) keeps the first skipped tick's start for the next good tick.
+    await kv.put("skips", JSON.stringify({ count, notified, scanPos }));
   };
 
   let token = null;
@@ -195,9 +253,8 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
     const runners = await withToken((t) => gh.getRunners(t, fetchFn, pool));
     const varValue = await withToken((t) => gh.getVar(t, fetchFn, pool));
     const canFetch = (n) => budget.canAfford(n + scanReserve);
-    const cursor = prev.cursor ?? 0;
     scan = await withToken((t) =>
-      gh.scanQueue(t, fetchFn, { cursor, canFetch }, pool),
+      gh.scanQueue(t, fetchFn, { cursor: scanPos, canFetch }, pool),
     );
     repoOldest = mergeOldest(scan, prev.repoOldest ?? {});
     const times = Object.values(repoOldest);
@@ -230,22 +287,33 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
       return;
     }
   }
+  const n = scan.all.length;
+  const start = mod(scanPos, n);
+  const rotated = nextRotation(rot, {
+    start,
+    done: scan.repos.length,
+    n,
+    tick,
+    stride: pool.scanStride,
+  });
   // After a down switch, in_progress mimolette jobs stay in the sweep until the rotation covered every repo.
+  // Each tick's pass starts where the last one's prediction ended, so a tick adds only what it advanced.
   const fallback = decision.next.lastVar === pool.fallback;
   const prevLeft = fallback ? (prev.downSweepLeft ?? 0) : 0;
   const downSweep = decision.rerunStuck || prevLeft > 0;
   const downSweepLeft = Math.max(
     0,
-    (decision.rerunStuck ? scan.all.length : prevLeft) - scan.repos.length,
+    (decision.rerunStuck ? n : prevLeft) - rotated.advance,
   );
   // State goes before ntfy: a failed state put loses at most one alert and never sends two.
   const saved = {
     ...decision.next,
-    cursor: scan.nextCursor,
+    rotation: rotated.rot,
     repoOldest,
     downSweepLeft,
+    ...(downSweepLeft > 0 && { sweepNext: mod(start + rotated.advance, n) }),
   };
-  await kv.put("state", JSON.stringify(saved));
+  if (canon(saved) !== prevCanon) await kv.put("state", JSON.stringify(saved));
   // Transitions (down, recovered, online, held) are removed alerts: logged with class none, never sent.
   if (decision.notify) await notify(decision.notify);
   if (decision.page) {
@@ -376,32 +444,45 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
   if (!pool.rerunLost || scan.all.length === 0) return;
   if (stopped || !budget.canAfford(LOST_SHARE)) return;
   const loaded = parseOr(await kv.get("lostChecked"), {}, "lostChecked");
-  const { [CURSOR_KEY]: savedCursor, ...entries } = loaded ?? {};
+  const { [CURSOR_KEY]: savedRot, ...entries } = loaded ?? {};
   const lostChecked = pruneChecked(entries, now);
   let dirty = Object.keys(lostChecked).length !== Object.keys(entries).length;
   const sinceIso = new Date(now - LOST_WINDOW_MS).toISOString();
   // Runs the pending list re-runs (a down-sweep run can fail first) are left to it, so no run gets two re-runs.
   const pendingKeys = new Set([...pending, ...toWrite].map(runKey));
-  // Own cursor: the next tick starts after the last repo listed. Mod n, so a changed repo count is safe.
-  const n = scan.all.length;
-  const prevCursor = Number.isInteger(savedCursor) ? savedCursor : 0;
-  const start = ((prevCursor % n) + n) % n;
-  let cursor = start;
-  const save = () =>
-    kv.put(
+  // Own rotation, as the scan's (an old number is a base). A tick with no lost phase leaves its repos to the next lap.
+  const lostRot = validRot(savedRot)
+    ? savedRot
+    : { base: Number.isInteger(savedRot) ? savedRot : 0, tick };
+  const lostStart = mod(predictStart(lostRot, tick, pool.lostStride), n);
+  let listed = 0;
+  const rotNow = () =>
+    nextRotation(lostRot, {
+      start: lostStart,
+      done: listed,
+      n,
+      tick,
+      stride: pool.lostStride,
+    }).rot;
+  let savedCanon = canon(savedRot ?? null);
+  const save = () => {
+    const r = rotNow();
+    savedCanon = canon(r);
+    return kv.put(
       "lostChecked",
-      JSON.stringify({ ...lostChecked, [CURSOR_KEY]: cursor }),
+      JSON.stringify({ ...lostChecked, [CURSOR_KEY]: r }),
     );
+  };
   let out = false;
   for (let i = 0; i < n && !out; i += 1) {
-    const repo = scan.all[(start + i) % n];
+    const repo = scan.all[(lostStart + i) % n];
     const list = await optional(
       (t) => gh.listFailedRuns(t, repo, sinceIso, fetchFn),
       PROBE_COST,
     );
     if (list.skipped) break;
-    // Listed (or failed): the next tick starts after this repo, even if its probes are cut short.
-    cursor = (start + i + 1) % n;
+    // Listed (or failed): counted as covered, even if its probes are cut short.
+    listed = i + 1;
     if (!list.ok) continue;
     for (const run of list.value) {
       const k = `${repo}#${run.id}`;
@@ -433,7 +514,9 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
       );
     }
   }
-  if ((dirty || cursor !== prevCursor) && budget.canAfford(1)) await save();
+  if ((dirty || canon(rotNow()) !== savedCanon) && budget.canAfford(1)) {
+    await save();
+  }
 }
 
 // A run we cancelled is re-run; a failure only when the down sweep cancelled it (a hung job can fail first).
