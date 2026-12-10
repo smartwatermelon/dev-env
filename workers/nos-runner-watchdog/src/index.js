@@ -274,6 +274,30 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
     selfHosted: pool.label,
     fallback: pool.fallback,
   });
+  // One line per tick for Workers Logs: what the tick saw and decided. Names and counts only; no token, no topic.
+  log(
+    `tick ${JSON.stringify({
+      pool: pool.id,
+      varValue: observed.varValue,
+      runners: observed.runners.map((r) => ({ name: r.name, busy: r.busy })),
+      oldestQueuedMinutes:
+        observed.oldestQueuedMinutes === null
+          ? null
+          : Math.round(observed.oldestQueuedMinutes),
+      repoOldest: Object.keys(repoOldest),
+      scanned: scan.repos.length,
+      total: scan.all.length,
+      scanPos,
+      misses: decision.next.misses,
+      goods: decision.next.goods,
+      sameBusyTicks: decision.next.sameBusyTicks,
+      flaps: decision.next.flaps,
+      setVar: decision.setVar,
+      notify: decision.notify,
+      page: decision.page,
+      rerunStuck: decision.rerunStuck,
+    })}`,
+  );
   if (decision.setVar) {
     try {
       await withToken((t) => gh.setVar(t, decision.setVar, fetchFn, pool));

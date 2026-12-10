@@ -737,3 +737,50 @@ test("scheduled_entry_uses_global_fetch_and_never_logs_secrets", async () => {
     assert.ok(!line.includes(TOPIC) && !line.includes("ghs_cached"), line);
   }
 });
+
+test("tick_logs_one_line_with_what_it_saw_and_decided_and_no_secret", async (t) => {
+  const lines = [];
+  t.mock.method(console, "log", (m) => lines.push(String(m)));
+  const s = setup(world({ repos: { a: [{ id: 1, age: 50 }] } }), {
+    state: st(),
+  });
+  await s.tick();
+  const ticks = lines.filter((l) => l.startsWith("tick "));
+  assert.equal(ticks.length, 1);
+  const o = JSON.parse(ticks[0].slice(5));
+  assert.deepEqual(
+    Object.keys(o).sort(),
+    [
+      "flaps",
+      "goods",
+      "misses",
+      "notify",
+      "oldestQueuedMinutes",
+      "page",
+      "pool",
+      "repoOldest",
+      "rerunStuck",
+      "runners",
+      "sameBusyTicks",
+      "scanPos",
+      "scanned",
+      "setVar",
+      "total",
+      "varValue",
+    ].sort(),
+  );
+  assert.equal(o.pool, "nos");
+  assert.equal(o.varValue, "mimolette");
+  assert.ok(Array.isArray(o.runners));
+  for (const r of o.runners) {
+    assert.deepEqual(Object.keys(r).sort(), ["busy", "name"]);
+  }
+  assert.equal(Number.isInteger(o.oldestQueuedMinutes), true);
+  assert.deepEqual(o.repoOldest, [full("a")]);
+  assert.equal(o.scanned <= o.total, true);
+  assert.equal(o.scanPos, 0);
+  assert.equal(o.setVar, null);
+  for (const l of lines) {
+    assert.ok(!l.includes(TOPIC) && !l.includes("ghs_cached"), l);
+  }
+});
