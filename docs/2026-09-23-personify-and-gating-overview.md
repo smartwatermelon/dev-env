@@ -58,6 +58,8 @@ sources' own comments. This document collects them in one place.
 3. `pr-review` 1.4.0 (`SKILL.md:252`) and `calibrate-register` still run
    dumbify after personify. Personify 2.0 calls that follow-up pass stale,
    and dumbify rewrites the bytes, so a stamp would no longer match.
+   Update 2026-12-10: pr-review 1.5.0 removed the dumbify pass. The `calibrate-register`
+   skill was not found on ASIAGO, so its state is not checked.
 4. `VOICE.example.md:11` still carries 1.x wording ("the pattern list becomes
    a backstop").
 5. Under Desktop the key lookup may fail. `pangram_check.py` resolves

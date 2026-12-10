@@ -469,10 +469,10 @@ flags as unused are load-bearing:
 | --- | --- | --- | --- |
 | `comprehensive-review` | 0 uses, prunable | **Keep** | `run-review.sh` invokes `comprehensive-review:comprehensive-review-code-reviewer` on every commit |
 | `code-critic` | not listed | **Keep** | Supplies `adversarial-reviewer`; no built-in equivalent |
-| `dumbify` | 0 uses, 21 days | **Keep** | `pr-review` phase 5 chains into it |
+| `dumbify` | 0 uses, 21 days | **Archived** | Archived 2026-09-23 and no longer in use. Personify replaced it. |
 | `asd-ste100` | 0 uses, never | **Keep** | `CLAUDE.md` applies it as a standing preference without invoking it |
 | `ci-workflows` | 65 uses, 19 days | **Keep** | `/autofix-pr` is web-session-only, not a replacement |
-| `pr-review` | 1 use, ~340 ctx | **Review** | Overlaps `/code-review <PR#>`, but adds pending-review staging and the personify/dumbify chain |
+| `pr-review` | 1 use, ~340 ctx | **Review** | Overlaps `/code-review <PR#>`, but adds pending-review staging and the personify pass |
 | `calibrate-register` | 0 uses, never | **Candidate** | User skill, never invoked |
 
 **Disabling a plugin on a 0-use reading would break the enforcement layer while
