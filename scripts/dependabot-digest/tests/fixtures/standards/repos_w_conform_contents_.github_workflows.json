@@ -1,0 +1,22 @@
+[
+  {
+    "name": "standards-check.yml",
+    "path": ".github/workflows/standards-check.yml",
+    "type": "file"
+  },
+  {
+    "name": "dependabot-auto-merge.yml",
+    "path": ".github/workflows/dependabot-auto-merge.yml",
+    "type": "file"
+  },
+  {
+    "name": "ci.yml",
+    "path": ".github/workflows/ci.yml",
+    "type": "file"
+  },
+  {
+    "name": "README.md",
+    "path": "README.md",
+    "type": "file"
+  }
+]

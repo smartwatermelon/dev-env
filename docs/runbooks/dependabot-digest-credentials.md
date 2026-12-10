@@ -109,6 +109,35 @@ scripts did not crash; only the diff shows the workflow saw the same fleet you
 can see. The collector's private-repo probe catches a credential that lost private
 access, but it cannot catch one that was scoped to the wrong owner.
 
+## Workflow standard
+
+The digest's "Workflow standard" section checks every live repository for the
+standard caller workflows and `.github/dependabot.yml`. Two tracked files drive it:
+
+- `scripts/dependabot-digest/workflow-standard.json`: the standard, copied from
+  `smartwatermelon/repo-template`. It names the required caller files, the
+  floating tag each reusable workflow must be called at, and the `dependabot.yml`
+  properties. When the template or a floating tag changes, edit this file.
+- `scripts/dependabot-digest/workflow-exceptions.tsv`: the repositories excused
+  from it. A repository that is off the standard and not listed here appears in
+  the daily digest under "Off the standard and not excepted".
+
+To add an exception, add one line with four fields separated by single tabs:
+`owner/repo`, scope, reason, and the date of the decision (`YYYY-MM-DD`). The
+scopes are `all` (no standard set expected), `dependabot-schedule` (an interval
+other than daily), and `canary-pin:<caller path>` (that caller may pin an exact
+tag; a pin behind the floating tag is still flagged). The header of the file
+repeats this. Check the file with `bash scripts/dependabot-digest/exceptions.sh`;
+the test suite also checks it, so a malformed row fails CI. If a malformed list
+reaches `main`, the section reads "Not checked" and the run fails after publishing.
+
+The digest also lists stale rows: a repository that is archived or gone, or a
+partial scope that no longer waives anything. Remove those rows.
+
+The reads need only `Contents: read`. A repository whose files cannot be read
+shows as "could not be read", never as conforming. `dependabot.yml` is parsed with
+`yq`, which hosted runners ship.
+
 ## If the digest goes stale
 
 GitHub disables scheduled workflows in public repositories after 60 days with

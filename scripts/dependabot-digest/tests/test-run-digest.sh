@@ -117,6 +117,19 @@ else
   _fail "an empty queue did not render correctly"
 fi
 
+# A malformed workflow exception list still publishes, then fails the run.
+printf 'w/a\tall\n' >"${WORK}/bad-exceptions.tsv"
+bad_out="$(PATH="${BIN}:${PATH}" DIGEST_OWNERS="one" DIGEST_TOKEN_ONE="t" \
+  DIGEST_WORKFLOW_EXCEPTIONS="${WORK}/bad-exceptions.tsv" \
+  bash "${DIR}/run-digest.sh" --dry-run 2>"${WORK}/badexc.err")"
+bad_rc=$?
+if [[ "${bad_rc}" -ne 0 ]] && grep -q 'workflow-exceptions.tsv is malformed' "${WORK}/badexc.err" \
+  && grep -q 'Not checked: the exception list is malformed' <<<"${bad_out}"; then
+  _pass "a malformed exception list renders as not checked and fails the run"
+else
+  _fail "a malformed exception list did not fail loudly (exit ${bad_rc})"
+fi
+
 # A populated queue must be surveyed and rendered, not merely "not crash".
 # This is the positive case that proves the failure assertions above are not
 # passing for the trivial reason that nothing ever works.

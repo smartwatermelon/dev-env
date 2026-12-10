@@ -1,0 +1,6 @@
+{
+  "type": "file",
+  "path": ".github/workflows/ci.yml",
+  "encoding": "base64",
+  "content": "bmFtZTogQ0kKb246IHB1c2gKam9iczoKICB0OgogICAgcnVucy1vbjogdWJ1bnR1LWxhdGVzdAogICAgc3RlcHM6CiAgICAgIC0gdXNlczogYWN0aW9ucy9jaGVja291dEB2NAojIHVzZXM6IHNtYXJ0d2F0ZXJtZWxvbi9naXRodWItd29ya2Zsb3dzLy5naXRodWIvd29ya2Zsb3dzL2F1dG8tdGFnLnltbEB2MA=="
+}

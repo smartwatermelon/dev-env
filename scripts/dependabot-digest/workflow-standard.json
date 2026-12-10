@@ -1,0 +1,27 @@
+{
+  "about": "The standard workflow set every fleet repo carries, copied from smartwatermelon/repo-template. Change it here when the template or a floating tag changes. Read by standards.sh; exceptions: workflow-exceptions.tsv.",
+  "reusableRepo": "smartwatermelon/github-workflows",
+  "floatingTags": {
+    "standards-check": "standards-check-v1",
+    "dependabot-auto-merge": "dependabot-auto-merge/v3",
+    "semgrep-scan": "semgrep-scan-v1",
+    "netlify-site-checks": "netlify-site-checks-v1",
+    "auto-tag": "auto-tag-v1"
+  },
+  "requiredCallers": [
+    {
+      "path": ".github/workflows/standards-check.yml",
+      "workflow": "standards-check"
+    },
+    {
+      "path": ".github/workflows/dependabot-auto-merge.yml",
+      "workflow": "dependabot-auto-merge"
+    }
+  ],
+  "dependabot": {
+    "ecosystem": "github-actions",
+    "interval": "daily",
+    "cooldownDays": 3,
+    "ignore": "smartwatermelon/github-workflows*"
+  }
+}

@@ -644,6 +644,137 @@ _has 'No gaps: every surveyed repository has Dependabot security updates on or i
 _has '| [o/legacy](https://github.com/o/legacy) | UNREADABLE: no security-updates result recorded |' \
   "a record without a securityUpdates field is unreadable, not on" "${WORK}/legacy.md"
 
+# Workflow standard, owner w: findings from standards.sh, exceptions in render.sh.
+command -v yq >/dev/null 2>&1 || _fail "yq is not installed; the dependabot.yml cases below cannot pass"
+wout="${WORK}/w.ndjson"
+survey w >"${wout}" 2>"${WORK}/w.err" || _fail "standards.sh exited non-zero for owner w"
+_wf() { # _wf <repo> <jq test on .workflows> <label>
+  if jq -e --arg r "$1" "select(.repo == \$r) | .workflows | $2" "${wout}" >/dev/null 2>&1; then
+    _pass "$3"
+  else
+    _fail "$3 (workflows: $(jq -c --arg r "$1" 'select(.repo == $r) | .workflows' "${wout}" || true))"
+  fi
+}
+_wf w/conform '.state == "read" and .findings == []' \
+  "floating callers and a template dependabot.yml have no findings; a commented-out uses: line is ignored"
+_wf w/missing '.state == "read" and ([.findings[].message] == ["no .github/workflows/dependabot-auto-merge.yml"])' \
+  "a missing required caller is a finding"
+_wf w/wrongtag '[.findings[] | select(.kind == "wrong-ref" and .waiver == null)] | length == 1' \
+  "a caller on a tag outside its family is wrong and cannot be waived"
+_wf w/fullex '[.findings[].kind] == ["missing", "missing", "missing"]' \
+  "no workflows directory and no dependabot.yml (404) are findings, not unreadable"
+_wf w/partial '[.findings[] | .waiver] == ["dependabot-schedule"]' \
+  "a weekly schedule is one finding, waivable by dependabot-schedule"
+_wf w/canary '([.findings[] | select(.kind == "exact-pin") | .waiver] | sort)
+    == ["canary-pin:.github/workflows/dependabot-auto-merge.yml", "canary-pin:.github/workflows/semgrep-scan.yml"]
+  and ([.findings[] | select(.kind == "behind")] | length == 1 and .[0].waiver == null)' \
+  "exact pins are waivable per caller file; a pin behind its floating tag is not"
+_wf w/yaml '[.findings[].kind] == ["unknown-workflow"]' \
+  "dependabot.yaml is read when dependabot.yml is absent; an unlisted reusable workflow is a finding"
+_wf w/baddep '[.findings[].message] | length == 2 and (.[0] | test("does not ignore")) and (.[1] | test("default-days 7"))' \
+  "a dependabot.yml without the ignore or with another cooldown is off the standard"
+_wf w/unread '.state == "unreadable" and (.detail | test("HTTP 403"))' \
+  "a refused workflows listing is unreadable, not conforming"
+old_rec="$(jq -c 'select(.repo == "w/old") | [.state, .workflows]' "${wout}")"
+if [[ "${old_rec}" == '["archived",null]' ]]; then
+  _pass "an archived repo is not probed"
+else
+  _fail "an archived repo was probed: ${old_rec}"
+fi
+
+# The real tracked list must load; a bad edit fails here, in CI, before merge.
+if real="$(bash "${DIR}/exceptions.sh" 2>"${WORK}/real.err")" \
+  && jq -e 'length > 0 and all(.[]; .reason != "")' >/dev/null <<<"${real}"; then
+  _pass "the tracked workflow-exceptions.tsv is valid"
+else
+  _fail "the tracked workflow-exceptions.tsv does not load: $(<"${WORK}/real.err")"
+fi
+if jq -e '(.floatingTags | length) > 0 and (.requiredCallers | length) > 0' "${DIR}/workflow-standard.json" >/dev/null 2>&1; then
+  _pass "the tracked workflow-standard.json parses"
+else
+  _fail "the tracked workflow-standard.json does not parse"
+fi
+
+exc="${WORK}/exceptions.tsv"
+{
+  echo '# test list; the mixed case and blank line are deliberate'
+  echo
+  printf '%s\t%s\t%s\t%s\n' \
+    w/FullEx all "nothing here by design" 2026-12-10 \
+    w/partial dependabot-schedule "weekly by decision" 2026-12-10 \
+    w/canary canary-pin:.github/workflows/dependabot-auto-merge.yml "gate canary" 2026-12-10 \
+    w/conform dependabot-schedule "no longer needed" 2026-12-01 \
+    w/old all "archived since" 2026-12-01 \
+    w/gone all "deleted since" 2026-12-01 \
+    z/elsewhere all "owner not surveyed" 2026-12-01
+} >"${exc}"
+wsurvey="${WORK}/wsurvey.ndjson"
+cat "${wout}" >"${wsurvey}"
+echo '{"owner":"z","repo":null,"state":"unlisted","detail":"x","annotations":[]}' >>"${wsurvey}"
+# A record from emit's fallback or an older survey has no workflows field.
+echo '{"owner":"w","repo":"w/legacy","state":"unreadable","detail":"x","annotations":[]}' >>"${wsurvey}"
+wbody="${WORK}/w.md"
+: | bash "${DIR}/render.sh" --standards "${wsurvey}" --exceptions "${exc}" >"${wbody}" 2>"${WORK}/wr.err"
+wsec="$(sed -n '/^## Workflow standard/,/^## Branch protection/p' "${wbody}")"
+_in() { if [[ "${wsec}" == *"$1"* ]]; then _pass "$2"; else _fail "$2 (missing: $1)"; fi; }
+_out() { if [[ "${wsec}" != *"$1"* ]]; then _pass "$2"; else _fail "$2 (found: $1)"; fi; }
+_in '**10 repositories checked**: 2 conform, 1 excepted in full, **5 off the standard, 2 could not be read.**' \
+  "the counts add up; unreadable is its own count"
+off_rows="$(grep '^| \[w/' <<<"${wsec}" | cut -d'|' -f2 | tr -d ' ' | tr '\n' ' ')"
+if [[ "${off_rows}" == "[w/baddep](https://github.com/w/baddep) [w/canary](https://github.com/w/canary) [w/missing](https://github.com/w/missing) [w/wrongtag](https://github.com/w/wrongtag) [w/yaml](https://github.com/w/yaml) " ]]; then
+  _pass "exactly the unexcepted off-standard repos are listed"
+else
+  _fail "off-standard rows are wrong: ${off_rows}"
+fi
+_in 'semgrep-scan/v1.2.0 is behind semgrep-scan-v1' "a canary pin behind its floating tag is flagged"
+_out 'pins exact tag dependabot-auto-merge/v3.3.4' "the excepted canary pin is not flagged"
+_in '(excepted only for: canary-pin:.github/workflows/dependabot-auto-merge.yml)' "a partial exception is named beside what it does not cover"
+_out '[w/partial]' "a gap covered by a partial exception is not listed"
+_out '[w/fullex]' "a full exception matches regardless of letter case"
+_in '- [w/unread](https://github.com/w/unread): cannot list .github/workflows' "an unreadable repo is listed as could not read"
+_in '- [w/legacy](https://github.com/w/legacy): no workflow result recorded' "a record without a workflows field is unreadable, not conforming"
+_in '**7 listed exceptions** for 7 repositories' "the exception count is one line"
+_in "- w/conform (\`dependabot-schedule\`, line 6): waives nothing" "an exception whose gap is gone is stale"
+_in "- w/old (\`all\`, line 7): archived" "an exception for an archived repo is stale"
+_in "- w/gone (\`all\`, line 8): not among the repositories" "an exception for a repo that no longer exists is stale"
+_out 'z/elsewhere (' "an exception under an unsurveyed owner is never called stale"
+_in '**Exceptions not checked**, because their owner was not surveyed: z/elsewhere.' "an exception under an unsurveyed owner is named as unchecked"
+_out '- w/partial (' "a partial exception still in use is not stale"
+_out 'No gaps' "a section with gaps never claims none"
+
+# A malformed list fails loudly in every form, and the section says nothing was judged.
+_bad() { # _bad <label> <line> <stderr pattern>
+  printf '%s\n' "$2" >"${WORK}/bad.tsv"
+  if bash "${DIR}/exceptions.sh" "${WORK}/bad.tsv" >"${WORK}/bad.out" 2>"${WORK}/bad.err"; then
+    _fail "$1: accepted ($(<"${WORK}/bad.out"))"
+  elif grep -q "line 1: $3" "${WORK}/bad.err"; then
+    _pass "$1"
+  else
+    _fail "$1: wrong message: $(<"${WORK}/bad.err")"
+  fi
+}
+_bad "a row with three fields is refused" $'w/a\tall\t2026-12-10' "want 4 tab-separated fields"
+_bad "an empty field is refused" $'w/a\tall\t\t2026-12-10' "want 4 tab-separated fields"
+_bad "an unknown scope is refused" $'w/a\tsome\twhy\t2026-12-10' "unknown scope"
+_bad "a canary pin outside .github/workflows is refused" $'w/a\tcanary-pin:x.yml\twhy\t2026-12-10' "unknown scope"
+_bad "a bad date is refused" $'w/a\tall\twhy\t10 Dec' "date"
+_bad "a repo without an owner is refused" $'a\tall\twhy\t2026-12-10' "repo"
+_bad "a blank reason is refused" $'w/a\tall\t \t2026-12-10' "no reason"
+printf '%s\n' $'w/a\tall\twhy\t2026-12-10' $'W/A\tdependabot-schedule\twhy\t2026-12-10' \
+  $'w/b\tall\twhy\t2026-12-10' $'w/b\tall\tagain\t2026-12-10' >"${WORK}/bad.tsv"
+if ! bash "${DIR}/exceptions.sh" "${WORK}/bad.tsv" >/dev/null 2>"${WORK}/bad.err" \
+  && grep -q 'line 2: w/a also has scope all' "${WORK}/bad.err" && grep -q 'line 4: w/b all repeats line 3' "${WORK}/bad.err"; then
+  _pass "a repeated row and a partial row beside all are refused"
+else
+  _fail "repeats were not refused: $(<"${WORK}/bad.err")"
+fi
+: | bash "${DIR}/render.sh" --standards "${wsurvey}" --exceptions "${WORK}/bad.tsv" >"${WORK}/badx.md" 2>/dev/null
+wsec="$(sed -n '/^## Workflow standard/,/^## Branch protection/p' "${WORK}/badx.md")"
+_in '**Not checked: the exception list is malformed.**' "a malformed list renders as not checked"
+_in '- exceptions.sh: bad.tsv line 4:' "the section names the bad lines"
+_out 'off the standard,' "a malformed list never yields counts"
+_out '[w/missing]' "a malformed list lists no repository as off the standard"
+
 if [[ "${fail}" -eq 0 ]]; then
   echo "test-standards: all assertions passed"
 else

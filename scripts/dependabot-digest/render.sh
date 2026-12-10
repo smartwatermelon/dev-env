@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Render classify.sh output as the Markdown body of the digest issue.
 #
-# Usage: render.sh [--run-url URL] [--standards FILE] < classified.ndjson > body.md
-# --standards takes standards.sh output.
+# Usage: render.sh [--run-url URL] [--standards FILE] [--exceptions FILE]
+#   < classified.ndjson > body.md
 #
 # The body leads with what a human must do and states, per PR, the fact that
 # put it in its bucket. It never says a PR will merge: the merge path runs
@@ -11,12 +11,20 @@
 set -uo pipefail
 unset CDPATH
 
+HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WF_LINK="https://github.com/${DIGEST_SOURCE_REPO:-smartwatermelon/dev-env}/blob/main/scripts/dependabot-digest"
+errf="$(mktemp)"
+trap 'rm -f "${errf}"' EXIT
+
 run_url=""
 standards_file=""
+# --standards: standards.sh output. --exceptions: default as in exceptions.sh.
+exceptions_file=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --run-url) run_url="${2-}"; shift 2 ;;
     --standards) standards_file="${2-}"; shift 2 ;;
+    --exceptions) exceptions_file="${2-}"; shift 2 ;;
     *) echo "render.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -347,6 +355,140 @@ render_standards() {
   fi
 }
 
+# Workflow standard: findings minus exceptions. Unreadable never conforms;
+# stale rows are named.
+read -r -d '' wf_view <<'JQ'
+def lc: ascii_downcase;
+[.[] | select(type == "object")] as $all
+| [$all[] | select(.repo == null and .state == "unlisted") | .owner | lc] as $unlisted
+| ([$all[] | select(.repo | type == "string") | .owner | lc] | unique) as $seen
+| [$all[] | select(.repo | type == "string")] as $repos
+| [$repos[] | select(.state != "archived")
+   | .w = (if (.workflows | type) == "object" and (.workflows.state | type) == "string"
+              and (.workflows.findings | type) == "array"
+           then .workflows else {state: "unreadable", detail: "no workflow result recorded", findings: []} end)
+   | (.repo | lc) as $k
+   | .scopes = [$exc[] | select((.repo | lc) == $k) | .scope]
+   | .scopes as $sc
+   | .open = [.w.findings[] | select(.waiver as $v | ($sc | index($v)) == null)]
+   | .verdict = (if ($sc | index("all")) != null then "excepted"
+                 elif .w.state != "read" then "unreadable"
+                 elif (.open | length) > 0 then "off"
+                 else "conforms" end)] as $judged
+| {judged: $judged,
+   unlisted: $unlisted,
+   unknown: [$exc[] | select((.repo | lc | split("/")[0]) as $o
+                             | ($unlisted | index($o)) != null or ($seen | index($o)) == null)],
+   stale: [$exc[] | (.repo | lc) as $k | ($k | split("/")[0]) as $o | .scope as $s
+     | if ($unlisted | index($o)) != null or ($seen | index($o)) == null then empty
+       else ([$repos[] | select((.repo | lc) == $k)] | first) as $r
+       | ([$judged[] | select((.repo | lc) == $k)] | first) as $j
+       | if $r == null then . + {why: "not among the repositories the digest can read: deleted, renamed or transferred"}
+         elif $r.state == "archived" then . + {why: "archived"}
+         elif $s == "all" or $j == null or $j.w.state != "read" then empty
+         elif any($j.w.findings[]; .waiver == $s) then empty
+         else . + {why: "waives nothing: the repository no longer has that gap"} end
+       end]}
+JQ
+
+render_workflows() {
+  local file="$1" exc view checked conforms excepted off unread rows n_exc n_exc_repos stale unknown owners
+  local spec_link="${WF_LINK}/workflow-standard.json" exc_link="${WF_LINK}/workflow-exceptions.tsv"
+  echo "## Workflow standard"
+  echo
+  if ! exc="$(bash "${HERE}/exceptions.sh" ${exceptions_file:+"${exceptions_file}"} 2>"${errf}")" \
+    || [[ -z "${exc}" ]]; then
+    echo "**Not checked: the exception list is malformed.** [workflow-exceptions.tsv](${exc_link}) could not be loaded, so no repository was judged. Fix these lines:"
+    echo
+    sed 's/^/- /' "${errf}"
+    echo
+    return 0
+  fi
+  if [[ ! -r "${file}" ]] || ! jq -e -s 'type == "array"' "${file}" >/dev/null 2>&1; then
+    echo "**Not checked.** The survey produced no readable result, so no repository's workflows were verified."
+    echo
+    return 0
+  fi
+  if ! view="$(jq -cs --argjson exc "${exc}" "${wf_view}" "${file}" 2>/dev/null)" || [[ -z "${view}" ]]; then
+    echo "**Not checked.** The survey output could not be summarized, so no repository's workflows were verified."
+    echo
+    return 0
+  fi
+  checked="$(jq '.judged | length' <<<"${view}")"
+  conforms="$(jq '[.judged[] | select(.verdict == "conforms")] | length' <<<"${view}")"
+  excepted="$(jq '[.judged[] | select(.verdict == "excepted")] | length' <<<"${view}")"
+  off="$(jq '[.judged[] | select(.verdict == "off")] | length' <<<"${view}")"
+  unread="$(jq '[.judged[] | select(.verdict == "unreadable")] | length' <<<"${view}")"
+  echo "Whether each live repository carries the standard caller workflows and \`dependabot.yml\` from [workflow-standard.json](${spec_link}), on the floating tags. Exceptions, each with a reason, are in [workflow-exceptions.tsv](${exc_link})."
+  echo
+  if [[ "${checked}" -eq 0 ]]; then
+    echo "**No repository was surveyed**, so no workflows were verified."
+    echo
+  else
+    echo "**${checked} repositories checked**: ${conforms} conform, ${excepted} excepted in full, **${off} off the standard, ${unread} could not be read.**"
+    echo
+  fi
+  if [[ "${off}" -gt 0 ]]; then
+    echo "### Off the standard and not excepted"
+    echo
+    echo "Fix the repository, or add a row with the reason to the exception list."
+    echo
+    if ! rows="$(jq -r '
+      def cell: tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
+      .judged | sort_by(.repo)[] | select(.verdict == "off")
+      | "| [" + .repo + "](https://github.com/" + .repo + ") | "
+        + ([.open[].message | cell] | join("; "))
+        + (if (.scopes | length) > 0 then " (excepted only for: " + (.scopes | join(", ")) + ")" else "" end) + " |"
+    ' <<<"${view}")" || [[ -z "${rows}" ]]; then
+      echo "**${off} repositories are off the standard, but listing them failed.** See the run log."
+    else
+      echo "| Repo | What is missing or wrong |"
+      echo "| --- | --- |"
+      echo "${rows}"
+    fi
+    echo
+  elif [[ "${checked}" -gt 0 && "${unread}" -eq 0 ]]; then
+    echo "No gaps: every repository conforms or is excepted."
+    echo
+  fi
+  if [[ "${unread}" -gt 0 ]]; then
+    echo "### Workflows could not be read"
+    echo
+    echo "Their workflows are unknown: not conforming, not off the standard."
+    echo
+    rows="$(jq -r '
+      def cell: tostring | gsub("[\r\n]+"; " ");
+      .judged | sort_by(.repo)[] | select(.verdict == "unreadable")
+      | "- [" + .repo + "](https://github.com/" + .repo + "): " + ((.w.detail // "no detail") | cell)
+    ' <<<"${view}" 2>/dev/null)"
+    echo "${rows:-**${unread} repositories, but listing them failed.** See the run log.}"
+    echo
+  fi
+  n_exc="$(jq 'length' <<<"${exc}")"
+  n_exc_repos="$(jq '[.[].repo | ascii_downcase] | unique | length' <<<"${exc}")"
+  echo "**${n_exc} listed exceptions** for ${n_exc_repos} repositories: [workflow-exceptions.tsv](${exc_link})."
+  echo
+  stale="$(jq -r '.stale[] | "- " + .repo + " (`" + .scope + "`, line " + (.line | tostring) + "): " + .why' <<<"${view}" 2>/dev/null)"
+  if [[ -n "${stale}" ]]; then
+    echo "### Stale exceptions"
+    echo
+    echo "Remove these rows, or correct them, so the list stays true."
+    echo
+    echo "${stale}"
+    echo
+  fi
+  unknown="$(jq -r '[.unknown[].repo] | join(", ")' <<<"${view}" 2>/dev/null)"
+  owners="$(jq -r '.unlisted | join(", ")' <<<"${view}" 2>/dev/null)"
+  if [[ -n "${owners}" ]]; then
+    echo "**Not listed, so not surveyed:** ${owners}. Their workflows are unknown."
+    echo
+  fi
+  if [[ -n "${unknown}" ]]; then
+    echo "**Exceptions not checked**, because their owner was not surveyed: ${unknown}."
+    echo
+  fi
+}
+
 # dev-env#211. An unreadable repo is never counted as protected or as
 # unprotected; if none was read, say so.
 render_protection() {
@@ -642,6 +784,7 @@ if [[ -n "${standards_file}" ]]; then
     echo
   fi
   render_standards "${standards_file}"
+  render_workflows "${standards_file}"
   render_protection "${standards_file}"
   render_codeql "${standards_file}"
   render_setting alerts "Dependabot alerts" "Dependabot security alerts" \

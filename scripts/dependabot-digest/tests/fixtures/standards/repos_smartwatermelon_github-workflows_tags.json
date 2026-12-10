@@ -1,0 +1,34 @@
+[
+  [
+    {
+      "name": "dependabot-auto-merge/v3",
+      "commit": {
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "dependabot-auto-merge/v3.3.4",
+      "commit": {
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "name": "semgrep-scan-v1",
+      "commit": {
+        "sha": "cccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    {
+      "name": "semgrep-scan/v1.2.0",
+      "commit": {
+        "sha": "dddddddddddddddddddddddddddddddddddddddd"
+      }
+    },
+    {
+      "name": "standards-check-v1",
+      "commit": {
+        "sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      }
+    }
+  ]
+]
