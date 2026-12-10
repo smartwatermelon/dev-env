@@ -1,0 +1,6 @@
+{
+  "type": "file",
+  "path": ".github/workflows/semgrep-scan.yml",
+  "encoding": "base64",
+  "content": "am9iczoKICBzZW1ncmVwOgogICAgdXNlczogc21hcnR3YXRlcm1lbG9uL2dpdGh1Yi13b3JrZmxvd3MvLmdpdGh1Yi93b3JrZmxvd3Mvc2VtZ3JlcC1zY2FuLnltbEBzZW1ncmVwLXNjYW4vdjEuMi4w"
+}

@@ -1,0 +1,19 @@
+# Repositories excused from the standard workflow set in workflow-standard.json.
+# The daily Dependabot digest flags every live repository that is off the
+# standard and not covered here, and names rows that have gone stale.
+#
+# One row per exception, four fields separated by single tabs:
+#   owner/repo  scope  reason  date (YYYY-MM-DD, when it was decided)
+# Scopes:
+#   all                    no standard set expected
+#   dependabot-schedule    dependabot.yml may use an interval other than daily
+#   canary-pin:<caller>    that caller file may pin an exact tag of its family;
+#                          a pin behind the floating tag is still flagged
+# Lines that start with # are comments. exceptions.sh validates this file.
+smartwatermelon/claude-config-backup	all	Backup data only; runs standards-check but no gate or Dependabot	2026-12-10
+smartwatermelon/github-workflows	all	Source of the reusable workflows: its standards-check.yml and dependabot-auto-merge.yml are the definitions, its self callers use a local path or an exact canary tag, and dependabot.yml has no cooldown by decision (github-workflows#123)	2026-12-10
+twistedmelonman/dotfiles	all	Public fork; Actions has no registered workflows, so its inherited callers never run	2026-12-10
+twistedmelonman/Instapaper-MCP	all	Public fork of a third-party project; no workflows	2026-12-10
+nightowlstudiollc/dotfiles	all	Fork used for the fork-PR drill; Actions has no registered workflows	2026-12-10
+nightowlstudiollc/kebab-tax	dependabot-schedule	Weekly Dependabot schedule, by the owner's decision	2026-12-07
+nightowlstudiollc/reliquarist	canary-pin:.github/workflows/dependabot-auto-merge.yml	Private canary for the auto-merge gate: pins the exact gate tag by design	2026-12-10

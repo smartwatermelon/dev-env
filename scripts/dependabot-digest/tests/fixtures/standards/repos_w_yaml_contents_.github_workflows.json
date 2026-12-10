@@ -1,0 +1,17 @@
+[
+  {
+    "name": "standards-check.yml",
+    "path": ".github/workflows/standards-check.yml",
+    "type": "file"
+  },
+  {
+    "name": "dependabot-auto-merge.yml",
+    "path": ".github/workflows/dependabot-auto-merge.yml",
+    "type": "file"
+  },
+  {
+    "name": "assistant.yml",
+    "path": ".github/workflows/assistant.yml",
+    "type": "file"
+  }
+]

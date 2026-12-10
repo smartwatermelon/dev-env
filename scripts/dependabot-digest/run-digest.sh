@@ -93,6 +93,16 @@ if ! bash "${HERE}/render.sh" "${render_args[@]}" <"${classified}" >"${body}"; t
   exit 1
 fi
 
+# A malformed exception list renders as "not checked"; the run still fails
+# after publishing, so the bad edit is not missed.
+final_rc=0
+if ! bash "${HERE}/exceptions.sh" >/dev/null; then
+  exc_msg="::error::scripts/dependabot-digest/workflow-exceptions.tsv is malformed; the workflow standard was not checked"
+  # A dry run prints the body on stdout, so the message goes to stderr there.
+  if [[ "${dry_run}" == "true" ]]; then echo "${exc_msg}" >&2; else echo "${exc_msg}"; fi
+  final_rc=1
+fi
+
 # The title claims a queue state, so it must never be computed from a failed
 # read. grep -c exits 1 on a file with no matching lines and 2 when the file
 # cannot be read: those are different facts, and swallowing both with `|| true`
@@ -146,7 +156,7 @@ if [[ "${dry_run}" == "true" ]]; then
   cat "${body}"
   [[ "${nm_count}" -gt 0 || "${head_red_count}" -gt 0 ]] \
     && echo "run-digest.sh: dry run; would push an ntfy alert for ${nm_count} PRs, ${head_red_count} red default branches" >&2
-  exit 0
+  exit "${final_rc}"
 fi
 
 upserted="$(GH_TOKEN="${issue_token}" bash "${HERE}/upsert-issue.sh" "${ISSUE_REPO}" "${title}" <"${body}")" || exit $?
@@ -159,7 +169,7 @@ elif [[ "${upserted}" =~ ^created\ (https://[^[:space:]]+)$ ]]; then
   issue_url="${BASH_REMATCH[1]}"
 fi
 
-[[ "${nm_count}" -eq 0 && "${head_red_count}" -eq 0 ]] && exit 0
+[[ "${nm_count}" -eq 0 && "${head_red_count}" -eq 0 ]] && exit "${final_rc}"
 # The topic is the secret. It goes only in the URL; curl output is discarded
 # so no error can echo it.
 if [[ -z "${NTFY_TOPIC-}" ]]; then
@@ -190,3 +200,4 @@ if ! printf '%s' "${nm_lines:-see the digest issue}" | curl -fsS --max-time 20 -
   exit 1
 fi
 echo "ntfy: sent priority ${priority}: ${nm_title}"
+exit "${final_rc}"

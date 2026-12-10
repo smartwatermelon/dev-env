@@ -1,0 +1,6 @@
+{
+  "type": "file",
+  "path": ".github/workflows/dependabot-auto-merge.yml",
+  "encoding": "base64",
+  "content": "bmFtZTogRGVwZW5kYWJvdCBBdXRvLU1lcmdlCm9uOiBwdWxsX3JlcXVlc3RfdGFyZ2V0CmpvYnM6CiAgZGVwZW5kYWJvdC1hdXRvLW1lcmdlOgogICAgdXNlczogInNtYXJ0d2F0ZXJtZWxvbi9naXRodWItd29ya2Zsb3dzLy5naXRodWIvd29ya2Zsb3dzL2RlcGVuZGFib3QtYXV0by1tZXJnZS55bWxAZGVwZW5kYWJvdC1hdXRvLW1lcmdlL3YzLjMuNCIKICAgIHdpdGg6CiAgICAgIHNhbml0eV9jaGVja3M6IHg="
+}

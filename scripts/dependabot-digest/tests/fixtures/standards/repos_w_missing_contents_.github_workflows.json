@@ -1,0 +1,7 @@
+[
+  {
+    "name": "standards-check.yml",
+    "path": ".github/workflows/standards-check.yml",
+    "type": "file"
+  }
+]

@@ -1,0 +1,6 @@
+{
+  "type": "file",
+  "path": ".github/dependabot.yml",
+  "encoding": "base64",
+  "content": "dmVyc2lvbjogMgp1cGRhdGVzOgogIC0gcGFja2FnZS1lY29zeXN0ZW06ICJnaXRodWItYWN0aW9ucyIKICAgIGRpcmVjdG9yeTogIi8iCiAgICBzY2hlZHVsZToKICAgICAgaW50ZXJ2YWw6ICJkYWlseSIKICAgIGNvb2xkb3duOgogICAgICBkZWZhdWx0LWRheXM6IDMKICAgIGlnbm9yZToKICAgICAgLSBkZXBlbmRlbmN5LW5hbWU6ICJzbWFydHdhdGVybWVsb24vZ2l0aHViLXdvcmtmbG93cyoiCiAgLSBwYWNrYWdlLWVjb3N5c3RlbTogbnBtCiAgICBkaXJlY3Rvcnk6IC9hcHAKICAgIHNjaGVkdWxlOgogICAgICBpbnRlcnZhbDogZGFpbHkKICAgIGNvb2xkb3duOgogICAgICBkZWZhdWx0LWRheXM6IDM="
+}

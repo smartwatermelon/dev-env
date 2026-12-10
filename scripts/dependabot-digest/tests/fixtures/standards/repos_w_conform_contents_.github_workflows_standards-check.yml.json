@@ -1,0 +1,6 @@
+{
+  "type": "file",
+  "path": ".github/workflows/standards-check.yml",
+  "encoding": "base64",
+  "content": "bmFtZTogU3RhbmRhcmRzIENoZWNrCm9uOiBwdWxsX3JlcXVlc3QKam9iczoKICBzdGFuZGFyZHMtY2hlY2s6CiAgICB1c2VzOiBzbWFydHdhdGVybWVsb24vZ2l0aHViLXdvcmtmbG93cy8uZ2l0aHViL3dvcmtmbG93cy9zdGFuZGFyZHMtY2hlY2sueW1sQHN0YW5kYXJkcy1jaGVjay12MQ=="
+}

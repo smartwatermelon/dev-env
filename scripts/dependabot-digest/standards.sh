@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Usage: standards.sh <owner>. One JSON record per repo: annotations,
-# protection, CodeQL, alerts, security updates.
+# protection, CodeQL, alerts, security updates, workflow standard.
 set -uo pipefail
 unset CDPATH
+HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 owner="${1-}"
 if [[ -z "${owner}" ]]; then
@@ -36,7 +37,7 @@ emit() {
     --arg rulesAt "${RULES_AT}" --arg rulesErr "${RULES_ERR}" \
     --argjson prot "${PROT_JSON:-null}" --argjson cq "${CQ_JSON:-null}" \
     --argjson al "${ALERTS_JSON:-null}" --argjson sf "${SF_JSON:-null}" \
-    --argjson ci "${CI_JSON:-null}" \
+    --argjson ci "${CI_JSON:-null}" --argjson wf "${WF_JSON:-null}" \
     '{owner: $owner, repo: (if $repo == "" then null else $repo end),
       state: $state, detail: $detail,
       source: (if $source == "" then null else $source end),
@@ -45,10 +46,10 @@ emit() {
       rulesAt: (if $rulesAt == "" then null else $rulesAt end),
       rulesErr: (if $rulesErr == "" then null else $rulesErr end),
       annotations: $ann, protection: $prot, codeql: $cq, alerts: $al,
-      securityUpdates: $sf, branchCi: $ci}' 2>/dev/null)"
+      securityUpdates: $sf, branchCi: $ci, workflows: $wf}' 2>/dev/null)"
   # If jq fails, the repo must still appear. Every setting is unknown.
   if [[ -z "${line}" ]]; then
-    printf '{"owner":"%s","repo":"%s","state":"unreadable","detail":"could not encode the result","source":null,"runUrl":null,"runAt":null,"rulesAt":null,"rulesErr":null,"annotations":[],"protection":null,"codeql":null,"alerts":null,"securityUpdates":null,"branchCi":null}\n' \
+    printf '{"owner":"%s","repo":"%s","state":"unreadable","detail":"could not encode the result","source":null,"runUrl":null,"runAt":null,"rulesAt":null,"rulesErr":null,"annotations":[],"protection":null,"codeql":null,"alerts":null,"securityUpdates":null,"branchCi":null,"workflows":null}\n' \
       "${owner}" "$1"
     return 0
   fi
@@ -574,6 +575,280 @@ probe_branch_ci() {
   fi
 }
 
+# Workflow standard, from workflow-standard.json. render.sh applies the
+# exceptions, since it sees every owner.
+WF_SPEC="$(jq -ce '
+  select((.reusableRepo | type) == "string"
+    and (.floatingTags | type) == "object" and all(.floatingTags[]; type == "string")
+    and (.requiredCallers | type) == "array"
+    and all(.requiredCallers[]; (.path | type) == "string" and (.workflow | type) == "string")
+    and (.dependabot | type) == "object"
+    and all(.dependabot.ecosystem, .dependabot.interval, .dependabot.ignore; type == "string")
+    and (.dependabot.cooldownDays | type) == "number")' "${HERE}/workflow-standard.json" 2>/dev/null)" || WF_SPEC=""
+WF_REUSE="$(jq -r '.reusableRepo // ""' <<<"${WF_SPEC:-null}" 2>/dev/null)"
+WF_JSON=""
+WF_WHY=""
+WF_TEXT="$(mktemp)"
+trap 'rm -f "${ERRF}" "${RUNS_BODY}" "${WF_TEXT}"' EXIT
+WF_TAGS=""
+WF_TAGS_ERR=""
+PIN_RESULT=""
+declare -A PIN_CACHE=()
+
+set_wf_unreadable() {
+  WF_JSON="$(jq -cn --arg d "$1" '{state: "unreadable", detail: $d, findings: []}' 2>/dev/null)"
+  [[ -n "${WF_JSON}" ]] || WF_JSON='{"state":"unreadable","detail":"could not encode the workflow result","findings":[]}'
+}
+
+# Prints {text} or {err} for one contents response.
+read -r -d '' wf_decode <<'JQ'
+if type != "object" then {err: "the contents response is malformed"}
+elif .type != "file" then {err: ("the path is not a file: " + (.type | tostring))}
+elif .encoding != "base64" or (.content | type) != "string"
+then {err: ("the file content is not readable (encoding: " + (.encoding | tostring) + ")")}
+else (try (.content | gsub("\\s"; "") | @base64d) catch null) as $text
+  | if ($text | type) == "string" then {text: $text} else {err: "the file content could not be decoded"} end
+end
+JQ
+
+# get_file <nwo> <path>: decoded text into WF_TEXT. 1: absent (404, both
+# signals, as for Semgrep). 2: unreadable, reason in WF_WHY.
+get_file() {
+  local body why out
+  if ! body="$(api "repos/$1/contents/$2")"; then
+    why="$(last_err "no detail")"
+    why="${why%"${why##*[![:space:]]}"}"
+    if [[ "${why}" == *"(HTTP 404)"* ]] \
+      && jq -e 'type == "object" and .status == "404"' >/dev/null 2>&1 <<<"${body}"; then
+      return 1
+    fi
+    WF_WHY="cannot read $2: ${why}"
+    return 2
+  fi
+  out="$(jq -c "${wf_decode}" <<<"${body}" 2>/dev/null)"
+  if ! jq -e -j '.text' >"${WF_TEXT}" 2>/dev/null <<<"${out}"; then
+    WF_WHY="cannot read $2: $(jq -r '.err // "the contents response is malformed"' <<<"${out:-null}" 2>/dev/null)"
+    return 2
+  fi
+  return 0
+}
+
+# Tag name -> commit, read once per run and only if a caller pins an exact tag.
+load_tags() {
+  [[ -n "${WF_TAGS}${WF_TAGS_ERR}" ]] && return 0
+  local body
+  if ! body="$(api --paginate --slurp "repos/${WF_REUSE}/tags?per_page=100")"; then
+    WF_TAGS_ERR="cannot list the tags of ${WF_REUSE}: $(last_err "no detail")"
+    return 0
+  fi
+  WF_TAGS="$(jq -c 'if type == "array" and all(.[]; type == "array")
+      and all(.[][]; (.name | type) == "string" and (.commit.sha | type) == "string")
+    then [.[][] | {(.name): .commit.sha}] | add // {} else error("bad shape") end' <<<"${body}" 2>/dev/null)"
+  [[ -n "${WF_TAGS}" ]] || WF_TAGS_ERR="the tag list of ${WF_REUSE} is malformed"
+}
+
+# pin_state <workflow> <exact tag>: PIN_RESULT ok|behind|diverged|missing
+# against the floating tag; 1 if unknown.
+pin_state() {
+  local wf="$1" ref="$2" floating fsha psha status key="$1@$2"
+  if [[ -n "${PIN_CACHE[${key}]-}" ]]; then
+    PIN_RESULT="${PIN_CACHE[${key}]}"
+    return 0
+  fi
+  load_tags
+  if [[ -n "${WF_TAGS_ERR}" ]]; then
+    WF_WHY="${WF_TAGS_ERR}"
+    return 1
+  fi
+  floating="$(jq -r --arg w "${wf}" '.floatingTags[$w] // ""' <<<"${WF_SPEC}")"
+  fsha="$(jq -r --arg t "${floating}" '.[$t] // ""' <<<"${WF_TAGS}")"
+  psha="$(jq -r --arg t "${ref}" '.[$t] // ""' <<<"${WF_TAGS}")"
+  if [[ ! "${fsha}" =~ ^[0-9a-f]{40}$ ]]; then
+    WF_WHY="the floating tag ${floating} is not in the tag list of ${WF_REUSE}"
+    return 1
+  fi
+  if [[ ! "${psha}" =~ ^[0-9a-f]{40}$ ]]; then
+    PIN_RESULT=missing
+  elif [[ "${psha}" == "${fsha}" ]]; then
+    PIN_RESULT=ok
+  elif ! status="$(api "repos/${WF_REUSE}/compare/${fsha}...${psha}" --jq '.status')"; then
+    WF_WHY="cannot compare ${ref} with ${floating}: $(last_err "no detail")"
+    return 1
+  else
+    case "${status}" in
+      ahead | identical) PIN_RESULT=ok ;;
+      behind | diverged) PIN_RESULT="${status}" ;;
+      *)
+        WF_WHY="comparing ${ref} with ${floating} gave an unknown status: ${status}"
+        return 1
+        ;;
+    esac
+  fi
+  PIN_CACHE["${key}"]="${PIN_RESULT}"
+  return 0
+}
+
+# One finding per gap; .waiver names the exception scope that waives it.
+read -r -d '' wf_findings <<'JQ'
+def f(k; w; m): {kind: k, waiver: w, message: m};
+. as $x | $spec as $s | $s.dependabot as $w
+| [ ($s.requiredCallers[] | . as $r
+     | if ($x.files | index($r.path)) == null then f("missing"; null; "no " + $r.path)
+       elif any($x.callers[]; .path == $r.path and .workflow == $r.workflow) | not
+       then f("missing"; null; $r.path + " does not call " + $r.workflow + ".yml from " + $s.reusableRepo)
+       else empty end),
+    ($x.callers[] | . as $c | ($s.floatingTags[$c.workflow] // null) as $ft
+     | if $ft == null then f("unknown-workflow"; null; $c.path + " calls " + $c.workflow + ".yml, which the standard does not list")
+       elif $c.pin == "floating" then empty
+       elif $c.pin == "other" then f("wrong-ref"; null; $c.path + " calls @" + $c.ref + ", expected @" + $ft)
+       elif $c.pin == "missing" then f("wrong-ref"; null; $c.path + " calls @" + $c.ref + ", a tag that does not exist")
+       else f("exact-pin"; "canary-pin:" + $c.path; $c.path + " pins exact tag " + $c.ref + " instead of " + $ft),
+         (if $c.pin == "behind" then f("behind"; null; $c.path + ": " + $c.ref + " is behind " + $ft)
+          elif $c.pin == "diverged" then f("behind"; null; $c.path + ": " + $c.ref + " has diverged from " + $ft)
+          else empty end)
+       end),
+    (if $x.dependabot.state == "missing" then f("missing"; null; "no .github/dependabot.yml")
+     else $x.dependabot.path as $p | $x.dependabot.entries as $e
+     | [$e[] | select(.ecosystem == $w.ecosystem)] as $gha
+     | [$e[] | select((.interval | tostring) != $w.interval)] as $iv
+     | [$e[] | select((.days | tostring) != ($w.cooldownDays | tostring))] as $cd
+     | (if ($gha | length) == 0 then f("dependabot"; null; $p + " has no " + $w.ecosystem + " entry") else empty end),
+       (if any($gha[]; (.ignores | index($w.ignore)) == null)
+        then f("dependabot"; null; $p + ": the " + $w.ecosystem + " entry does not ignore " + $w.ignore) else empty end),
+       (if ($iv | length) > 0 then f("dependabot-schedule"; "dependabot-schedule";
+          $p + ": schedule.interval " + ($iv | map(.interval | tostring) | unique | join("/")) + " on "
+          + ($iv | length | tostring) + " of " + ($e | length | tostring) + " entries, expected " + $w.interval)
+        else empty end),
+       (if ($cd | length) > 0 then f("dependabot"; null;
+          $p + ": cooldown.default-days " + ($cd | map(.days | tostring) | unique | join("/")) + " on "
+          + ($cd | length | tostring) + " of " + ($e | length | tostring) + " entries, expected "
+          + ($w.cooldownDays | tostring))
+        else empty end)
+     end)
+  ]
+JQ
+
+# Sets WF_JSON for one repo. Never fails: a failed read is a state.
+probe_workflows() {
+  local nwo="$1" listing why files list path rc found callers='[]' more wf ref wf_re pinned=() line dep facts out
+  if [[ -z "${WF_SPEC}" || -z "${WF_REUSE}" ]]; then
+    set_wf_unreadable "workflow-standard.json is missing or malformed"
+    return 0
+  fi
+  if ! listing="$(api "repos/${nwo}/contents/.github/workflows")"; then
+    why="$(last_err "no detail")"
+    why="${why%"${why##*[![:space:]]}"}"
+    if [[ "${why}" == *"(HTTP 404)"* ]] \
+      && jq -e 'type == "object" and .status == "404"' >/dev/null 2>&1 <<<"${listing}"; then
+      files='[]'
+    else
+      set_wf_unreadable "cannot list .github/workflows: ${why}"
+      return 0
+    fi
+  elif ! files="$(jq -c 'if type == "array" and all(.[]; (.type | type) == "string" and (.path | type) == "string")
+      then [.[] | select(.type == "file" and (.path | test("\\.ya?ml$"))) | .path] else error("bad shape") end' \
+      <<<"${listing}" 2>/dev/null)" || [[ -z "${files}" ]]; then
+    set_wf_unreadable "the .github/workflows listing is malformed"
+    return 0
+  fi
+
+  if ! list="$(jq -r '.[]' <<<"${files}" 2>/dev/null)"; then
+    set_wf_unreadable "could not list the workflow files"
+    return 0
+  fi
+  while IFS= read -r path; do
+    [[ -z "${path}" ]] && continue
+    get_file "${nwo}" "${path}"
+    rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+      [[ "${rc}" -eq 1 ]] && WF_WHY="${path} was listed but could not be found"
+      set_wf_unreadable "${WF_WHY}"
+      return 0
+    fi
+    # Job- or step-level uses: lines only, so a commented-out one does not count.
+    if ! more="$(jq -Rsc --arg p "${path}" --arg repo "${WF_REUSE}" '
+        ("^[ \\t]*(-[ \\t]+)?uses:[ \\t]*[\"'"'"']?" + ($repo | gsub("\\."; "\\."))
+         + "/\\.github/workflows/(?<wf>[A-Za-z0-9_.-]+)\\.ya?ml@(?<ref>[^\"'"'"'\\s#]+)") as $re
+        | [split("\n")[] | capture($re)? | {path: $p, workflow: .wf, ref: .ref}]' <"${WF_TEXT}" 2>/dev/null)" \
+      || ! callers="$(jq -cn --argjson a "${callers}" --argjson b "${more}" '$a + $b' 2>/dev/null)"; then
+      set_wf_unreadable "could not read the uses: lines of ${path}"
+      return 0
+    fi
+  done <<<"${list}"
+
+  # Classify each caller's ref: floating, other, or an exact tag of the family.
+  pinned=()
+  if ! list="$(jq -r '.[] | [.workflow, .ref] | @tsv' <<<"${callers}" 2>/dev/null)"; then
+    set_wf_unreadable "could not list the workflow callers"
+    return 0
+  fi
+  while IFS=$'\t' read -r wf ref; do
+    [[ -z "${wf}" ]] && continue
+    found="$(jq -r --arg w "${wf}" '.floatingTags[$w] // ""' <<<"${WF_SPEC}")"
+    if [[ -z "${found}" ]]; then
+      line=unknown
+    elif [[ "${ref}" == "${found}" ]]; then
+      line=floating
+    else
+      wf_re="${wf//./\\.}"
+      if [[ "${ref}" =~ ^${wf_re}[/-]v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        if ! pin_state "${wf}" "${ref}"; then
+          set_wf_unreadable "${WF_WHY}"
+          return 0
+        fi
+        line="${PIN_RESULT}"
+      else
+        line=other
+      fi
+    fi
+    pinned+=("${line}")
+  done <<<"${list}"
+  if ! callers="$(jq -c --args '[., $ARGS.positional] | transpose | map(.[0] + {pin: .[1]})' \
+      "${pinned[@]}" <<<"${callers}" 2>/dev/null)" \
+    || ! jq -e --argjson n "${#pinned[@]}" 'length == $n and all(.[]; (.pin | type) == "string")' \
+      >/dev/null 2>&1 <<<"${callers}"; then
+    set_wf_unreadable "could not classify the workflow callers"
+    return 0
+  fi
+
+  dep='{"state":"missing"}'
+  for path in .github/dependabot.yml .github/dependabot.yaml; do
+    get_file "${nwo}" "${path}"
+    rc=$?
+    [[ "${rc}" -eq 1 ]] && continue
+    if [[ "${rc}" -eq 2 ]]; then
+      set_wf_unreadable "${WF_WHY}"
+      return 0
+    fi
+    if ! command -v yq >/dev/null 2>&1; then
+      set_wf_unreadable "yq is not installed, so ${path} was not read"
+      return 0
+    fi
+    # Mirrors check-dependabot-drift.sh in github-workflows.
+    if ! out="$(yq -p yaml -o json -I0 '[(.updates // [])[] | {
+          "ecosystem": (.["package-ecosystem"] // "?"),
+          "directory": (.directory // ((.directories // []) | join(","))),
+          "interval": (.schedule.interval // "(missing)"),
+          "days": (.cooldown["default-days"] // "(missing)"),
+          "ignores": [((.ignore // [])[] | .["dependency-name"])]}]' <"${WF_TEXT}" 2>/dev/null)" \
+      || ! dep="$(jq -c --arg p "${path}" 'if type == "array" and all(.[]; type == "object" and (.ecosystem | type) == "string")
+          then {state: "read", path: $p, entries: .} else error("bad shape") end' <<<"${out}" 2>/dev/null)"; then
+      set_wf_unreadable "${path} could not be parsed"
+      return 0
+    fi
+    break
+  done
+
+  facts="$(jq -cn --argjson f "${files}" --argjson c "${callers}" --argjson d "${dep}" \
+    '{files: $f, callers: $c, dependabot: $d}' 2>/dev/null)"
+  if ! out="$(jq -c --argjson spec "${WF_SPEC}" "${wf_findings}" <<<"${facts:-null}" 2>/dev/null)" \
+    || ! WF_JSON="$(jq -cn --argjson fs "${out}" '{state: "read", detail: null, findings: $fs}' 2>/dev/null)" \
+    || [[ -z "${WF_JSON}" ]]; then
+    set_wf_unreadable "could not judge the workflow files"
+  fi
+  return 0
+}
+
 survey_repo() {
   local nwo="$1" branch="$2" head pulls pr pr_head run source ann count url runs_ok=1
   if ! head="$(api "repos/${nwo}/commits/${branch}" --jq '.sha')" \
@@ -682,6 +957,7 @@ while IFS=$'\t' read -r nwo archived fork private branch; do
   ALERTS_JSON=""
   SF_JSON=""
   CI_JSON=""
+  WF_JSON=""
   if [[ "${archived}" == "true" ]]; then
     emit "${nwo}" archived "archived; not surveyed"
   elif [[ -z "${branch}" ]]; then
@@ -690,12 +966,14 @@ while IFS=$'\t' read -r nwo archived fork private branch; do
     probe_codeql "${nwo}" "${fork}" "${private}"
     probe_alerts "${nwo}" "${fork}"
     probe_secfix "${nwo}" "${fork}"
+    probe_workflows "${nwo}"
     emit "${nwo}" unreadable "no default branch reported"
   else
     probe_protection "${nwo}" "${branch}" "${fork}" "${private}"
     probe_codeql "${nwo}" "${fork}" "${private}"
     probe_alerts "${nwo}" "${fork}"
     probe_secfix "${nwo}" "${fork}"
+    probe_workflows "${nwo}"
     survey_repo "${nwo}" "${branch}"
   fi
 done <<<"${repo_list}"
