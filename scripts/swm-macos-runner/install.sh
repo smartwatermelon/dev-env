@@ -23,8 +23,8 @@ UPD_PLIST="${AGENTS}/${UPD_LABEL}.plist"
 state_dir="${SWM_STATE_DIR:-${HOME}/.local/state/swm-macos-runner}"
 # The supervisor reloads the updater's job when it finds this (A8); a run from the updater cannot.
 RELOAD_MARK="${state_dir}/updater-reload"
-# Matches ExitTimeOut in the plist (300 s); bootout returns while the job drains.
-EXIT_TIMEOUT=300
+# Matches ExitTimeOut in the plist (360 s); bootout returns while the job drains.
+EXIT_TIMEOUT=360
 
 die() {
   echo "install: $*" >&2
@@ -111,7 +111,7 @@ upd_changed=0
 "${CMP_BIN}" -s "${rendered}/${UPD_LABEL}.plist" "${UPD_PLIST}" || upd_changed=1
 
 domain="gui/${uid}"
-# Stop the old job first: bash reads a script as it runs. Bootout returns mid-drain; wait up to 330 s.
+# Stop the old job first: bash reads a script as it runs. Bootout returns mid-drain; wait up to 390 s.
 "${LAUNCHCTL_BIN}" bootout "${domain}/${LABEL}" >/dev/null 2>&1 || true
 gone=0
 for ((i = 0; i < EXIT_TIMEOUT + 30; i += 1)); do
