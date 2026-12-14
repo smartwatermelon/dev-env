@@ -1,0 +1,39 @@
+name: Instruction Round
+
+# Monthly instruction round issue (dev-env#279). A person does the round; no Claude runs here. Extra round: Run workflow.
+
+on:
+  schedule:
+    # 15:41 UTC = 07:41 Pacific (08:41 in summer), off the hour, 2nd of the month.
+    - cron: '41 15 2 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two runs could both see no open round and open two issues. Never cancel.
+  group: instruction-round
+  cancel-in-progress: false
+
+jobs:
+  open-round:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Opens or comments on the round issue in this repository only.
+      issues: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open the round issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          bash scripts/instruction-round/open-round.sh "${REPO}"
