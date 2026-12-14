@@ -97,13 +97,54 @@ function makeBudget(cap) {
   };
 }
 
-/** One tick for one pool. deps: {fetch, now, pool}. Every fetch and KV call is counted against CAP. */
-export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
+// Fixed key classes for the write counter (#333). A key outside the set counts as "other"; a name is never logged.
+const KV_CLASSES = [
+  "state",
+  "pendingReruns",
+  "skips",
+  "token",
+  "drill",
+  "drill-result",
+  "lostChecked",
+];
+const tally = () => ({
+  put: Object.fromEntries([...KV_CLASSES, "other"].map((c) => [c, 0])),
+  delete: Object.fromEntries([...KV_CLASSES, "other"].map((c) => [c, 0])),
+});
+const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+
+/** One tick for one pool. deps: {fetch, now, pool}. Logs one kvwrites line per tick: successful puts and deletes by class. */
+export async function runTick(env, deps) {
+  const counts = tally();
+  let untouched = false;
+  try {
+    untouched = (await tickBody(env, deps, counts)) === "unconfigured";
+  } finally {
+    // A pool without its secrets touches nothing and stays silent, as before.
+    if (!untouched)
+      log(
+        `kvwrites ${JSON.stringify({
+          pool: (deps.pool ?? POOLS.nos).id,
+          puts: counts.put,
+          deletes: counts.delete,
+          putTotal: sum(counts.put),
+          deleteTotal: sum(counts.delete),
+        })}`,
+      );
+  }
+}
+
+/** Every fetch and KV call is counted against CAP. */
+async function tickBody(
+  env,
+  { fetch: rawFetch, now, pool = POOLS.nos },
+  counts,
+) {
   // An optional pool without its App secrets touches nothing: no fetch, no KV, not even the skips counter.
   const app = appEnv(env, pool);
   if (!app && pool.optional) {
     log(`pool ${pool.id} not configured: App secrets missing`);
-    return;
+    return "unconfigured";
   }
   // Other pools mint from their own App's raw values, so a missing secret fails the mint and goes through skipTick.
   const a = APPS[pool.app];
@@ -124,13 +165,15 @@ export async function runTick(env, { fetch: rawFetch, now, pool = POOLS.nos }) {
       budget.take();
       return env.STATE.get(key(k));
     },
-    put(k, v, opts) {
+    async put(k, v, opts) {
       budget.take();
-      return env.STATE.put(key(k), v, opts);
+      await env.STATE.put(key(k), v, opts);
+      counts.put[KV_CLASSES.includes(k) ? k : "other"] += 1;
     },
-    delete(k) {
+    async delete(k) {
       budget.take();
-      return env.STATE.delete(key(k));
+      await env.STATE.delete(key(k));
+      counts.delete[KV_CLASSES.includes(k) ? k : "other"] += 1;
     },
   };
 
