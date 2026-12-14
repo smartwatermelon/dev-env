@@ -4,8 +4,8 @@ compatibility_date = "2026-11-01"
 # Cron only: no public URL.
 workers_dev = false
 
-# Workers Logs, checked 2026-12-09: Free keeps 200,000 events a day for 3 days (Paid 7 days).
-# 288 ticks a day is far under the cap.
+# Workers Logs, checked 2026-12-14: kept 7 days; Free ingests 0.5 GB a day per account.
+# Sources: docs/runbooks/nos-runner.md.
 [observability]
 enabled = true
 
