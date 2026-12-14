@@ -241,7 +241,7 @@ First deployed 2026-11-12. The macOS pool was added after that.
    - Never `kv key get token` or `kv key get swm-macos:token`: those keys hold live installation tokens.
    - **NOS tick at a `:x0` minute.** After a deploy that changes the crons, check that a NOS tick at a `:00`, `:10`, ... minute still runs:
      watch `npx wrangler@4 tail` through one such minute. The tail is the proof. Workers Logs (`[observability]` in `wrangler.toml`) now also keeps the `tick {...}` line of each tick that reached a decision
-     (a tick whose input failed logs only a `tick skipped` line; a failed variable write logs both; dashboard: Workers & Pages > nos-runner-watchdog > Observability / Logs); the Free plan retains it for 3 days, the Paid plan for 7. `state` is written only when it changes, so
+     (a tick whose input failed logs only a `tick skipped` line; a failed variable write logs both; dashboard: Workers & Pages > nos-runner-watchdog > Observability / Logs); both plans retain it for 7 days (Free ingests up to 0.5 GB a day, shared across the account; Paid 5 TB; checked 2026-12-14 against [Observability pricing](https://developers.cloudflare.com/observability/pricing/) and [Workers Logs limits](https://developers.cloudflare.com/workers/observability/logs/workers-logs/); this pricing applies from 2026-12-01). `state` is written only when it changes, so
      `kv key get state --binding STATE --remote` shows the current `lastVar` but not that the last tick ran.
      Cron dispatch matches `event.cron` exactly, and a mismatch would make the NOS pool fall silent.
    - If `SWM_MACOS_RUNNER` is unset, about 20 minutes after the deploy the watchdog creates it as `mimolette-macos`.
