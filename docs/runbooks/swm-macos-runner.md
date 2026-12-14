@@ -63,8 +63,8 @@ to `~/.local/libexec/swm-macos-runner` on the internal disk. `guest/` must be th
 and the name is empty without it. Nothing the supervisor runs lives under `/Volumes`.
 It then renders `~/Library/LaunchAgents/com.smartwatermelon.swm-macos-runner.plist`, runs `launchctl bootout`, waits, and runs `bootstrap gui/<uid>`.
 
-- The plist sets `TART_HOME=/Volumes/extra-vieille/Caches/tart`, `RunAtLoad`, `KeepAlive` and `ExitTimeOut` 300.
-  A stop takes at most about 230 s (stop 60, delete 120, runner DELETE 30, ntfy 20), so 300 leaves margin.
+- The plist sets `TART_HOME=/Volumes/extra-vieille/Caches/tart`, `RunAtLoad`, `KeepAlive` and `ExitTimeOut` 360.
+  A stop takes at most about 330 s: a check in flight (token 30, runner DELETE 30), then teardown (stop 60, wait for `tart run` 60, delete 120, runner DELETE 30). So 360 leaves margin.
 - `install.sh` refuses a topic with characters outside `A-Za-z0-9_.-`. It warns, and sends no alerts, when there is no topic.
 - The updater (section 3a) installs a change under `scripts/swm-macos-runner/` by itself. When the change touches the updater's own plist,
   the supervisor reloads the updater's job (section 3a). No hand run is needed.
@@ -210,7 +210,7 @@ Set `SWM_MACOS_RUNNER=macos-26` (the Hold command above). Then stop the job:
 launchctl bootout gui/$(id -u)/com.smartwatermelon.swm-macos-runner
 ```
 
-A running job finishes its teardown first (up to about 230 s; dev-env#312 is open on a worst case of about 330 s, over the plist's `ExitTimeOut` of 300 s). The plist stays, so a login or `install.sh` starts it again.
+A running job finishes its teardown first (up to about 330 s; the plist's `ExitTimeOut` is 360 s). The plist stays, so a login or `install.sh` starts it again.
 To remove it for good, delete `~/Library/LaunchAgents/com.smartwatermelon.swm-macos-runner.plist` after the bootout.
 Stop the updater too (section 3a): the next time it installs new code, `install.sh` loads the supervisor again.
 

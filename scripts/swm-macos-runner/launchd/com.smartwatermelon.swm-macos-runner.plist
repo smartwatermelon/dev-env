@@ -24,9 +24,10 @@
   <true/>
   <key>KeepAlive</key>
   <true/>
-  <!-- Teardown worst case: stop 60 + delete 120 + runner DELETE 30 + ntfy 20 = 230 s; 300 leaves margin. -->
+  <!-- Worst case on SIGTERM: check 60 + stop 60 + run wait 60 + delete 120 + runner DELETE 30 = 330 s. -->
+  <!-- 360 leaves margin. -->
   <key>ExitTimeOut</key>
-  <integer>300</integer>
+  <integer>360</integer>
   <key>StandardOutPath</key>
   <string>@HOME@/Library/Logs/swm-macos-runner.log</string>
   <key>StandardErrorPath</key>
