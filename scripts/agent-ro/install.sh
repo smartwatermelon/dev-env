@@ -236,6 +236,7 @@ sweep_rc=0
 "${SUDO_BIN}" -u "${OWNER}" /bin/bash "${LIBEXEC}/sweep.sh" --full || sweep_rc=$?
 case "${sweep_rc}" in
   0) ;;
+  3) die "another sweep is running, so the full sweep did nothing; wait for it to end (see ${AGENT_RO_LOG}), then re-run install.sh" ;;
   4) say "warning: the allow pass failed on some entries; denies applied. See ${AGENT_RO_LOG} and ${AGENT_RO_STATE_DIR}/last-errors" ;;
   *) die "the sweep failed (exit ${sweep_rc}); see ${AGENT_RO_LOG} and ${AGENT_RO_STATE_DIR}/last-errors" ;;
 esac
