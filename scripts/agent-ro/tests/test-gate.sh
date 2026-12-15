@@ -19,12 +19,19 @@ mkdir -p "${WORK}/bin" "${WORK}/libexec"
 LOG="${WORK}/calls"
 
 # One logging stub for every binary the gate may run.
-for b in launchctl sudo container pfctl env; do
+for b in launchctl sudo container pfctl env ls cat spindump; do
   cat >"${WORK}/bin/${b}" <<STUB
 #!/usr/bin/env bash
 echo "${b} \$*" >>"${LOG}"
 STUB
 done
+# The log stub logs each argument in angle brackets, so one argument holding spaces stays one argument.
+cat >"${WORK}/bin/log" <<STUB
+#!/usr/bin/env bash
+out="log"
+for a in "\$@"; do out="\${out} <\${a}>"; done
+echo "\${out}" >>"${LOG}"
+STUB
 cat >"${WORK}/bin/id" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$#" -eq 1 && "$1" == "-u" ]]; then cat "${0%/*}/../uid"; exit 0; fi
@@ -42,11 +49,29 @@ sed -e "s|^export AGENT_RO_LAUNCHCTL=.*|export AGENT_RO_LAUNCHCTL=\"${WORK}/bin/
   -e "s|^export AGENT_RO_PFCTL=.*|export AGENT_RO_PFCTL=\"${WORK}/bin/pfctl\"|" \
   -e "s|^export AGENT_RO_ID=.*|export AGENT_RO_ID=\"${WORK}/bin/id\"|" \
   -e "s|^export AGENT_RO_ENV=.*|export AGENT_RO_ENV=\"${WORK}/bin/env\"|" \
+  -e "s|^export AGENT_RO_LS=.*|export AGENT_RO_LS=\"${WORK}/bin/ls\"|" \
+  -e "s|^export AGENT_RO_CAT=.*|export AGENT_RO_CAT=\"${WORK}/bin/cat\"|" \
+  -e "s|^export AGENT_RO_SPINDUMP=.*|export AGENT_RO_SPINDUMP=\"${WORK}/bin/spindump\"|" \
+  -e "s|^export AGENT_RO_LOG_BIN=.*|export AGENT_RO_LOG_BIN=\"${WORK}/bin/log\"|" \
+  -e "s|^export AGENT_RO_DIAG_DIR=.*|export AGENT_RO_DIAG_DIR=\"${WORK}/diag\"|" \
   "${SRC}/config.sh" >"${WORK}/libexec/config.sh"
-for v in LAUNCHCTL SUDO CONTAINER PFCTL ID ENV; do
+for v in LAUNCHCTL SUDO CONTAINER PFCTL ID ENV LS CAT SPINDUMP LOG_BIN; do
   grep -q "^export AGENT_RO_${v}=\"${WORK}/bin/" "${WORK}/libexec/config.sh" || _fail "test setup: config rewrite missed AGENT_RO_${v}"
 done
+grep -q "^export AGENT_RO_DIAG_DIR=\"${WORK}/diag\"" "${WORK}/libexec/config.sh" || _fail "test setup: config rewrite missed AGENT_RO_DIAG_DIR"
 GATE="${WORK}/libexec/gate"
+
+# Reports folder: one regular file, one symlink to a file outside it, one subdirectory.
+mkdir -p "${WORK}/diag/subdir"
+echo report >"${WORK}/diag/shutdown_stall_2026-12-15-075356_MiMOLETTE.shutdownStall"
+echo report >"${WORK}/diag/SFA-rootNetworking.json_2026-12-15-063854_MiMOLETTE.diag"
+echo "with space" >"${WORK}/diag/a b.diag"
+echo secret >"${WORK}/secret"
+ln -s "${WORK}/secret" "${WORK}/diag/link.diag"
+D="${WORK}/diag"
+STALL="shutdown_stall_2026-12-15-075356_MiMOLETTE.shutdownStall"
+LONG="$(printf '%501s' '' | tr ' ' a)"
+OK500="$(printf '%500s' '' | tr ' ' a)"
 
 # allow NAME WANT_LOG_LINE ARGS...: exit 0 and exactly WANT_LOG_LINE logged.
 allow() {
@@ -93,6 +118,16 @@ allow "container version" "launchctl asuser 501 ${W}/${OWNER_SUDO} ${W}/containe
 allow "pfctl-show rules" "pfctl -s rules" pfctl-show rules
 allow "pfctl-show anchors" "pfctl -s Anchors" pfctl-show anchors
 allow "pfctl-show rules in anchor" "pfctl -a com.apple/nos-runner -s rules" pfctl-show rules com.apple/nos-runner
+allow "diag-ls" "ls -lt ${D}" diag-ls
+allow "diag-cat" "cat -- ${D}/${STALL}" diag-cat "${STALL}"
+allow "diag-cat name with space" "cat -- ${D}/a b.diag" diag-cat "a b.diag"
+allow "diag-spindump" "spindump -i ${D}/${STALL} -noFile -noBinary" diag-spindump "${STALL}"
+allow "log-show-last" "log <show> <--style> <compact> <--last> <30m>" log-show-last 30m
+allow "log-show-last 1d" "log <show> <--style> <compact> <--last> <1d>" log-show-last 1d
+allow "log-show-last predicate is one argument" "log <show> <--style> <compact> <--last> <2h> <--predicate> <process == \"kernel\" AND eventMessage CONTAINS \"x y\">" log-show-last 2h 'process == "kernel" AND eventMessage CONTAINS "x y"'
+allow "log-show-last predicate 500 chars" "log <show> <--style> <compact> <--last> <5m> <--predicate> <${OK500}>" log-show-last 5m "${OK500}"
+allow "log-show-range" "log <show> <--style> <compact> <--start> <2026-12-15 07:00:00> <--end> <2026-12-15 08:00:00>" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00"
+allow "log-show-range predicate is one argument" "log <show> <--style> <compact> <--start> <2026-12-15 07:00:00> <--end> <2026-12-15 08:00:00> <--predicate> <subsystem == \"a b\">" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00" 'subsystem == "a b"'
 
 echo "-- help runs nothing"
 : >"${LOG}"
@@ -121,6 +156,50 @@ refuse "pfctl anchor dotdot" pfctl-show rules ../x
 refuse "pfctl anchor option" pfctl-show rules -F
 refuse "pfctl three args" pfctl-show rules a b
 refuse "help with args" help x
+
+refuse "diag-ls with argument" diag-ls x
+for v in diag-cat diag-spindump; do
+  refuse "${v} no name" "${v}"
+  refuse "${v} dotdot name" "${v}" "../x"
+  refuse "${v} embedded dotdot" "${v}" "a..b"
+  refuse "${v} slash name" "${v}" "a/b"
+  refuse "${v} absolute name" "${v}" "${D}/${STALL}"
+  refuse "${v} leading dash" "${v}" "-x"
+  refuse "${v} leading dot" "${v}" ".hidden"
+  refuse "${v} symlink name" "${v}" "link.diag"
+  refuse "${v} directory name" "${v}" "subdir"
+  refuse "${v} missing file" "${v}" "nope.diag"
+  refuse "${v} empty name" "${v}" ""
+  refuse "${v} shell text" "${v}" "a;id"
+  refuse "${v} newline name" "${v}" $'a\nb'
+  refuse "${v} two names" "${v}" "${STALL}" "a b.diag"
+done
+
+refuse "log-show-last no args" log-show-last
+for d in 5 5x -1m 99999m 0 "" "1m;id" $'5m\n' "5 m" 5M; do
+  refuse "log-show-last duration '${d}'" log-show-last "${d}"
+done
+refuse "log-show-last empty predicate" log-show-last 5m ""
+refuse "log-show-last dash predicate" log-show-last 5m "--info"
+refuse "log-show-last dash predicate single" log-show-last 5m "-x"
+refuse "log-show-last 501-char predicate" log-show-last 5m "${LONG}"
+refuse "log-show-last newline predicate" log-show-last 5m $'a\nb'
+refuse "log-show-last tab predicate" log-show-last 5m $'a\tb'
+refuse "log-show-last escape predicate" log-show-last 5m $'a\033b'
+refuse "log-show-last three args" log-show-last 5m a b
+
+refuse "log-show-range no args" log-show-range
+refuse "log-show-range one arg" log-show-range "2026-12-15 07:00:00"
+refuse "log-show-range date only" log-show-range "2026-12-15" "2026-12-16"
+refuse "log-show-range bad start" log-show-range "2026-12-15T07:00:00" "2026-12-15 08:00:00"
+refuse "log-show-range bad end" log-show-range "2026-12-15 07:00:00" "tomorrow"
+refuse "log-show-range option start" log-show-range "-x" "2026-12-15 08:00:00"
+refuse "log-show-range trailing text" log-show-range "2026-12-15 07:00:00 x" "2026-12-15 08:00:00"
+refuse "log-show-range empty predicate" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00" ""
+refuse "log-show-range dash predicate" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00" "-x"
+refuse "log-show-range 501-char predicate" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00" "${LONG}"
+refuse "log-show-range newline predicate" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00" $'a\nb'
+refuse "log-show-range four args" log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00" a b
 
 echo "-- refuses to run unless root"
 echo 501 >"${WORK}/uid"

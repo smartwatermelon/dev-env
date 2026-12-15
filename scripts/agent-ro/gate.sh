@@ -1,5 +1,5 @@
 #!/bin/bash
-# agentro's only sudo command: fixed-argv, read-only launchd, container and pf queries.
+# agentro's only sudo command: fixed-argv, read-only launchd, container, pf, diagnostic-report and log queries.
 # Usage: sudo -n /usr/local/libexec/agent-ro/gate help
 set -u
 unset CDPATH
@@ -31,6 +31,12 @@ usage: sudo -n ${AGENT_RO_LIBEXEC}/gate <verb> [arg]
   launchctl-list                    launchctl list, in ${AGENT_RO_OWNER}'s session
   container <what>                  what: ls | ls-all | image-ls | network-ls | system-status | system-property-list | version
   pfctl-show <what> [anchor]        what: rules | nat | states | info | anchors | tables
+  diag-ls                           ls -lt of ${AGENT_RO_DIAG_DIR}
+  diag-cat <name>                   print one file from ${AGENT_RO_DIAG_DIR}
+  diag-spindump <name>              spindump -i of one file in ${AGENT_RO_DIAG_DIR}, text on stdout
+  log-show-last <dur> [predicate]   log show --last; dur: 1-4 digits then m, h or d (30m)
+  log-show-range <start> <end> [predicate]
+                                    log show --start/--end; times: 'YYYY-MM-DD HH:MM:SS'
   help
 EOF
 }
@@ -59,6 +65,25 @@ target_ok() {
   domain_ok "${d}" || return 1
   [[ "${l}" =~ ^${LABEL_RE}$ ]]
 }
+
+# A diagnostic-report name: one plain file name, no path parts.
+diag_file() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._\ -]*$ ]] || die "name not allowed: $1"
+  case "$1" in *..*) die "name not allowed: $1" ;; *) ;; esac
+  # No symlinks: the gate runs as root, so a link in this folder would read any file.
+  [ ! -L "${AGENT_RO_DIAG_DIR}/$1" ] || die "not a regular file: $1"
+  [ -f "${AGENT_RO_DIAG_DIR}/$1" ] || die "no such report: $1"
+}
+
+# A log predicate is one argument: not empty, no leading dash, at most 500 characters, no control characters.
+predicate_ok() {
+  [ -n "$1" ] || die "predicate is empty"
+  case "$1" in -*) die "predicate must not start with -" ;; *) ;; esac
+  [ "${#1}" -le 500 ] || die "predicate longer than 500 characters"
+  case "$1" in *[[:cntrl:]]*) die "predicate has a control character" ;; *) ;; esac
+}
+
+TIME_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
 
 [ "$#" -ge 1 ] || {
   usage >&2
@@ -115,6 +140,40 @@ case "${verb}" in
       exec "${AGENT_RO_PFCTL}" -a "$2" -s "${what}"
     fi
     exec "${AGENT_RO_PFCTL}" -s "${what}"
+    ;;
+  diag-ls)
+    [ "$#" -eq 0 ] || die "diag-ls takes no arguments"
+    exec "${AGENT_RO_LS}" -lt "${AGENT_RO_DIAG_DIR}"
+    ;;
+  diag-cat)
+    [ "$#" -eq 1 ] || die "diag-cat takes one file name"
+    diag_file "$1"
+    exec "${AGENT_RO_CAT}" -- "${AGENT_RO_DIAG_DIR}/$1"
+    ;;
+  diag-spindump)
+    [ "$#" -eq 1 ] || die "diag-spindump takes one file name"
+    diag_file "$1"
+    # -noFile: spindump writes nothing (plain -stdout also writes a report under /tmp). -noBinary: text only.
+    exec "${AGENT_RO_SPINDUMP}" -i "${AGENT_RO_DIAG_DIR}/$1" -noFile -noBinary
+    ;;
+  log-show-last)
+    [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die "log-show-last takes <duration> [predicate]"
+    [[ "$1" =~ ^[0-9]{1,4}[mhd]$ ]] || die "duration not allowed: $1"
+    if [ "$#" -eq 2 ]; then
+      predicate_ok "$2"
+      exec "${AGENT_RO_LOG_BIN}" show --style compact --last "$1" --predicate "$2"
+    fi
+    exec "${AGENT_RO_LOG_BIN}" show --style compact --last "$1"
+    ;;
+  log-show-range)
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || die "log-show-range takes <start> <end> [predicate]"
+    [[ "$1" =~ ${TIME_RE} ]] || die "start not allowed: $1"
+    [[ "$2" =~ ${TIME_RE} ]] || die "end not allowed: $2"
+    if [ "$#" -eq 3 ]; then
+      predicate_ok "$3"
+      exec "${AGENT_RO_LOG_BIN}" show --style compact --start "$1" --end "$2" --predicate "$3"
+    fi
+    exec "${AGENT_RO_LOG_BIN}" show --style compact --start "$1" --end "$2"
     ;;
   *)
     usage >&2
