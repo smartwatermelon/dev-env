@@ -154,6 +154,7 @@ check "bootout comes before bootstrap" test "$(first_line "${L}/launchctl" '^boo
 check_not "no install destination under /Volumes" grep -q ' /Volumes' "${L}/install"
 check "guest copied whole" test -f "${H}/${LX}/guest/run-job.sh"
 check "config.sh in libexec resolves SWM_IMAGE" test -n "$(image_of "${H}/${LX}")"
+check "installed SWM_IMAGE equals the source tree's" test "$(image_of "${H}/${LX}")" = "$(image_of "${HERE}/..")"
 
 echo "== updater"
 U="Library/LaunchAgents/com.smartwatermelon.swm-macos-runner-update.plist"
@@ -250,7 +251,7 @@ check "knobs: knob alone (no topic) still installs" test "${RC}" -eq 0
 check "knobs: knob alone lands in the plist" grep -q '<key>SWM_CLONE_LIMIT_S</key>' "${H}/${P}"
 run_install
 check_not "knobs: no knob, no SWM_ key in the plist" grep -q '<key>SWM_' "${H}/${P}"
-for bad in ' SWM_CLONE_LIMIT_S=1' 'export SWM_CLONE_LIMIT_S=1' 'SWM_CLONE_LIMIT_S=abc' 'SWM_CLONE_LIMIT_S=' 'SWM_CLONE_LIMIT=5' 'SWM_clone_S=5' 'SWM_CLONE_LIMIT_S=1 x' 'SWM_IMAGE=evil'; do
+for bad in ' SWM_CLONE_LIMIT_S=1' 'export SWM_CLONE_LIMIT_S=1' 'export  SWM_CLONE_LIMIT_S=1' $'export\tSWM_CLONE_LIMIT_S=1' 'export  SWM_IMAGE=evil' 'SWM_CLONE_LIMIT_S=abc' 'SWM_CLONE_LIMIT_S=' 'SWM_CLONE_LIMIT=5' 'SWM_clone_S=5' 'SWM_CLONE_LIMIT_S=1 x' 'SWM_IMAGE=evil'; do
   ENV_BODY="NTFY_TOPIC=drill-topic_1.x"$'\n'"${bad}" run_install
   check "knobs: '${bad}' refused" test "${RC}" -ne 0
   check "knobs: '${bad}' error names the line" grep -qF "${bad}" <<<"${OUT}"

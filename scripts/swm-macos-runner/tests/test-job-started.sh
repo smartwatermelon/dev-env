@@ -44,6 +44,8 @@ cases() {
   run 0 "schedule" schedule "{${R}}"
   run 0 "merge_group" merge_group "{${R}}"
   run 0 "same-repo workflow_run" workflow_run "{${R},\"workflow_run\":{\"head_repository\":{\"full_name\":\"smartwatermelon/dotfiles\"}}}"
+  run 1 "workflow_run without head repository" workflow_run "{${R},\"workflow_run\":{}}"
+  run 1 "pull_request_target without head repository" pull_request_target "{${R}}"
   run 1 "fork workflow_run" workflow_run "{${R},\"workflow_run\":{\"head_repository\":{\"full_name\":\"stranger/dotfiles\"}}}"
   run 1 "issue_comment not allowed" issue_comment "{${R}}"
   run 1 "unknown event" fork "{${R}}"
@@ -64,14 +66,23 @@ cases
 echo "passed=${pass} failed=${fail}"
 real_fail="${fail}"
 
-# Control: an allow-all hook must fail all 16 deny cases, else a case cannot fail.
+# The case list must not shrink unnoticed: a dropped case would also pass the control's count below.
+want_cases=25
+if [[ "$((pass + fail))" == "${want_cases}" ]]; then
+  echo "  PASS: ran ${want_cases} cases"
+else
+  echo "  FAIL: ran $((pass + fail)) cases (want ${want_cases})"
+  real_fail=$((real_fail + 1))
+fi
+
+# Control: an allow-all hook must fail all 18 deny cases, else a case cannot fail.
 echo "== control: allow-all hook"
 pass=0
 fail=0
 quiet=1
 hook="${control_hook}"
 cases
-want_control=16
+want_control=18
 if [[ "${fail}" == "${want_control}" ]]; then
   echo "  PASS: control failed ${fail} cases (want ${want_control})"
   control_ok=0

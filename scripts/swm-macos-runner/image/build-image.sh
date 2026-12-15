@@ -51,7 +51,8 @@ t "${SWM_DELETE_LIMIT_S}" set "${TMP_VM}" --cpu "${SWM_CPUS}" --memory "${SWM_ME
 # run stays up until the VM stops: the ip wait bounds its start, wait_run its end.
 "${TART_BIN}" run --no-graphics "${TMP_VM}" </dev/null >/dev/null 2>&1 &
 RUN_PID=$!
-t "${SWM_IP_LIMIT_S}" ip --wait "${SWM_IP_LIMIT_S}" "${TMP_VM}" || fail "ip"
+# A few seconds over the --wait, so tart's own limit fires first (as in the supervisor).
+t $((SWM_IP_LIMIT_S + 10)) ip --wait "${SWM_IP_LIMIT_S}" "${TMP_VM}" || fail "ip"
 for f in install-runner.sh run-job.sh job-started.sh; do
   SWM_IN="${SWM_GUEST_DIR}/${f}" t "${SWM_EXEC_LIMIT_S}" exec -i "${TMP_VM}" /bin/sh -c "cat > /tmp/${f}" || fail "copy ${f}"
 done
