@@ -598,6 +598,9 @@ mkf "${HH}/post/moved2/deep/after.txt" new
 if [ "$(canon "${HH}/post/moved2/deep/after.txt")$(nprin "${HH}/post/moved2/deep/after.txt")" = yes2 ]; then
   pass "R6: new child of a moved-in folder canonical with the pair"
 else fail "R6: new child of a moved-in folder" "${HH}/post/moved2/deep/after.txt"; fi
+# Made after the incremental run, so never swept: remove it, or the second --full rightly adds its entries.
+guard "${HH}/post/moved2/deep/after.txt"
+rm -f "${HH}/post/moved2/deep/after.txt"
 
 # snap: every item's path and ACL lines; dir ctimes separately.
 snap() {
@@ -623,7 +626,7 @@ after=$(snap)
 dafter=$(dctimes)
 if [ "${before}" = "${after}" ]; then pass "second full changes no ACL (R5)"; else
   fail "second full changed ACLs"
-  diff <(printf '%s\n' "${before}") <(printf '%s\n' "${after}") | head -60
+  diff -U6 <(printf '%s\n' "${before}") <(printf '%s\n' "${after}") | head -80
 fi
 nd=$(diff <(printf '%s\n' "${dbefore}") <(printf '%s\n' "${dafter}") | grep -c '^>')
 if [ "${nd}" = 0 ]; then pass "second full touches no folder (ctime unchanged)"; else
