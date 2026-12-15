@@ -59,9 +59,15 @@ for p in "$@"; do
       ;;
     +a | +ai)
       if listed "${p}" "${STUB_NONCANON:-}" && ! listed "${p}" "${STUB_NONCANON:-}.fixed"; then
-        echo "chmod: The specified file '${p}' does not have an ACL in canonical order, please specify a position with +a# " >&2
+        # Like real chmod: control bytes in the name printed escaped (\r, \v, else 3-digit octal).
+        e="$(printf '%s' "${p}" | perl -pe 's/\r/\\r/g; s/\x0b/\\v/g; s/([\x00-\x1f])/sprintf("\\%03o", ord $1)/ge')"
+        echo "chmod: The specified file '${e}' does not have an ACL in canonical order, please specify a position with +a# " >&2
         rc=1
         continue
+      fi
+      if [[ -n "${STUB_GHOST:-}" ]]; then
+        echo "chmod: The specified file '${STUB_GHOST}' does not have an ACL in canonical order, please specify a position with +a# " >&2
+        rc=1
       fi
       ;;
     *) ;;
@@ -100,6 +106,12 @@ shift
 exec "$@"
 STUB
 chmod +x "${WORK}/bin/lockf"
+# unvis stub (no unvis on Linux): 3-digit octal, \r, \v, \t and \\ escapes.
+cat >"${WORK}/bin/unvis" <<'STUB'
+#!/usr/bin/env bash
+perl -0777 -pe 's/\\([0-7]{3}|r|v|t|\\)/$1 eq "r" ? "\r" : $1 eq "v" ? "\x0b" : $1 eq "t" ? "\t" : $1 eq "\\" ? "\\" : chr oct $1/ge'
+STUB
+chmod +x "${WORK}/bin/unvis"
 # ls stub: per path a long line, then the ACL in $STUB_ACLS<path>.acl if any. Logs each call's paths.
 cat >"${WORK}/bin/ls" <<'STUB'
 #!/usr/bin/env bash
@@ -178,7 +190,7 @@ sw() {
   done
   env STUB_LOG="${LOG}" STUB_LS_LOG="${LSLOG}" STUB_ACLS="${ACLS}" STUB_NONCANON="${NONCANON}" \
     CHMOD_BIN="${WORK}/bin/chmod" LS_BIN="${WORK}/bin/ls" REALPATH_BIN="${REALPATH}" \
-    LOCKF_BIN="${WORK}/bin/lockf" STUB_LOCKF_LOG="${WORK}/lockf.log" \
+    LOCKF_BIN="${WORK}/bin/lockf" STUB_LOCKF_LOG="${WORK}/lockf.log" UNVIS_BIN="${WORK}/bin/unvis" \
     ${envs[@]+"${envs[@]}"} bash "${WORK}/libexec/sweep.sh" "$@"
 }
 run_sweep() {
@@ -335,6 +347,32 @@ check "file repair: only the two bad files stripped" test "$(grep -c -e $'^-N\t'
 check "file repair: per-item ls only for those files" test "$(grep -c '^--$' "${LSLOG}")" -eq 3
 check "file repair: no errors left" test ! -s "${ST}/last-errors"
 check "file repair: counted" grep -q "items-repaired=2" "${H}/Library/Logs/agent-ro-sweep.log"
+
+echo "-- a name with control bytes: chmod prints it escaped; the real file is repaired"
+make_home
+rm -f "${H}/.netrc"
+CTL="${H}/dir/ic"$'\002\024'"on"$'\r'"x"$'\v'".heic"
+echo c >"${CTL}"
+printf '%s\n' "${CTL}" >"${NONCANON}"
+acl "${CTL}" "user:agentro inherited ${L_NF}" "user:agentro inherited ${L_AF}" "user:agentro inherited ${L_NF}" "user:agentro inherited ${L_AF}"
+run_sweep --full
+rc=$?
+check "control bytes: exit 0" test "${rc}" -eq 0
+has -N - "${CTL}"
+saw "control bytes: real path stripped" $?
+has +a "${NOWRITE_FILE}" "${CTL}"
+saw "control bytes: real path gets no-write" $?
+check "control bytes: no errors" test ! -s "${ST}/last-errors"
+
+echo "-- an escaped name that decodes to nothing real is logged, never acted on"
+make_home
+rm -f "${H}/.netrc"
+GHOST="${H}/dir/ghost\\002name"
+run_sweep STUB_GHOST="${GHOST}" --full
+rc=$?
+check "ghost: counted as a failure (non-zero exit)" test "${rc}" -ne 0
+check "ghost: line logged" grep -qF "${GHOST}" "${ST}/last-errors"
+check_not "ghost: no chmod for it" grep -q ghost "${LOG}"
 
 echo "-- a credential file out of canonical order still gets its read deny"
 make_home

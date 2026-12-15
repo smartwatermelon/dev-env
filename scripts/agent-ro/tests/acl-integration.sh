@@ -396,6 +396,36 @@ sleep 1
 /bin/mv "${T}/outside/q8" "${T}/q/q8"
 if [ -n "$("${FIND}" "${T}/q/q8" -prune -cnewer "${T}/q/q8-stamp")" ]; then pass "Q8 moved folder is newer than the stamp"; else fail "Q8 moved folder not newer than the stamp"; fi
 
+echo
+echo "=== Q9: how chmod and a piped ls -led print names with control bytes, a backslash, space, quote, non-ASCII"
+# The sweep takes chmod's name as is if it exists, else decodes it with unvis; it must match the real name.
+Q="${T}/q/q9"
+mkd "${Q}"
+chq +a "${AD}" "${Q}"
+chq +a "${ND}" "${Q}"
+mkd "${Q}/src"
+chq +a "${AD}" "${Q}/src"
+chq +a "${ND}" "${Q}/src"
+for n in "c"$'\002'"x" "c"$'\024'"x" "c"$'\r'"x" "c"$'\v'"x" "c"$'\t'"x" 'c\x' "c sp" "c'q" "cƬx"; do
+  f="${Q}/src/${n}"
+  mkf "${f}"
+  err=$("${CHMOD}" +a "${NF}" "${f}" 2>&1)
+  echo "name bytes: $(printf '%s' "${n}" | od -An -c | tr -s ' ')"
+  echo "  chmod said (cat -v): $(printf '%s' "${err}" | cat -v)"
+  got="${err#"chmod: The specified file '"}"
+  got="${got%"' does not have an ACL in canonical order"*}"
+  if [ ! -e "${got}" ]; then got=$(printf '%s' "${got}" | /usr/bin/unvis && printf x) && got="${got%x}"; fi
+  if [ "${got}" = "${f}" ]; then pass "Q9 chmod name resolves to the real name: $(printf '%s' "${n}" | cat -v)"; else
+    fail "Q9 chmod name does not resolve: $(printf '%s' "${n}" | cat -v) -> $(printf '%s' "${got}" | cat -v)"
+  fi
+  h=$("${LS}" -led "${f}" | head -1)
+  echo "  ls -led piped (cat -v): $(printf '%s' "${h}" | cat -v)"
+  case "${h}" in
+    *" ${f}") pass "Q9 piped ls prints the raw name: $(printf '%s' "${n}" | cat -v)" ;;
+    *) fail "Q9 piped ls does not end with the raw name: $(printf '%s' "${n}" | cat -v)" ;;
+  esac
+done
+
 # ======================================================================
 echo
 echo "=== BUILD: a fake home with every shape (old sweep emulated with the old ACE forms)"
@@ -455,6 +485,10 @@ mkd "${HH}/post/pd"
 mkf "${HH}/post/pd/pdf"
 mkd "${HH}/post/pd/pdd"
 mkf "${HH}/post/pd/pdd/x"
+# Names with control bytes and a backslash: chmod prints them escaped (dev-env, chronod icons on MIMOLETTE).
+mkf "${HH}/post/ic"$'\002\024'"on.heic"
+mkf "${HH}/post/cr"$'\r'"x"
+mkf "${HH}/post/back\\slash"
 mkf "${HH}/post/tpbad"
 chq +a# 0 "${TP}" "${HH}/post/tpbad"
 mkd "${HH}/.config/bash"
