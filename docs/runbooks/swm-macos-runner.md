@@ -98,7 +98,7 @@ The updater job runs `update.sh` at load and every 600 s. It always exits 0.
   The updater logs `a job is running; waiting`, writes `~/.local/state/swm-macos-runner/update-pending` and tries again in 600 s.
 - The supervisor looks for `update-pending` at the start of each pass, before it clones a VM. While the file exists it waits (at most `SWM_UPDATE_WAIT_S`, 900 s) for the updater to install.
   The updater removes the file after a good install, or when there is no new version.
-  So an update normally installs within `SWM_JOB_MAX_S` + 600 s of the merge, and sooner when a job ends. That is not a hard limit: each pass that fails (a failed fetch or merge, or a failed `install.sh`) adds another 600 s cycle. After 24 hours of passes that are not good, the updater pages.
+  So an update normally installs within `SWM_JOB_MAX_S` + 600 s of the merge, and sooner when a job ends. That is not a hard limit: each pass that fails (a failed fetch or merge, or a failed `install.sh`) adds another 600 s cycle. After `SWM_UPDATE_STALE_S` (default 24 hours) of passes that are not good, the updater pages.
 - **An idle runner gives way to an update.** While the supervisor waits on a runner, it looks for `update-pending` every `SWM_UPDATE_IDLE_CHECK_S` (300 s).
   When it finds the file, it deletes the runner registration through the API. GitHub refuses (HTTP 422) to delete a runner that runs a job.
   On a 2xx it logs `update pending and runner N idle ...`, ends the VM, and the next pass waits for the install.
