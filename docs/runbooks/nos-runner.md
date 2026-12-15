@@ -407,6 +407,9 @@ Key lines to look for:
 - `slot N: runner ID idle for S s (limit L s); restarting`: the runner waited longer than `NOS_IDLE_MAX_S` (default 3600, `0` disables)
   for a job, so the supervisor deleted it and stops the VM. A fresh VM starts in its place. One slot restarts per pass.
   A `delete failed (HTTP 422)` line instead means the runner had just taken a job; the VM keeps running.
+- `restart deferred, another slot is down or not yet online`: the slot is due for an idle restart, but another slot has no VM,
+  or GitHub does not report that slot's runner as online. The restart waits, so it does not remove the last online runner.
+  A failed or unclear GitHub reply also makes the restart wait. The line shows once for each runner.
 - `container run failed`: a failed start. Three in a row fail over.
 - `NOS_RUNNER set to ubuntu-latest`: the supervisor failed over. The reason follows. No push goes out for it.
 - `incident opened (cause …)`: the first failed pass; the 1-hour clock starts (section 8).
