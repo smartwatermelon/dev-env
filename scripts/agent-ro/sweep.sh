@@ -335,7 +335,14 @@ repair_item() {
   [ "${act}" = STRIP ] || return 1
   strip_list "${p}" "${list}" || return 1
   if [ "$1" = deny ]; then
-    if [ -d "${p}" ]; then add_deny "${AGENT_RO_DENY_DIR}" "${p}" || r=1; else add_deny "${AGENT_RO_DENY_FILE}" "${p}" || r=1; fi
+    # The allow pass never comes here, so the no-write entry goes back with the read deny.
+    if [ -d "${p}" ]; then
+      add_deny "${NND}" "${p}" || r=1
+      add_deny "${AGENT_RO_DENY_DIR}" "${p}" || r=1
+    else
+      add_deny "${NF}" "${p}" || r=1
+      add_deny "${AGENT_RO_DENY_FILE}" "${p}" || r=1
+    fi
   elif [ "${p}" = "${H}" ]; then
     add_deny "${ND}" "${p}" || r=1
     "${CHMOD_BIN}" +a "${AD}" "${p}" || r=1

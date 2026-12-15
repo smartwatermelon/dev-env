@@ -348,6 +348,8 @@ has -N - "${H}/.claude/.credentials.json"
 saw "credential repair: stripped" $?
 check "credential repair: deny after the strip" \
   test "$(line +a "${DENY_FILE}" "${H}/.claude/.credentials.json")" -gt "$(line -N - "${H}/.claude/.credentials.json")"
+has +a "${NOWRITE_FILE}" "${H}/.claude/.credentials.json"
+saw "credential repair: no-write entry put back" $?
 check "credential repair: deny stamp moved" test -e "${ST}/deny-stamp"
 check "credential repair: no errors" test ! -s "${ST}/last-errors"
 
