@@ -58,8 +58,10 @@ export TART_HOME
 # So no macOS VM starts until a host interface holds SWM_LINUX_GW (the Linux gateway), for at most SWM_LINUX_GW_WAIT_S.
 
 # 0 (or an empty SWM_LINUX_GW) turns the wait off, for when the Linux runners live on another machine.
+
+# Off by default since 2026-12-15: macOS 27.3 kept separate bridges in two tests. Set SWM_LINUX_GW_WAIT_S=600 to turn it on again.
 : "${SWM_LINUX_GW=192.168.64.1}"
-: "${SWM_LINUX_GW_WAIT_S:=600}"
+: "${SWM_LINUX_GW_WAIT_S:=0}"
 # Shared with the Linux supervisor (NOS_NET_DIR): its rebuild request, and this supervisor's answer.
 : "${SWM_NET_DIR:=${HOME}/.local/state/runner-net}"
 # Poll step; a request with no Linux heartbeat for SWM_NET_STALE_S is ignored; at most SWM_NET_HOLD_MAX_S of hold per VM start.

@@ -437,12 +437,20 @@ the shared bridge, and the Linux gateway with it. Details, the holder VM and the
 Re-test the whole workaround when MIMOLETTE gets macOS 27.3 (upstream apple/container issue 2051), as section 13 of
 `docs/runbooks/nos-runner.md` says. Other Tart network modes (for example bridged or softnet) are deferred until then.
 
+**Off by default since 2026-12-15.** The start-order wait below does not run unless `SWM_LINUX_GW_WAIT_S` is above 0. The
+default is now 0. macOS 27.3 kept two separate bridges in two tests (2026-12-14, and 2026-12-15 from a fresh boot with the
+macOS network first). The wait stays in the code for a soak of about 2 weeks. The holder VM, the canary and the automatic
+ordered rebuild stay on during the soak.
+
+**Turn it back on:** put `SWM_LINUX_GW_WAIT_S=600` in `~/.config/nos-runner/env` on MIMOLETTE and run `install.sh`
+(section 3), which writes it into the plist. The text below describes the rule when it is on.
+
 **The rule.** Just before a Tart VM boots (`tart run` for a job VM, or the image build), the supervisor checks the host's
 interface addresses (`ifconfig`; it does not depend on a bridge name). It boots the VM only when an interface holds
 `SWM_LINUX_GW` (192.168.64.1). If the address does not come within `SWM_LINUX_GW_WAIT_S` (600 s), it boots the VM anyway,
 for example when the Linux supervisor is stopped on purpose. It then writes `~/.local/state/swm-macos-runner/linux-gw-gave-up`
 and does not wait again until it sees the address. The wait never fails the pass. If `ifconfig` fails, it does not wait.
-A value of `SWM_LINUX_GW_WAIT_S` that is not whole seconds is logged and treated as 600, so a typo cannot turn the rule off.
+A value of `SWM_LINUX_GW_WAIT_S` that is not whole seconds is logged and treated as 0 (the default, rule off). With the rule on, a typo therefore switches it off, and the log line says so.
 The Linux supervisor's holder VM keeps 192.168.64.1 up at all times, also while the Linux supervisor is stopped, so
 this wait is normally short.
 
