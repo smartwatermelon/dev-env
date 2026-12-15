@@ -548,8 +548,9 @@ this workaround. Other Tart network modes (for example bridged or softnet) are d
     try left, the supervisor writes `~/.local/state/nos-runner/canary-gave-up`, and cause `canary` pages L-CANARY after
     1 hour. The first good check ends that too. As for every cause, the watchdog, not the supervisor, moves `NOS_RUNNER`
     back to `mimolette`. While the holder is not running, no check runs, and those passes do not count.
-- **Start order (prevent, macOS side).** The macOS supervisor starts no VM until a host interface holds 192.168.64.1,
-  for at most 600 s. See `docs/runbooks/swm-macos-runner.md`, section 13.
+- **Start order (prevent, macOS side).** Off by default since 2026-12-15. When on (`SWM_LINUX_GW_WAIT_S=600`), the macOS
+  supervisor starts no VM until a host interface holds 192.168.64.1, for at most 600 s.
+  See `docs/runbooks/swm-macos-runner.md`, section 13.
 - **Gateway checks (detect, both sides).** The signals are the host's own interface addresses (`ifconfig`), so a
   GitHub or internet outage never counts.
   - Linux: a pass where a Linux VM (a runner or the holder) is listed and no interface holds 192.168.64.1 (`NOS_GW`).

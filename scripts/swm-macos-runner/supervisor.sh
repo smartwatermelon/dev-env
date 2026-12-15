@@ -301,12 +301,14 @@ psleep() {
 # 1. A live rebuild request: answer "released" and hold (at most SWM_NET_HOLD_MAX_S), so the Linux network starts first.
 
 # 2. Wait up to SWM_LINUX_GW_WAIT_S for a host interface with SWM_LINUX_GW. When it runs out, start anyway, once.
+
+#    Off by default (SWM_LINUX_GW_WAIT_S=0, since 2026-12-15); 600 turns it on.
 net_gate() {
   local t t0 held="" gw_dl=0 rc wait_s="${SWM_LINUX_GW_WAIT_S}"
-  # A typo must not switch the rule off: anything but whole seconds waits the default.
+  # Anything but whole seconds uses the default (now 0, rule off), so a typo changes nothing.
   if [[ ! "${wait_s}" =~ ^[0-9]+$ ]]; then
-    log "SWM_LINUX_GW_WAIT_S='${wait_s}' is not whole seconds; using 600"
-    wait_s=600
+    log "SWM_LINUX_GW_WAIT_S='${wait_s}' is not whole seconds; using 0"
+    wait_s=0
   fi
   # Base 10: bash reads 010 as octal and refuses 08.
   wait_s=$((10#${wait_s}))

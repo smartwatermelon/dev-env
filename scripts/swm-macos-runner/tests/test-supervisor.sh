@@ -275,6 +275,8 @@ export SWM_CLONE_LIMIT_S=2 SWM_IP_LIMIT_S=1 SWM_EXEC_LIMIT_S=2 SWM_STOP_LIMIT_S=
 export SWM_DF_LIMIT_S=1 SWM_READY_LIMIT_S=1 SWM_READY_STEP_S=0.2 SWM_V6_LIMIT_S=1 SWM_V6_STEP_S=0.2
 export SWM_JOB_MAX_S=20 SWM_BUILD_LIMIT_S=5 SWM_INTERVAL_S=0.2 SWM_BACKOFF_S=30
 export IFCONFIG_BIN="${BIN}/ifconfig" SWM_NET_DIR="${S}/net" SWM_NET_POLL_S=0.2
+# The wait is off by default; these gate tests set it on. gate_default_off tests the default.
+export SWM_LINUX_GW_WAIT_S=600
 
 # reset: fresh state; both ok files fresh (v6 dated in the future, so newer than any VM start); image present.
 reset() {
@@ -1156,6 +1158,17 @@ check "bounded: not waiting again logged" grep -q 'not waiting again until it is
 sup once
 check_not "bounded: marker removed once the gateway is back" test -e "${S}/state/linux-gw-gave-up"
 
+echo "-- gate_default_off: with SWM_LINUX_GW_WAIT_S unset, no wait happens and the VM boots with no Linux gateway"
+reset
+STUB_NO_GW=1 env -u SWM_LINUX_GW_WAIT_S /bin/bash "${SCRIPT}" once 2>>"${S}/sup.err"
+rc=$?
+check "default off: exit 0" test "${rc}" -eq 0
+check_is "default off: no ifconfig call, the VM boots" "run|" "$(netorder)"
+check_is "default off: the VM booted" 1 "$(booted)"
+check_not "default off: no wait logged" grep -q 'waiting up to' "${S}/sup.err"
+check_not "default off: no gave-up marker" test -e "${S}/state/linux-gw-gave-up"
+check_is "default off: not a failed pass" 0 "$(slot fails)"
+
 echo "-- gate_switch_off: SWM_LINUX_GW_WAIT_S=0 or an empty SWM_LINUX_GW turns the wait off"
 reset
 STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=0 sup once
@@ -1234,11 +1247,12 @@ check_is "hold cap: the same request holds no later VM start" "ifconfig yes|run|
 check_not "hold cap: the same request ends no later runner" grep -q 'network rebuild requested and runner' "${S}/sup.err"
 check "hold cap: job ran to SWM_JOB_MAX_S" grep -q 'reached SWM_JOB_MAX_S' "${S}/sup.err"
 
-echo "-- gate_bad_wait_value: a typo in SWM_LINUX_GW_WAIT_S waits the default, never switches the rule off"
+echo "-- gate_bad_wait_value: a typo in SWM_LINUX_GW_WAIT_S falls back to the default (0, off)"
 reset
-STUB_GW_AFTER=1 SWM_LINUX_GW_WAIT_S=10m sup once
-check "bad value: logged" grep -q "SWM_LINUX_GW_WAIT_S='10m' is not whole seconds; using 600" "${S}/sup.err"
-check_is "bad value: still waited for the gateway" "ifconfig no|ifconfig yes|run|" "$(netorder)"
+STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=10m sup once
+check "bad value: logged" grep -q "SWM_LINUX_GW_WAIT_S='10m' is not whole seconds; using 0" "${S}/sup.err"
+check_is "bad value: no wait, the VM boots" "run|" "$(netorder)"
+check_not "bad value: no wait logged" grep -q 'waiting up to' "${S}/sup.err"
 reset
 STUB_NO_GW=1 SWM_LINUX_GW_WAIT_S=08 sup once
 check_not "leading zero: no arithmetic error" grep -q 'value too great for base' "${S}/sup.err"

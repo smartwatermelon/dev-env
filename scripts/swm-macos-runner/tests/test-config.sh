@@ -44,6 +44,8 @@ check "defaults: cpus, memory, label, free space" test "$(cfg SWM_CPUS)/$(cfg SW
 check "limits match the plan" test "$(cfg SWM_CLONE_LIMIT_S)/$(cfg SWM_RUN_LIMIT_S)/$(cfg SWM_IP_LIMIT_S)/$(cfg SWM_EXEC_LIMIT_S)/$(cfg SWM_STOP_LIMIT_S)/$(cfg SWM_DELETE_LIMIT_S)/$(cfg SWM_LIST_LIMIT_S)/$(cfg SWM_BUILD_LIMIT_S)" = "600/30/180/60/60/120/60/2700"
 check "supervisor waits match the plan" test "$(cfg SWM_READY_LIMIT_S)/$(cfg SWM_V6_LIMIT_S)/$(cfg SWM_JOB_MAX_S)/$(cfg SWM_BACKOFF_S)" = "90/150/21600/600"
 check "swm-runner App and org" test "$(cfg SWM_ORG)/$(cfg SWM_APP_ID)/$(cfg SWM_INSTALLATION_ID)" = "smartwatermelon/5807971/183107042"
+check "start-order wait is off by default" test "$(cfg SWM_LINUX_GW_WAIT_S)" = "0"
+check "start-order wait can be turned on" test "$(cfg SWM_LINUX_GW_WAIT_S SWM_LINUX_GW_WAIT_S=600)" = "600"
 check "limit can be overridden" test "$(cfg SWM_CLONE_LIMIT_S SWM_CLONE_LIMIT_S=7)" = "7"
 check "TART_HOME is on the external volume" test "$(cfg TART_HOME)" = "/Volumes/extra-vieille/Caches/tart"
 
