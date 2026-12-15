@@ -175,8 +175,12 @@ case "\${method} \${url}" in
   "GET "*/actions/runners/*)
     if [[ -n "\${STUB_RUNNER_GET_FAIL:-}" ]]; then reply '{"message":"boom"}' 500; exit 0; fi
     id="\${url##*/}"
+    # Per-ID readiness: S/getfail gets HTTP 500, S/garbled a 200 that is not JSON, S/offline status offline.
+    if grep -qx "\${id}" "\${S}/getfail" 2>/dev/null; then reply '{"message":"boom"}' 500; exit 0; fi
+    if grep -qx "\${id}" "\${S}/garbled" 2>/dev/null; then reply '<html>' 200; exit 0; fi
     if grep -qx "\${id}" "\${S}/busy" 2>/dev/null; then b=true; else b=false; fi
-    reply "{\"id\":\${id},\"busy\":\${b}}" 200
+    if grep -qx "\${id}" "\${S}/offline" 2>/dev/null; then st=offline; else st=online; fi
+    reply "{\"id\":\${id},\"status\":\"\${st}\",\"busy\":\${b}}" 200
     ;;
   "POST "*/actions/runners/generate-jitconfig)
     if [[ -n "\${STUB_JIT_CODE:-}" ]]; then reply '{"message":"boom"}' "\${STUB_JIT_CODE}"; exit 0; fi
@@ -704,6 +708,64 @@ done
 check "idle_restart_waits_for_other_slot: slot 1 got a new VM" grep -qE '^name=mimolette-1-' "${S}/state/slot-1"
 NOS_IDLE_MAX_S=3600 sup once
 check_eq "idle_restart_waits_for_other_slot: slot 2 restarts once slot 1 is up" 1 count '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
+
+# dev-env#314: a peer counts only when GitHub reports its exact runner ID online.
+echo "-- idle_restart_waits_for_replacement_online"
+reset
+sup once
+age_slot 1
+age_slot 2
+NOS_IDLE_MAX_S=3600 sup once
+check_eq "idle_restart_waits_for_replacement_online: pass A rotates slot 1" 1 count '^DELETE .*/actions/runners/101 ' "${S}/requests.log"
+# Pass B starts the replacement, runner 103, which GitHub reports offline from now on.
+echo 103 >"${S}/offline"
+NOS_IDLE_MAX_S=3600 sup once
+check "idle_restart_waits_for_replacement_online: slot 1 has runner 103" grep -qx 'id=103' "${S}/state/slot-1"
+for mode in offline getfail garbled; do
+  /bin/rm -f "${S}/offline" "${S}/getfail" "${S}/garbled"
+  echo 103 >"${S}/${mode}"
+  NOS_IDLE_MAX_S=3600 sup once
+  check "idle_restart_waits_for_replacement_online (${mode}): runner 103 asked for" grep -qE '^GET .*/actions/runners/103 ' "${S}/requests.log"
+  check_eq "idle_restart_waits_for_replacement_online (${mode}): 102 kept" 0 count '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
+  check_not "idle_restart_waits_for_replacement_online (${mode}): slot 2 VM kept" grep -qE '^stop mimolette-2-' "${S}/container.argv"
+  check "idle_restart_waits_for_replacement_online (${mode}): slot 2 state kept" grep -qx 'id=102' "${S}/state/slot-2"
+done
+check "idle_restart_waits_for_replacement_online: deferral logged" grep -q 'slot 2: runner 102 idle .*restart deferred' "${S}/sup.err"
+/bin/rm -f "${S}/offline" "${S}/getfail" "${S}/garbled"
+NOS_IDLE_MAX_S=3600 sup once
+check_eq "idle_restart_waits_for_replacement_online: 102 deleted once 103 is online" 1 count '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
+check "idle_restart_waits_for_replacement_online: slot 2 VM stopped" grep -qE '^stop mimolette-2-' "${S}/container.argv"
+check_eq "idle_restart_waits_for_replacement_online: 103 kept" 0 count '^DELETE .*/actions/runners/103 ' "${S}/requests.log"
+
+echo "-- idle_restart_busy_peer_counts_online"
+reset
+sup once
+age_slot 1
+echo 102 >"${S}/busy"
+NOS_IDLE_MAX_S=3600 sup once
+check_eq "idle_restart_busy_peer_counts_online: idle 101 rotated" 1 count '^DELETE .*/actions/runners/101 ' "${S}/requests.log"
+check_eq "idle_restart_busy_peer_counts_online: busy 102 kept" 0 count '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
+
+echo "-- idle_restart_offline_stale_peer_rotates_first"
+# Slot 2's runner never came online and is stale too: slot 1 waits, slot 2 (whose peer is online) rotates.
+reset
+sup once
+age_slot 1
+age_slot 2
+echo 102 >"${S}/offline"
+NOS_IDLE_MAX_S=3600 sup once
+check_eq "idle_restart_offline_stale_peer_rotates_first: online 101 kept" 0 count '^DELETE .*/actions/runners/101 ' "${S}/requests.log"
+check_not "idle_restart_offline_stale_peer_rotates_first: slot 1 VM kept" grep -qE '^stop mimolette-1-' "${S}/container.argv"
+check_eq "idle_restart_offline_stale_peer_rotates_first: offline 102 rotated" 1 count '^DELETE .*/actions/runners/102 ' "${S}/requests.log"
+
+echo "-- idle_restart_one_slot_needs_no_peer"
+reset
+NOS_SLOTS=1 sup once
+age_slot 1
+echo 101 >"${S}/offline"
+NOS_SLOTS=1 NOS_IDLE_MAX_S=3600 sup once
+check_eq "idle_restart_one_slot_needs_no_peer: 101 rotated" 1 count '^DELETE .*/actions/runners/101 ' "${S}/requests.log"
+check "idle_restart_one_slot_needs_no_peer: slot 1 VM stopped" grep -qE '^stop mimolette-1-' "${S}/container.argv"
 
 echo "-- sigterm_mid_pass_starts_no_vm"
 reset

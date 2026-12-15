@@ -422,11 +422,21 @@ slot_up() {
   slot_load "$1"
   [[ -n "${SL_NAME}" && -n "${SL_ID}" && ! -e "${NOS_STATE_DIR}/dropped-$1" ]]
 }
-# True when every slot except $1 is up. With NOS_SLOTS=1 there is no other slot, so the single slot may restart.
+# runner_online ID: true only when GitHub reports this exact runner ID online. Errors, 404 and bad replies count as not.
+runner_online() {
+  local resp got
+  [[ -n "$1" && "${HAVE_TOKEN}" -eq 1 ]] || return 1
+  resp="$(gh_api GET "/orgs/${NOS_ORG}/actions/runners/$1" 2>/dev/null)" || return 1
+  got="$(printf '%s' "${resp}" | "${JQ_BIN}" -r '"\(.id) \(.status)"' 2>/dev/null)" || return 1
+  [[ "${got}" == "$1 online" ]]
+}
+# True when every slot except $1 is up and its runner is online (dev-env#314). With NOS_SLOTS=1 the single slot may restart.
 others_up() {
   local m
   for ((m = 1; m <= NOS_SLOTS; m += 1)); do
-    [[ "${m}" -eq "$1" ]] || slot_up "${m}" || return 1
+    [[ "${m}" -eq "$1" ]] && continue
+    slot_up "${m}" || return 1
+    runner_online "${SL_ID}" || return 1
   done
   return 0
 }
@@ -447,9 +457,10 @@ restart_stale_slots() {
       # Log once per idle runner: passes run every ~30 s.
       if [[ "$(cat "${NOS_STATE_DIR}/deferred-${n}" 2>/dev/null || true)" != "${id}" ]]; then
         echo "${id}" >"${NOS_STATE_DIR}/deferred-${n}"
-        log "slot ${n}: runner ${id} idle for ${age} s; restart deferred, another slot is down"
+        log "slot ${n}: runner ${id} idle for ${age} s; restart deferred, another slot is down or not yet online"
       fi
-      return 0
+      # A later slot whose peers are all online may still restart this pass.
+      continue
     fi
     slot_load "${n}"
     runner_idle "${id}" || continue
