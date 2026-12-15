@@ -32,6 +32,8 @@ export AGENT_RO_ALLOW_FILE="user:agentro allow read,execute,readattr,readextattr
 # in the home writable for agentro (deny entries are checked first).
 export AGENT_RO_NOWRITE_DIR="user:agentro deny add_file,add_subdirectory,delete_child,delete,writeattr,writeextattr,writesecurity,chown,file_inherit,directory_inherit"
 export AGENT_RO_NOWRITE_FILE="user:agentro deny write,append,delete,writeattr,writeextattr,writesecurity,chown"
+# Folders below the home: an explicit no-write that is not inherited, so it never adds a second inheritable set.
+export AGENT_RO_NOWRITE_DIR_SELF="user:agentro deny add_file,add_subdirectory,delete_child,delete,writeattr,writeextattr,writesecurity,chown"
 export AGENT_RO_DENY_DIR="user:agentro deny list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit"
 export AGENT_RO_DENY_FILE="user:agentro deny read,execute,readattr,readextattr,readsecurity"
 
