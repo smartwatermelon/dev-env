@@ -77,6 +77,12 @@ export AGENT_RO_CONTAINER="/opt/homebrew/bin/container"
 export AGENT_RO_PFCTL="/sbin/pfctl"
 export AGENT_RO_ID="/usr/bin/id"
 export AGENT_RO_ENV="/usr/bin/env"
+export AGENT_RO_LS="/bin/ls"
+export AGENT_RO_CAT="/bin/cat"
+export AGENT_RO_SPINDUMP="/usr/sbin/spindump"
+export AGENT_RO_LOG_BIN="/usr/bin/log"
+# Folder the diag-* verbs read from. A variable so tests can point it at a temp dir.
+export AGENT_RO_DIAG_DIR="/Library/Logs/DiagnosticReports"
 
 # The arrays cannot be exported; this use keeps shellcheck from calling them unused.
 : "${AGENT_RO_SWEEP_SKIP[@]}" "${AGENT_RO_DENY[@]}"

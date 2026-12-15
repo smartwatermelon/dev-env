@@ -11,6 +11,7 @@ It mitigates "agents can do anything"; it is not a sandbox.
 | Run `git log`, `git status`, `git diff` in his repos | Commit, pull or change a repo |
 | Query launchd, `container` and pf through the gate | Start, stop or change a service |
 | Read anything world-readable on the system | Use sudo for anything else |
+| Read system diagnostic reports and the system log through the gate | Read any other root-only file |
 
 It cannot read these credential paths: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.docker`,
 `~/.wrangler`, `~/.sentryclirc`, `~/Library/Preferences/{.wrangler,netlify}`, `~/.netrc`, `~/.npmrc`, `~/.config/{gh,gh-app-keys,op,.wrangler,nos-runner}`,
@@ -81,6 +82,11 @@ ssh mimolette-ro 'git -C ~andrewrich/.local/share/claude-config log --oneline -1
 ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate help'
 ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate container ls'
 ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate launchctl-print gui/501/com.nightowlstudio.nos-runner'
+ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate diag-ls'
+ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate diag-cat "SFA-rootNetworking.json_2026-12-15-063854_MiMOLETTE.diag"'
+ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate diag-spindump "shutdown_stall_2026-12-15-075356_MiMOLETTE.shutdownStall"'
+ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate log-show-last 30m "process == \"kernel\""'
+ssh mimolette-ro 'sudo -n /usr/local/libexec/agent-ro/gate log-show-range "2026-12-15 07:00:00" "2026-12-15 08:00:00"'
 ```
 
 Anything that changes state still needs the owner's own login.
@@ -103,6 +109,10 @@ Anything that changes state still needs the owner's own login.
 - The deny list covers the common credentials, not every one (for example `.env` files in repos).
   It mitigates; it does not guarantee.
 - Keychain items cannot be read.
+
+- The system log and `/Library/Logs/DiagnosticReports` can hold private data from any process. The gate verbs `diag-ls`, `diag-cat`, `diag-spindump`, `log-show-last` and `log-show-range` let agentro read them.
+
+- The gate refuses a report name that is a symlink or has a path part, because it runs as root. `diag-spindump` runs `spindump -i <file> -noFile -noBinary`, so it prints text and writes no file.
 
 Sweep log: `~/Library/Logs/agent-ro-sweep.log`. Last errors: `~/.local/state/agent-ro/last-errors`.
 
