@@ -18,6 +18,7 @@ DATE_BIN="${DATE_BIN:-/bin/date}"
 REALPATH_BIN="${REALPATH_BIN:-/bin/realpath}"
 TOUCH_BIN="${TOUCH_BIN:-/usr/bin/touch}"
 LOCKF_BIN="${LOCKF_BIN:-/usr/bin/lockf}"
+UNVIS_BIN="${UNVIS_BIN:-/usr/bin/unvis}"
 
 here="${BASH_SOURCE[0]%/*}"
 [ "${here}" != "${BASH_SOURCE[0]}" ] || here="."
@@ -358,6 +359,16 @@ repair_item() {
 }
 
 fixed=0
+# unvis_path TEXT: decode a name that chmod printed escaped (\002, \r). Fails with no backslash, or on a newline.
+unvis_path() {
+  local d
+  case "$1" in *\\*) ;; *) return 1 ;; esac
+  d=$(printf '%s' "$1" | "${UNVIS_BIN}" && printf x) || return 1
+  case "${d}" in *x) d="${d%x}" ;; *) return 1 ;; esac
+  case "${d}" in *"${nl}"*) return 1 ;; *) ;; esac
+  printf '%s' "${d}"
+}
+
 # settle PASS: repair items chmod refused for ACL order; the rest goes to last-errors. Returns 1 if any is left.
 settle() {
   local line p left=0
@@ -368,7 +379,8 @@ settle() {
       "${pre}"*"${suf}"*)
         p="${line#"${pre}"}"
         p="${p%"${suf}"*}"
-        if in_home "${p}" && [ -e "${p}" ] && [ ! -L "${p}" ]; then
+        if [ ! -e "${p}" ] && [ ! -L "${p}" ]; then p=$(unvis_path "${p}") || p=""; fi
+        if [ -n "${p}" ] && in_home "${p}" && [ -e "${p}" ] && [ ! -L "${p}" ]; then
           printf '%s\n' "${p}" >>"${todo}"
           continue
         fi
