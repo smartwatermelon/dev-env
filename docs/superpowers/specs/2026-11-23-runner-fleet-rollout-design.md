@@ -1,6 +1,6 @@
 # Fleet rollout of the MIMOLETTE runners (draft)
 
-**Status: draft, 2026-11-23. D1 (A+C), D2 (B), D3 (A), D4 (out of scope), D5 (A), D6 (A), D7 (A) and D8 (A, standing rule) decided. Part 1 plan: `docs/superpowers/plans/2026-11-23-runner-fleet-rollout-part1.md`.**
+**Status: draft, 2026-11-23. D1 (A+C), D2 (B; revised 2026-12-16), D3 (A), D4 (out of scope), D5 (A), D6 (A), D7 (A) and D8 (A, standing rule) decided. Part 1 plan: `docs/superpowers/plans/2026-11-23-runner-fleet-rollout-part1.md`.**
 
 ## Goal
 
@@ -87,7 +87,7 @@ Not every job is a test. Each class needs its own decision.
    adding load.
 4. **A `runner` input on every reusable workflow** in github-workflows that a
    class-1 caller uses. After D2 and D3 that is semgrep-scan only
-   (standards-check has one). dependabot-auto-merge stays hosted (D2) and
+   (standards-check has one). dependabot-auto-merge stays hosted (revised 2026-12-16, see D2) and
    netlify-site-checks is class 3 (D3). Released canary first.
 5. ~~twistedmelonman access~~: dropped by D4.
 
@@ -132,7 +132,15 @@ they auto-merge. Andrew's and his agents' runs get the local slots. Later
 ("later-ish"): an Intel NUC7i5BNH as the Linux host. Its RAM and whether its
 internal storage is an SSD are unknown; check before designing that step.
 This also means the `dependabot-auto-merge` gate (class 2, merge App secret)
-stays hosted, since it runs on Dependabot PRs.
+stays hosted, since it runs on Dependabot PRs (revised 2026-12-16, see D2).
+
+**REVISED 2026-12-16.** The owner said: "we are supposed to be using the local/mimolette runners as much as possible, so we shouldn't be pointing anything to github runners by default and we shouldn't be using github runners unless there's something wrong with the local/mimolette runners." He also said: "we obviously aren't going to turn off dependabot."
+
+GitHub-hosted runners are now the failover only. Dependabot-triggered runs and the `dependabot-auto-merge` gate move to the MIMOLETTE pools. Asked directly whether the gate, with the merge App's key, may run on the MIMOLETTE runners, the owner answered "yes": he accepted that the merge App key enters a one-job VM there. The reason for the change: nightowlstudiollc used all 3,000 included Actions minutes by 2026-12-16, and the hosted gate job (it polls for up to 55 minutes) was the largest item, about 1,220 minutes in kebab-tax in December.
+
+Open consequence: the capacity reason of D2 still stands physically (two Linux slots, and the 2.5 hour burst figure below). The gate cannot move while it polls for up to 55 minutes, because two Dependabot PRs would hold both slots while their CI waits for a slot. The planned way is an event-driven gate with short runs, then a `runner` input for semgrep-scan. This is a direction, not a finished design.
+
+Not decided on 2026-12-16 and unchanged: D3 (deploys, releases and monitors stay hosted) and D8 (client sites stay hosted).
 
 Original framing: 2 Linux slots and 1 macOS slot share 16 GB. The NOS spec
 computed 2.5 hours of queue for one kebab-tax Dependabot burst. Fleet-wide
