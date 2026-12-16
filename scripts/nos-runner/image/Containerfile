@@ -4,10 +4,12 @@ ARG RUNNER_SHA=670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     git curl jq unzip ca-certificates build-essential sudo libicu74 python3 gnupg \
-    xz-utils pipx \
+    xz-utils pipx ruby \
  && rm -rf /var/lib/apt/lists/*
-# GitHub-hosted runners ship Node, npm, pipx and xz; the standards-check reusable workflow
-# needs all four (markdownlint-cli2 via npm, yamllint via pipx, the shellcheck .tar.xz).
+# GitHub-hosted runners ship Node, npm, pipx, xz and Ruby; the standards-check reusable workflow
+# needs the first four (markdownlint-cli2 via npm, yamllint via pipx, the shellcheck .tar.xz).
+# Ruby (apt `ruby`, 3.2 on 24.04, no setup-ruby action) is for the kebab-tax "Run fastlane helper
+# tests" step, which runs `ruby` on mobile/fastlane/test/*_test.rb (minitest, stdlib only); added 2026-12-16.
 ARG NODE_VERSION=26.13.1
 ARG NODE_SHA=89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd
 RUN curl -fsSL -o node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
