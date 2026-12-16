@@ -87,7 +87,7 @@ Not every job is a test. Each class needs its own decision.
    adding load.
 4. **A `runner` input on every reusable workflow** in github-workflows that a
    class-1 caller uses. After D2 and D3 that is semgrep-scan only
-   (standards-check has one). dependabot-auto-merge stays hosted (revised 2026-12-16, see D2) and
+   (standards-check has one). dependabot-auto-merge stays hosted (D2 as decided 2026-11-23; revised 2026-12-16: it moves to the MIMOLETTE pools, see D2) and
    netlify-site-checks is class 3 (D3). Released canary first.
 5. ~~twistedmelonman access~~: dropped by D4.
 
@@ -126,13 +126,13 @@ Options as offered:
   from branches in the same repo. Fork PRs go to hosted runners, chosen in the
   workflow. The workflow-level selection is less proven than a hook.
 
-**D2. Capacity. DECIDED 2026-11-23: B now, C later.** Workflows route
+**D2. Capacity. DECIDED 2026-11-23: B now, C later. REVISED 2026-12-16, see below.** Workflows route
 `dependabot[bot]` runs to GitHub-hosted runners; nobody waits on them, since
 they auto-merge. Andrew's and his agents' runs get the local slots. Later
 ("later-ish"): an Intel NUC7i5BNH as the Linux host. Its RAM and whether its
 internal storage is an SSD are unknown; check before designing that step.
 This also means the `dependabot-auto-merge` gate (class 2, merge App secret)
-stays hosted, since it runs on Dependabot PRs (revised 2026-12-16, see D2).
+stays hosted, since it runs on Dependabot PRs (revised 2026-12-16: this no longer holds, see REVISED below).
 
 **REVISED 2026-12-16.** The owner said: "we are supposed to be using the local/mimolette runners as much as possible, so we shouldn't be pointing anything to github runners by default and we shouldn't be using github runners unless there's something wrong with the local/mimolette runners." He also said: "we obviously aren't going to turn off dependabot."
 
