@@ -446,7 +446,7 @@ the service stop and a section 11 repair.
 
 If `container system start` or `container system stop` hangs, stop the container launchd jobs by hand.
 On 2026-12-16 `container system start` hung at "Testing access to container-apiserver...", and while the apiserver was
-in that state `container system stop` hung too (section 11, step 5). A `launchctl bootout` stopped it:
+in that state `container system stop` hung too (section 11, steps 2b and 2e). A `launchctl bootout` stopped it:
 
 ```bash
 launchctl bootout "user/$(id -u)/com.apple.container.apiserver"
