@@ -19,7 +19,7 @@ export TART_HOME
 # Per-call limits in seconds for the tart commands.
 : "${SWM_CLONE_LIMIT_S:=600}"
 : "${SWM_RUN_LIMIT_S:=30}"
-# The supervisor bounds the ip call at SWM_IP_LIMIT_S + 10 (190 s), above 180 on purpose:
+# The supervisor and build-image.sh bound the ip call at SWM_IP_LIMIT_S + 10 (190 s), above 180 on purpose:
 # tart ip --wait gets the full limit to give up first.
 : "${SWM_IP_LIMIT_S:=180}"
 : "${SWM_EXEC_LIMIT_S:=60}"

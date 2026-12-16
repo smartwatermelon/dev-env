@@ -33,7 +33,9 @@ printf '%s\n' "$*" >>"${ST}/calls"
 cmd="$1"
 shift
 case "${cmd}" in
-list) cat "${ST}/vms" ;;
+list)
+  [[ -f "${ST}/fail-list" ]] && exit 1
+  cat "${ST}/vms" ;;
 clone)
   [[ -f "${ST}/sleep-clone" ]] && exec sleep 30
   [[ -f "${ST}/fail-clone" ]] && exit 1
@@ -49,7 +51,10 @@ exec)
   else
     [[ -f "${ST}/fail-install" ]] && exit 1
   fi ;;
-ip) echo 192.168.64.2 ;;
+ip)
+  # Gives up at 3 s with status 1, like tart ip --wait at its own limit.
+  [[ -f "${ST}/slow-ip" ]] && { sleep 3; echo "ip gave up" >>"${ST}/ip-gave-up"; exit 1; }
+  echo 192.168.64.2 ;;
 rename)
   [[ -f "${ST}/fail-rename" ]] && exit 1
   sed "s/^$1\$/$2/" "${ST}/vms" >"${ST}/vms.new" && cp "${ST}/vms.new" "${ST}/vms" ;;
@@ -126,6 +131,32 @@ echo "-- rename fails"
 PRE_STATE="fail-rename" run_build
 check "exit 1" test "${RC}" -eq 1
 check "old image kept" grep -qx "${OLD}" "${ST}/vms"
+check "swm-build-tmp deleted" test "$(deleted)" = "swm-build-tmp"
+check "failure logged" grep -q "image build failed: rename" "${ERR}"
+
+echo "-- leftover swm-build-tmp from a crashed build"
+PRE_STATE="" run_build
+printf 'swm-build-tmp\n%s\nother-vm\n' "${OLD}" >"${ST}/vms"
+: >"${ST}/calls"
+env "ST=${ST}" "TMPDIR=${WORK}/tmp" "TART_BIN=${WORK}/bin/tart" "RM_BIN=${WORK}/bin/rm" "KILL_BIN=${WORK}/bin/kill" "SWM_IMAGE=${IMG}" bash "${SCRIPT}" 2>"${ERR}"
+check "exit 0" test "$?" -eq 0
+check "leftover is deleted before the clone" test "$(grep -n '^delete swm-build-tmp' "${ST}/calls" | head -1 | cut -d: -f1)" -lt "$(grep -n '^clone' "${ST}/calls" | cut -d: -f1)"
+check "SWM_IMAGE exists" grep -qx "${IMG}" "${ST}/vms"
+check_not "swm-build-tmp is gone" grep -qx swm-build-tmp "${ST}/vms"
+
+echo "-- first tart list fails"
+PRE_STATE="fail-list" run_build
+check "exit 1" test "${RC}" -eq 1
+check "failure logged" grep -q "tart list failed" "${ERR}"
+check "nothing but the list call" test "$(order)" = ""
+check_not "nothing deleted" grep -q "^delete" "${ST}/calls"
+
+echo "-- ip: tart's own limit fires before the bound"
+PRE_STATE="slow-ip" run_build SWM_IP_LIMIT_S=1
+check "exit 1" test "${RC}" -eq 1
+check "ip was not killed by the bound" test -f "${ST}/ip-gave-up"
+check_not "no time-out logged" grep -q "timed out" "${ERR}"
+check "failure logged" grep -q "image build failed: ip" "${ERR}"
 
 echo "-- tart exceeds its limit"
 PRE_STATE="sleep-clone" run_build SWM_CLONE_LIMIT_S=1

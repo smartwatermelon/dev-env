@@ -67,7 +67,8 @@ if [[ -f "${ENV_FILE}" ]]; then
   knob_keys=" "
   while IFS= read -r line || [[ -n "${line}" ]]; do
     bare="${line#"${line%%[![:space:]]*}"}"
-    bare="${bare#export }"
+    # "export" plus any blanks: a line with two spaces or a tab must reach the SWM_ check and be refused, not skipped.
+    if [[ "${bare}" =~ ^export[[:space:]]+(.*)$ ]]; then bare="${BASH_REMATCH[1]}"; fi
     [[ "${bare}" == SWM_* ]] || continue
     [[ "${line}" =~ ^(SWM_[A-Z_]+_S)=([0-9]+)$ ]] || die "${ENV_FILE}: '${line}' is not SWM_<NAME>_S=<seconds>"
     [[ "${knob_keys}" != *" ${BASH_REMATCH[1]} "* ]] || die "${ENV_FILE}: ${BASH_REMATCH[1]} is set twice"
