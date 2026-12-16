@@ -598,9 +598,10 @@ bridge, and the Linux gateway with it.
 again: 192.168.64.1 on `bridge100`, 192.168.65.1 on `bridge101`. During that repair, `launchctl bootout` of both
 supervisors printed `Boot-out failed: 3: No such process` although both stopped. Cause unknown.
 
-**Re-test when MIMOLETTE gets macOS 27.3.** The shared bridge may be the upstream fault in apple/container issue 2051.
-After the macOS 27.3 update, repeat the drill in this section (both layouts) before you trust or remove any part of
-this workaround. Other Tart network modes (for example bridged or softnet) are deferred until that re-test.
+**Re-test with container 1.8.0.** The shared bridge may be the upstream fault in apple/container issue 2051.
+MIMOLETTE runs macOS 27.3.0. The 27.3 bridge tests of 2026-12-14 and 2026-12-15 ran with container 1.7.1, and the
+2026-12-16 event above is not a clean test of 1.8.0. Repeat the drill in this section (both layouts) with 1.8.0
+before you trust or remove any part of this workaround. Other Tart network modes (for example bridged or softnet) are deferred until that re-test.
 
 ### What the supervisors do
 
