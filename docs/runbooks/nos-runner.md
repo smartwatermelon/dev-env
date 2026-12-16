@@ -450,11 +450,11 @@ in that state `container system stop` hung too (section 11, steps 2b and 2e). A 
 
 ```bash
 launchctl bootout "user/$(id -u)/com.apple.container.apiserver"
-launchctl bootout "user/$(id -u)/com.apple.container-network-vmnet.default"
+launchctl bootout "user/$(id -u)/com.apple.container.container-network-vmnet.default"
 ```
 
-The exact label strings above were not copied from a run. List the real names with `launchctl list | grep container`
-and use those. Not verified: which of the two lines is needed.
+Both lines were run on 2026-12-16 and stopped the hung service. `container system stop` printed these two labels
+(`label=user/501/...`) at 13:47. To see the labels on another machine, run `launchctl list | grep container`.
 
 While the service is down, no NOS VM holds 192.168.64.0/24, so Tart (the SWM macOS runners) can take that subnet.
 The macOS guard then blocks every macOS start. This was seen on 2026-12-01; the link between the two is not proven.
@@ -499,7 +499,10 @@ holder and 2 slots. At 13:33:57 it wrote the marker: `VM mimolette-1-1797456803 
 With container 1.8.0 and no `subnet` in `~/.config/container/config.toml`, vmnet picks the subnet of the `default`
 network at each `container system start`. The pin file is a `[network]` table with `subnet = "192.168.64.0/24"`.
 This is from the 1.8.0 source and docs as read by a research agent on 2026-12-16; the citations were not re-checked
-for this runbook. Two facts were measured on MIMOLETTE: at start the service copies the pin file, read-only, to
+for this runbook. They are, in apple/container tag 1.8.0: `docs/tutorials/container-system-config-tutorial.md` lines
+14, 21, 25 and 54-55 (the `[network] subnet` key and the required stop and start), and
+`Sources/APIServer/APIServer+Start.swift` lines 325-332 (the default network is built from the config, and vmnet
+picks the subnet when none is set). Two facts were measured on MIMOLETTE: at start the service copies the pin file, read-only, to
 `~/Library/Application Support/com.apple.container/config/config.toml`, and that copy still applied after the source
 file was moved away, until the copy was moved away too.
 
