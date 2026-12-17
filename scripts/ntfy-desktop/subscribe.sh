@@ -292,7 +292,7 @@ main() {
   mkdir -p "${STATE_DIR}" || die "cannot create ${STATE_DIR}"
   chmod 700 "${STATE_DIR}" || die "cannot chmod ${STATE_DIR}"
   # A pid left by an earlier run must never be signalled.
-  : >"${PID_FILE}"
+  : >"${PID_FILE}" || die "cannot reset ${PID_FILE}"
   trap on_term TERM INT HUP
   # First start: no history is replayed, only the last 10 s (see since_value) and later.
   if [[ ! -s "${STATE_DIR}/last_time" ]]; then now >"${STATE_DIR}/last_time"; fi

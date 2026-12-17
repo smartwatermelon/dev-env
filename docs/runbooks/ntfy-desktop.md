@@ -87,7 +87,7 @@ nothing), then run the installer again:
 
 ```bash
 (umask 077 && mkdir -p ~/.config/ntfy-desktop && printf 'NTFY_TOPIC=%s\n' "$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:NTFY_TOPIC' ~/Library/LaunchAgents/com.nightowlstudio.nos-runner.plist)" >~/.config/ntfy-desktop/env)
-grep -c '^NTFY_TOPIC=.' ~/.config/ntfy-desktop/env
+grep -cE '^NTFY_TOPIC=[A-Za-z0-9_.-]+$' ~/.config/ntfy-desktop/env
 ```
 
 The `grep` must print `1`.
@@ -102,7 +102,7 @@ MIMOLETTE by another name.
 ```bash
 (umask 077 && mkdir -p ~/.config/ntfy-desktop && ssh mimolette.local "/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:NTFY_TOPIC' ~/Library/LaunchAgents/com.nightowlstudio.nos-runner.plist" | sed -n '1s/^/NTFY_TOPIC=/p' >~/.config/ntfy-desktop/env)
 chmod 600 ~/.config/ntfy-desktop/env
-grep -c '^NTFY_TOPIC=.' ~/.config/ntfy-desktop/env
+grep -cE '^NTFY_TOPIC=[A-Za-z0-9_.-]+$' ~/.config/ntfy-desktop/env
 /bin/bash /Users/andrewrich/Developer/dev-env/scripts/ntfy-desktop/install.sh
 ```
 
