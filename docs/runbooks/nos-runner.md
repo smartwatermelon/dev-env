@@ -440,6 +440,22 @@ container system start
 Then check that `container ls` prints its `ID IMAGE ...` header. The next supervisor pass (about 30 s) starts the slots.
 If this incident paged, "NOS Linux runners: fixed. Runners start again." follows.
 
+`container` is pinned on MIMOLETTE (`brew pin container`, 2026-12-16), so `brew upgrade` skips it.
+`tart` is not pinned. To move to a new `container` version, run `brew unpin container` first, and plan for
+the service stop and a section 11 repair.
+
+If `container system start` or `container system stop` hangs, stop the container launchd jobs by hand.
+On 2026-12-16 `container system start` hung at "Testing access to container-apiserver...", and while the apiserver was
+in that state `container system stop` hung too (section 11, steps 2b and 2e). A `launchctl bootout` stopped it:
+
+```bash
+launchctl bootout "user/$(id -u)/com.apple.container.apiserver"
+launchctl bootout "user/$(id -u)/com.apple.container.container-network-vmnet.default"
+```
+
+Both lines were run on 2026-12-16 and stopped the hung service. `container system stop` printed these two labels
+(`label=user/501/...`) at 13:47. To see the labels on another machine, run `launchctl list | grep container`.
+
 While the service is down, no NOS VM holds 192.168.64.0/24, so Tart (the SWM macOS runners) can take that subnet.
 The macOS guard then blocks every macOS start. This was seen on 2026-12-01; the link between the two is not proven.
 After the service is back, check the SWM macOS runners too (`docs/runbooks/swm-macos-runner.md`, section 11).
@@ -448,8 +464,13 @@ What is verified, and what is not:
 
 - `container system start` restored the NOS Linux runners once: on 2026-12-01 at 11:05 PST, and slot 1 started at 11:05:50.
 - The same fault is in the supervisor log on 2026-11-16 and on 2026-11-30. On 2026-11-30 it started at 10:39 and lasted about 25 hours.
-- Not verified: why the service stops answering, and that `container system start` is enough every time.
-  If it does not help, there is no tested next step yet. Read the supervisor log (section 9).
+- A Homebrew upgrade of `container` stops the service. On 2026-12-16 at 08:05:17 PST, Homebrew replaced `container`
+  1.7.1_3 with 1.8.0 on MIMOLETTE (the time of the new Cellar directory). At 08:05:38 the supervisor logged
+  `self-check failed: container apiserver does not answer`, and at 08:05:39 it set `NOS_RUNNER` to `ubuntu-latest`.
+  The Linux runners stayed down until about 14:19, 6 hours later. Not verified: what ran the upgrade.
+- Not verified: why the service stops answering at other times, and that `container system start` is enough every time.
+  If it does not help, read the supervisor log (section 9). If the service answers but a job VM has a wrong address,
+  use section 11.
 - A different fault looks the same from inside a job (no DNS, no network) while the service still answers: the job VMs
   have no gateway (section 13). On 2026-12-02 a `container system stop` and `start` brought the Linux VMs back for less
   than an hour; the next macOS VM replacement broke them again. For that fault, use section 13, not this section.
@@ -461,12 +482,81 @@ or `container ls` had no IP column. The supervisor stopped every VM and wrote `~
 which names the VM and its address. No VM starts while that file exists. It does not clear itself.
 
 1. Read the marker: `cat ~/.local/state/nos-runner/subnet-bad`.
-2. Fix the container network, so that new VMs get a 192.168.64.x address.
-   No tested procedure for this step exists yet. One known way the subnets can collide: while the container service
-   is down, Tart can take 192.168.64.0/24 (section 10).
+2. Fix the container network, so that new VMs get a 192.168.64.x address. The procedure below worked once, on
+   2026-12-16 (container 1.8.0, macOS 27.3). Why it works is inferred, not proven. Do steps 2a to 2g in order and run the check after each one.
 3. Delete `~/.local/state/nos-runner/subnet-bad`.
 4. The next pass starts the slots. Check the supervisor log for `started mimolette-N-…`,
    and check that the new VMs show a 192.168.64.x address in `container ls`.
+
+One known way the subnets can collide: while the container service is down, Tart can take 192.168.64.0/24 (section 10).
+
+### What happened on 2026-12-16
+
+At about 13:32 PST the owner ran `container system start`. The service came up, and at 13:33 the supervisor started the
+holder and 2 slots. At 13:33:57 it wrote the marker: `VM mimolette-1-1797456803 192.168.66.3/24 is outside 192.168.64.0/24`.
+`bridge100` then carried 192.168.65.1 of the macOS runner (a Tart VM had run since 13:06).
+
+With container 1.8.0 and no `subnet` in `~/.config/container/config.toml`, vmnet picks the subnet of the `default`
+network at each `container system start`. The pin file is a `[network]` table with `subnet = "192.168.64.0/24"`.
+This is from the 1.8.0 source and docs as read by a research agent on 2026-12-16; the citations were not re-checked
+for this runbook. They are, in apple/container tag 1.8.0: `docs/tutorials/container-system-config-tutorial.md` lines
+14, 21, 25 and 54-55 (the `[network] subnet` key and the required stop and start), and
+`Sources/APIServer/APIServer+Start.swift` lines 325-332 (the default network is built from the config, and vmnet
+picks the subnet when none is set). Two facts were measured on MIMOLETTE: at start the service copies the pin file, read-only, to
+`~/Library/Application Support/com.apple.container/config/config.toml`, and that copy still applied after the source
+file was moved away, until the copy was moved away too.
+
+What was tried and did not work:
+
+- An ordered rebuild alone (section 13, the manual ordered rebuild). It did not give the Linux network 192.168.64.0/24.
+- Removing the pin alone. Without the pin and with nothing else running, vmnet gave `default` 192.168.65.0/24, so
+  192.168.64.0/24 was not available to vmnet.
+- Starting with the pin in place, at 13:47. `container system start` hung at "Testing access to container-apiserver...".
+  The system log repeated every 10 s: `InternetSharing ... [com.apple.NetworkSharing:daemon] netrbCreateNetwork: unable to fulfill network`,
+  then `container-network-vmnet ... helper failed [id=default] [error=unsupported: "failed to create vmnet network with status vmnet_return_t(rawValue: 1001)"]`.
+  This failed also with both supervisors booted out, no Tart VM and no `bridge100` or `vmenet` interface on the host,
+  so "the macOS network was built first" was not the cause.
+
+### The procedure that worked (once, 2026-12-16 14:17 PST)
+
+On MIMOLETTE, in a GUI login session:
+
+- **2a. Stop both supervisors and the VMs** as in steps 3 and 4 of "Page L-GATEWAY: the manual ordered rebuild" (section 13).
+  On 2026-12-16 each `launchctl bootout gui/501/...` printed `Boot-out failed: 3: No such process`, although both
+  supervisors did stop (the Linux log shows `stopping:` at 14:01:49, and the Tart VM was gone). Cause unknown.
+  Check: `pgrep -fl 'tart run'` prints nothing.
+- **2b. Stop the container service:** `container system stop`. If it hangs, use the `launchctl bootout` lines in section 10.
+  Check: `pgrep -fl 'container-apiserver|container-network-vmnet'` prints nothing, and
+  `ifconfig | grep -E '^(bridge1[0-9]{2}|vmenet[0-9]+):'` prints nothing.
+- **2c. Write the pin** in `~/.config/container/config.toml`:
+
+  ```toml
+  [network]
+  subnet = "192.168.64.0/24"
+  ```
+
+  A stale read-only copy in `~/Library/Application Support/com.apple.container/config/config.toml` also applies. If you
+  change or remove the pin, replace that copy too (move it away while the service is stopped).
+- **2d. Restart the InternetSharing daemon:** `sudo killall InternetSharing`. launchd starts `/usr/libexec/InternetSharing`
+  again on demand. The old daemon had run since boot on 2026-12-15 10:39.
+  Check: `pgrep -fl InternetSharing` shows a new process id, or nothing until the next step.
+  Use this step when `container system start` fails with the log signature above (`netrbCreateNetwork: unable to fulfill network`,
+  then `vmnet_return_t(rawValue: 1001)`). Inferred, not proven: the old daemon kept a stale reservation for 192.168.64.0/24
+  from the Linux VMs orphaned at 08:05.
+- **2e. Start the service:** `container system start`.
+  Check: `container network list` shows `default` with `192.168.64.0/24`.
+- **2f. Delete the marker** (step 3) and start only the Linux supervisor:
+  `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.nightowlstudio.nos-runner.plist`.
+  Check: the log shows `started mimolette-N-…`, and `container ls` shows 192.168.64.x addresses (on 2026-12-16 the holder
+  started at 14:19:03, the slots at 14:19:04 and 14:19:06, on 192.168.64.2 to .4).
+- **2g. Start the macOS supervisor** (section 13, step 6).
+  Check: `ifconfig | grep -E 'inet 192\.168\.6[45]\.1 '` shows 192.168.64.1 on `bridge100` and 192.168.65.1 on `bridge101`.
+  Then release the holds (`NOS_RUNNER=mimolette`, `SWM_MACOS_RUNNER=mimolette-macos`).
+
+Not verified: that this works again, that step 2d is the part that mattered, and that the pin survives a `container`
+upgrade. Steps 2a to 2g were done once, in a different order in part (the pin was restored and the service restarted
+after the repair, and step 2d came after the failed starts). The macOS 27.3 bridge tests of 2026-12-14 and 2026-12-15
+ran with container 1.7.1; this incident does not tell us whether that result holds with 1.8.0.
 
 ## 12. Disk low
 
@@ -503,9 +593,15 @@ holder included), then the Linux VMs first, then the macOS VM. Restarting only o
 shared layout: on 2026-12-03 at 12:13:45 and at 12:23:29 a restart of only the macOS supervisor removed the shared
 bridge, and the Linux gateway with it.
 
-**Re-test when MIMOLETTE gets macOS 27.3.** The shared bridge may be the upstream fault in apple/container issue 2051.
-After the macOS 27.3 update, repeat the drill in this section (both layouts) before you trust or remove any part of
-this workaround. Other Tart network modes (for example bridged or softnet) are deferred until that re-test.
+**Seen again on 2026-12-16 (macOS 27.3.0).** While the Linux side was down, the macOS runner took `bridge100` with
+192.168.65.1. After the repair in section 11, the ordered start (Linux first, then macOS) gave the two-bridge layout
+again: 192.168.64.1 on `bridge100`, 192.168.65.1 on `bridge101`. During that repair, `launchctl bootout` of both
+supervisors printed `Boot-out failed: 3: No such process` although both stopped. Cause unknown.
+
+**Re-test with container 1.8.0.** The shared bridge may be the upstream fault in apple/container issue 2051.
+MIMOLETTE runs macOS 27.3.0. The 27.3 bridge tests of 2026-12-14 and 2026-12-15 ran with container 1.7.1, and the
+2026-12-16 event above is not a clean test of 1.8.0. Repeat the drill in this section (both layouts) with 1.8.0
+before you trust or remove any part of this workaround. Other Tart network modes (for example bridged or softnet) are deferred until that re-test.
 
 ### What the supervisors do
 
