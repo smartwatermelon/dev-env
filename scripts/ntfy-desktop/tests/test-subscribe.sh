@@ -206,7 +206,7 @@ ok "page: second call is a modal alert"
 check_eq "page: alert gets the click link" "$(after_dd 2 3)" "https://example.com/runbook#8"
 check_eq "page: 'Open link' opens the URL" "$(tr -d '\0' <"${S}/open.args")" "https://example.com/runbook#8"
 check_has "page: log names id and class" "${LOG}" "shown id=pg1 class=page priority=4"
-check_has "page: since on first start is now" "${S}/curl.config.1" "json?since=${NOW}\""
+check_has "page: since on first start is now minus 10 s" "${S}/curl.config.1" "json?since=$((NOW - 10))\""
 check_has "page: the topic reaches curl on stdin" "${S}/curl.config.1" "/${TOPIC}/json"
 no_topic_anywhere
 ok "page: topic is in no log line, osascript arg or curl argv"
@@ -277,7 +277,7 @@ check_eq "dedupe: d1 shown once" "$(grep -c 'shown id=d1' "${LOG}")" 1
 check_has "dedupe: replay of d1 is skipped" "${LOG}" "skipped id=d1: already shown"
 check_has "dedupe: d2 shown" "${LOG}" "shown id=d2"
 check_eq "dedupe: 3 osascript calls (page 2 + quiet 1)" "$(osa_count)" 3
-check_has "reconnect asks since the newest time seen" "${S}/curl.config.2" "json?since=${NOW}\""
+check_has "reconnect asks since the newest time seen, minus 10 s" "${S}/curl.config.2" "json?since=$((NOW - 10))\""
 check_has "reconnect slept between connections" "${S}/sleep.args" "5"
 no_topic_anywhere
 ok "dedupe: topic is in no log line"
@@ -288,6 +288,22 @@ run_sub 1
 cp "${S}/stream-1" "${S}/stream-2"
 run_sub 2
 check_eq "dedupe survives a process restart" "$(osa_count)" 2
+
+echo "-- an open line does not move since"
+setup openonly
+mkdir -p "${H}/.local/state/ntfy-desktop"
+printf '%s\n' $((NOW - 600)) >"${H}/.local/state/ntfy-desktop/last_time"
+printf '{"id":"op1","time":%s,"event":"open","topic":"%s"}\n' "${NOW}" "${TOPIC}" >"${S}/stream-1"
+printf '{"id":"ka2","time":%s,"event":"keepalive","topic":"%s"}\n' $((NOW + 45)) "${TOPIC}" >"${S}/stream-2"
+run_sub 3
+check_has "open only: first since is last_time - 10" "${S}/curl.config.1" "json?since=$((NOW - 610))\""
+check_has "open only: second since did not move" "${S}/curl.config.2" "json?since=$((NOW - 610))\""
+check_has "a keepalive moves since" "${S}/curl.config.3" "json?since=$((NOW + 35))\""
+
+echo "-- backoff is capped at 60 s"
+setup backoff
+run_sub 6
+check_eq "backoff doubles to the cap" "$(tr '\n' ' ' <"${S}/sleep.args")" "5 10 20 40 60 "
 
 echo "-- catch-up window and sent time"
 setup catchup "NTFY_DESKTOP_CATCHUP_S=3600"

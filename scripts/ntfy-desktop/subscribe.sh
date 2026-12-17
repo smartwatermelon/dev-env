@@ -93,12 +93,13 @@ note_time() {
   if [[ "$1" -gt "${last}" ]]; then printf '%s\n' "$1" >"${STATE_DIR}/last_time"; fi
 }
 
-# since_value: newest time seen, but never further back than the catch-up window.
+# since_value: 10 s before the newest time seen (dedupe drops the overlap), never before the catch-up window.
 since_value() {
   local floor last
   floor=$(($(now) - CATCHUP_S))
   last="$(last_time)"
   [[ "${last}" =~ ^[0-9]+$ ]] || last=0
+  last=$((last - 10))
   if [[ "${last}" -gt "${floor}" ]]; then echo "${last}"; else echo "${floor}"; fi
 }
 
@@ -171,7 +172,8 @@ handle_line() {
     return 0
   }
   case "${ev}" in
-    open | keepalive)
+    keepalive)
+      # Not on "open": cached messages older than the open line may still follow it.
       t="$(jfield "${line}" '.time // empty')" || t=""
       note_time "${t}"
       return 0
@@ -283,14 +285,16 @@ on_term() {
 
 main() {
   local loops=0 backoff=5
-  trap on_term TERM INT HUP
   load_config
   for b in "${CURL_BIN}" "${JQ_BIN}" "${OSASCRIPT_BIN}"; do
     command -v "${b}" >/dev/null 2>&1 || die "${b} not found on PATH"
   done
   mkdir -p "${STATE_DIR}" || die "cannot create ${STATE_DIR}"
   chmod 700 "${STATE_DIR}" || die "cannot chmod ${STATE_DIR}"
-  # First start: no history is replayed, only what comes after now.
+  # A pid left by an earlier run must never be signalled.
+  : >"${PID_FILE}"
+  trap on_term TERM INT HUP
+  # First start: no history is replayed, only the last 10 s (see since_value) and later.
   if [[ ! -s "${STATE_DIR}/last_time" ]]; then now >"${STATE_DIR}/last_time"; fi
   log "started (quiet=${QUIET}, pages=${PAGE_STYLE}, catch-up ${CATCHUP_S} s)"
   while :; do
@@ -304,7 +308,7 @@ main() {
     if [[ "${GOT_DATA}" -eq 1 ]]; then backoff=5; fi
     "${SLEEP_BIN}" "${backoff}"
     backoff=$((backoff * 2))
-    if [[ "${backoff}" -gt 300 ]]; then backoff=300; fi
+    if [[ "${backoff}" -gt 60 ]]; then backoff=60; fi
   done
 }
 

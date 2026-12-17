@@ -27,10 +27,12 @@ A LaunchAgent (`com.smartwatermelon.ntfy-desktop`) runs
   `~/.local/state/ntfy-desktop/seen`, so a reconnect does not show old pushes
   again.
 - After sleep or a network loss, the script reconnects and asks ntfy for what
-  it missed, back to at most 12 hours (ntfy.sh keeps messages about 12 hours).
-  A dead stream is found when no data comes for 120 seconds; ntfy sends a
-  keepalive about every 45 seconds.
-- The first start shows nothing from before the install.
+  it missed, back to at most 12 hours (ntfy's default cache is 12 hours).
+  A dead stream is found when no data comes for 120 seconds; ntfy's default
+  keepalive is every 45 seconds. Retries wait 5 s, then double, up to 60 s.
+- The first start shows nothing sent more than 10 seconds before it. Each
+  connection asks from 10 seconds before the newest time seen; the id list
+  drops any repeat.
 
 Everything it needs ships with macOS: `/bin/bash`, `/usr/bin/curl`,
 `/usr/bin/jq`, `/usr/bin/osascript`. Nothing is installed with Homebrew.
@@ -61,7 +63,9 @@ After you change this file, restart the agent:
 
 ## Install on MIMOLETTE
 
-The runner supervisors already keep the topic in `~/.config/nos-runner/env`.
+The runner installers keep the topic in `~/.config/nos-runner/env`. (Not
+checked directly: the read-only account cannot open that folder. Both runner
+plists hold an `NTFY_TOPIC` key, and the installers take it from that file.)
 When `~/.config/ntfy-desktop/env` does not exist, the installer copies only the
 `NTFY_TOPIC` line from that file into a new mode-600 file. It prints nothing
 of the topic.
@@ -78,28 +82,32 @@ If `ls` says the file does not exist, the clone is behind. Wait for the
 updater, or see `docs/runbooks/nos-runner.md` section 9.
 
 If the installer says `no ~/.config/ntfy-desktop/env`, the runner env file has
-no topic line. Create the file as in the ASIAGO steps below, with the topic
-from wherever you keep it.
+no topic line. Take the topic from the runner's plist instead (prints
+nothing), then run the installer again:
+
+```bash
+(umask 077 && mkdir -p ~/.config/ntfy-desktop && printf 'NTFY_TOPIC=%s\n' "$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:NTFY_TOPIC' ~/Library/LaunchAgents/com.nightowlstudio.nos-runner.plist)" >~/.config/ntfy-desktop/env)
+grep -c '^NTFY_TOPIC=.' ~/.config/ntfy-desktop/env
+```
+
+The `grep` must print `1`.
 
 ## Install on ASIAGO
 
-1. Copy the topic from MIMOLETTE. This prints nothing. Change
-   `mimolette.local` if you reach MIMOLETTE by another name.
+First pull this change into your clone on `main`. Then this block copies
+the topic from MIMOLETTE's runner plist over ssh (it prints nothing of the
+topic), checks it, and installs. Change `mimolette.local` if you reach
+MIMOLETTE by another name.
 
-   ```bash
-   (umask 077 && mkdir -p ~/.config/ntfy-desktop && ssh mimolette.local "grep -m1 '^NTFY_TOPIC=' ~/.config/nos-runner/env" >~/.config/ntfy-desktop/env)
-   chmod 600 ~/.config/ntfy-desktop/env
-   grep -c '^NTFY_TOPIC=' ~/.config/ntfy-desktop/env
-   ```
+```bash
+(umask 077 && mkdir -p ~/.config/ntfy-desktop && ssh mimolette.local "/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:NTFY_TOPIC' ~/Library/LaunchAgents/com.nightowlstudio.nos-runner.plist" | sed -n '1s/^/NTFY_TOPIC=/p' >~/.config/ntfy-desktop/env)
+chmod 600 ~/.config/ntfy-desktop/env
+grep -c '^NTFY_TOPIC=.' ~/.config/ntfy-desktop/env
+/bin/bash /Users/andrewrich/Developer/dev-env/scripts/ntfy-desktop/install.sh
+```
 
-   The last command must print `1`.
-
-2. Install from your clone, after it has this change (`git -C
-   /Users/andrewrich/Developer/dev-env pull` on `main`):
-
-   ```bash
-   /bin/bash /Users/andrewrich/Developer/dev-env/scripts/ntfy-desktop/install.sh
-   ```
+The `grep` must print `1`. If it prints `0`, the copy failed: the installer
+then refuses to run and says why.
 
 Run the installer again at any time. When the installed copy is current and
 loaded, it does nothing. When the script or plist changed, it reloads the agent.
@@ -167,9 +175,12 @@ Delete those by hand if you want them gone.
   windows show from a LaunchAgent, that the alert comes to the front over
   other windows, that the sound plays, which app name System Settings lists,
   and that **Open link** opens the browser.
-- After the Mac wakes, a page sent during sleep can take up to about 2.5
-  minutes to show: up to 120 seconds to find the dead stream, then the
-  reconnect.
+- After the Mac wakes, a page sent during sleep can take up to about 3
+  minutes to show: up to 120 seconds to find the dead stream, then a retry
+  wait of up to 60 seconds.
+- Alerts stack: each page opens its own window, on each Mac. The runner pages
+  come once per incident; the site monitor repeats "Still down" every 6 hours.
+  An unattended MIMOLETTE collects them until someone clicks them away.
 - The alerts show only while you are logged in to the Mac's screen. They do
   not show on the lock screen.
 - Each Mac shows its own alert. Dismissing it on one Mac does not dismiss it on
