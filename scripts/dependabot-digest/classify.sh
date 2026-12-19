@@ -39,6 +39,9 @@
 # base-unverified: main passed the check, but over DIGEST_BASE_FRESH_HOURS (6) before the PR failed (dev-env#331).
 
 # Not run on main (absent, SKIPPED, NEUTRAL, PENDING, in flight): the PR owns it. PR-only checks cannot be re-run on main.
+#
+# release-freeze: paused on purpose (dev-env#170). Replaces only not-attempted.
+# freeze-unknown: marker unreadable, so not shown as paused.
 set -uo pipefail
 unset CDPATH
 
@@ -197,6 +200,7 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
      | first // null) as $gate_reason
   | (any(.labels[]; . == "dependabot-blocked" or startswith("dependabot-blocked:"))) as $gate_blocked
   | .gateReason = $gate_reason
+  | (if (.freeze | type) == "object" then .freeze.state else null end) as $freeze_state
   | .notMerged = (.bucket != "held" and ($gate_blocked or .ageHours >= $stale_hours))
   | (if .bucket == "needs-work" or .bucket == "advisory-red" then
        (if .baseRedKnown and (.ownFailures | length) == 0 and (.inheritedFailures | length) > 0
@@ -219,6 +223,8 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
       elif .bucket == "conflicted" then "conflicted"
       elif .bucket == "update-branch" then "behind"
       elif .bucket == "hook-blocked" then "hook-blocked"
+      elif .bucket == "ready-to-merge" and $freeze_state == "on" then "release-freeze"
+      elif .bucket == "ready-to-merge" and $freeze_state == "unknown" then "freeze-unknown"
       elif .bucket == "ready-to-merge" then "not-attempted"
       else "still-running" end)
 
@@ -241,6 +247,9 @@ output="$(jq -c --argjson hold "${hold_labels}" --argjson neutral_ok "${neutral_
       # A patch or minor that did not auto-merge is itself a finding: policy
       # says it should have. Name that rather than shrug, but do not guess at
       # the cause — it is recorded in the auto-merge workflow run logs.
+      elif $freeze_state == "on" then
+        "auto-merge paused" + (if (.freeze.release // null) != null
+          then " for release " + .freeze.release else " by the release freeze" end)
       else "patch/minor that did not auto-merge — check the workflow run"
       end)
 ' <<<"${input}")"

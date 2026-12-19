@@ -24,10 +24,11 @@ cat >"${BIN}/gh" <<'STUB'
 #!/usr/bin/env bash
 [[ "$1" == "api" ]] || { echo '[]'; exit 0; }
 shift
-path="" expr=""
+path="" expr="" slurp=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --jq) expr="$2"; shift 2 ;;
+    --slurp) slurp=1; shift ;;
     --*) shift ;;
     *) path="$1"; shift ;;
   esac
@@ -57,6 +58,14 @@ fi
 if [[ ! -f "${file}" ]]; then
   echo "gh: Resource not accessible by integration (HTTP 403)" >&2
   exit 1
+fi
+# A check-run fixture is one page (an object). With --slurp, real gh prints an
+# array of pages; <name>.page2.json is the second page.
+if [[ "${slurp}" == "1" ]] && jq -e 'type == "object"' "${file}" >/dev/null 2>&1; then
+  pages=("${file}")
+  [[ -f "${file%.json}.page2.json" ]] && pages+=("${file%.json}.page2.json")
+  jq -cs '.' "${pages[@]}"
+  exit 0
 fi
 if [[ -n "${expr}" ]]; then jq -r "${expr}" "${file}"; else cat "${file}"; fi
 STUB
@@ -115,6 +124,16 @@ _ci r/none none "no runs and no statuses is none, never green"
 _ci r/rerun green "a failed run re-run green is judged by the latest run"
 _ci r/status403 unreadable "a refused status read with green runs is unreadable, not green"
 _ci r/cancelled green "a cancelled run alone is not red"
+# dev-env#170: the site monitor's dispatched runs put over 100 check runs on
+# one head, and a one-page read called that head unreadable.
+_ci r/paged red "a failed run on the second page of check runs is read"
+_ci r/cutshort unreadable "fewer check runs than the count reports is unreadable, not green"
+paged_state="$(jq -r 'select(.repo == "r/paged") | .state' "${rout}")"
+if [[ "${paged_state}" == "ok" ]]; then
+  _pass "the standards-check run is found on the second page"
+else
+  _fail "the standards-check run on the second page was not found (state: '${paged_state}')"
+fi
 red_names="$(jq -c 'select(.repo == "r/red-run") | .branchCi.failing' "${rout}")"
 if [[ "${red_names}" == '["build"]' ]]; then
   _pass "a red head names its failing checks, and only those"

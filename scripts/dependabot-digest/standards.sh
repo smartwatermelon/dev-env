@@ -116,11 +116,17 @@ resolve_rules_at
 
 # Prints the commit's standards-check run, or nothing. Returns 1 if unreadable.
 run_on_commit() {
-  local nwo="$1" sha="$2" body
+  local nwo="$1" sha="$2" body pages
   : >"${RUNS_BODY}"
-  if ! body="$(api "repos/${nwo}/commits/${sha}/check-runs?per_page=100")"; then
+  # Every page: a head that dispatched workflows land on carries more than
+  # 100 runs, and one page then reads as a short list (dev-env#170).
+  if ! pages="$(api --paginate --slurp "repos/${nwo}/commits/${sha}/check-runs?per_page=100")"; then
     return 1
   fi
+  # A run added between two page reads can show twice: keep one per id.
+  # A bad page fails runs_sane below.
+  body="$(jq -c '{total_count: .[0].total_count,
+    check_runs: ([.[].check_runs[]] | unique_by(.id))}' <<<"${pages}" 2>/dev/null)"
   # Kept for probe_branch_ci, which judges every run on the same head.
   printf '%s' "${body}" >"${RUNS_BODY}"
   if ! jq -e "${runs_sane}" >/dev/null 2>&1 <<<"${body}"; then

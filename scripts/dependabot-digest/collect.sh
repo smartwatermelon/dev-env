@@ -20,6 +20,30 @@ if [[ -z "${owner}" ]]; then
   exit 2
 fi
 
+HERE="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# dev-env#170: only a repository in release-freeze.tsv is asked for its
+# marker. The same file name elsewhere is not a policy.
+freeze_file="${DIGEST_RELEASE_FREEZE:-${HERE}/release-freeze.tsv}"
+declare -A FREEZE_PATH=()
+declare -A FREEZE_CACHE=()
+if [[ ! -r "${freeze_file}" ]]; then
+  echo "collect.sh: cannot read ${freeze_file}" >&2
+  exit 1
+fi
+freeze_n=0
+while IFS= read -r freeze_line || [[ -n "${freeze_line}" ]]; do
+  freeze_n=$((freeze_n + 1))
+  [[ "${freeze_line}" =~ ^[[:space:]]*(#|$) ]] && continue
+  # Never a partial load: a dropped row would turn a pause into a false alarm.
+  if [[ ! "${freeze_line}" =~ ^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$'\t'(\.github/[A-Za-z0-9_./-]+)$ ]] \
+    || [[ "${BASH_REMATCH[2]}" == *..* ]]; then
+    echo "collect.sh: ${freeze_file##*/} line ${freeze_n}: want owner/repo<TAB>.github/<marker path>" >&2
+    exit 1
+  fi
+  FREEZE_PATH["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+done <"${freeze_file}"
+
 # Every field the classifier reads, in one GraphQL call per PR. isRequired is
 # only meaningful here: `gh pr view --json statusCheckRollup` returns
 # isRequired: null for every check (measured 2026-09-11), which would make a
@@ -158,6 +182,40 @@ load_base() {
   base_checks="${checks}"
 }
 
+# Sets freeze; null if not listed. Any 200 is on, as in the caller.
+# Only a 404 is off. Main shell, for the cache.
+load_freeze() {
+  local nwo="$1" path body err rc=0 release=""
+  if [[ -n "${FREEZE_CACHE[${nwo}]-}" ]]; then
+    freeze="${FREEZE_CACHE[${nwo}]}"
+    return 0
+  fi
+  path="${FREEZE_PATH[${nwo}]-}"
+  if [[ -z "${path}" ]]; then
+    freeze='null'
+  else
+    err="$(mktemp)"
+    body="$(gh api "repos/${nwo}/contents/${path}" 2>"${err}")" || rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
+      # The first line names the release. It goes into a Markdown table, so
+      # anything but a plain version-like word is dropped, not shown.
+      release="$(jq -r 'select(type == "object" and .encoding == "base64")
+        | .content | gsub("\\s"; "") | @base64d | split("\n")[0]' <<<"${body}" 2>/dev/null)"
+      [[ "${release}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] || release=""
+      freeze="$(jq -cn --arg p "${path}" --arg r "${release}" \
+        '{state: "on", path: $p, release: (if $r == "" then null else $r end)}')"
+    elif grep -q 'HTTP 404' "${err}"; then
+      freeze="$(jq -cn --arg p "${path}" '{state: "off", path: $p, release: null}')"
+    else
+      echo "collect.sh: ${nwo}: could not read ${path}; release freeze state unknown" >&2
+      freeze="$(jq -cn --arg p "${path}" '{state: "unknown", path: $p, release: null}')"
+    fi
+    rm -f "${err}"
+    [[ -n "${freeze}" ]] || freeze='{"state":"unknown","path":null,"release":null}'
+  fi
+  FREEZE_CACHE["${nwo}"]="${freeze}"
+}
+
 # Materialize the PR list before looping. Reading it from a process
 # substitution would hide a jq failure: the loop would simply run zero times
 # and the owner would report an empty queue, which is indistinguishable from
@@ -173,6 +231,7 @@ while IFS=$'\t' read -r nwo number; do
   [[ -z "${nwo}" ]] && continue
   repo="${nwo#*/}"
   load_base "${nwo}"
+  load_freeze "${nwo}"
   # Keep stderr: GraphQL reports the reason a read failed (a permission the
   # token lacks, a rate limit, a repo it cannot see), and that reason is the
   # only thing that makes this failure diagnosable. Discarding it once cost an
@@ -239,7 +298,7 @@ while IFS=$'\t' read -r nwo number; do
     exit 1
   fi
   jq -c --arg nwo "${nwo}" --argjson base_red "${base_red}" \
-    --argjson base_checks "${base_checks}" '
+    --argjson base_checks "${base_checks}" --argjson freeze "${freeze}" '
     .data.repository.pullRequest as $pr
     | ([$pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
         | {name: (.name // .context),
@@ -256,6 +315,7 @@ while IFS=$'\t' read -r nwo number; do
        labels: [$pr.labels.nodes[]?.name],
        baseRed: $base_red,
        baseChecks: $base_checks,
+       freeze: $freeze,
        checks: $checks}
   ' <<<"${detail}"
 done <<<"${pr_list}"

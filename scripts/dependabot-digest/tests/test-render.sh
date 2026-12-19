@@ -335,6 +335,32 @@ else
   _fail "a broken not-merged table did not report its failure"
 fi
 
+# dev-env#170: a release freeze is shown as a pause, with nothing to repair.
+fzbody="${WORK}/freeze.md"
+{
+  jq -c 'select(.repo == "o/ready") | .repo = "f/frozen"
+    | .freeze = {state: "on", path: ".github/release-freeze", release: "1.18.5"}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/needswork") | .repo = "f/frozen-red"
+    | .freeze = {state: "on", path: ".github/release-freeze", release: "1.18.5"}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/ready") | .repo = "f/unknown"
+    | .freeze = {state: "unknown", path: ".github/release-freeze", release: null}' "${FIX}/synthetic.ndjson"
+} | bash "${DIR}/classify.sh" | bash "${DIR}/render.sh" --run-url "https://example/run/1" >"${fzbody}" 2>/dev/null
+_fz() {
+  if grep -qF "$1" "${fzbody}"; then _pass "$2"; else _fail "$2 (missing: $1)"; fi
+}
+_fz '| release-freeze | Nothing: auto-merge is paused for release 1.18.5.' \
+  "a frozen green PR stays listed, as a pause that names the release"
+_fz '| red-check | Fix the bump: a check fails on this PR. |' \
+  "a frozen PR with a failed check keeps the failed check"
+_fz '| freeze-unknown | The release freeze marker could not be read' \
+  "an unreadable marker is reported as unknown"
+frozen_rows="$(grep -F 'f/frozen#' "${fzbody}")"
+if grep -qF 'Check the auto-merge caller' <<<"${frozen_rows}"; then
+  _fail "a frozen PR still carries the caller repair advice"
+else
+  _pass "a frozen PR carries no caller repair advice"
+fi
+
 if [[ "${fail}" -eq 0 ]]; then
   echo "test-render: all assertions passed"
 else

@@ -1,0 +1,11 @@
+# Repositories whose Dependabot auto-merge caller stops while a release freeze
+# marker file is on the default branch. The daily digest reads the marker for
+# these repositories only, and reports a pause as a pause, not as a broken
+# caller (dev-env#170).
+#
+# One row per repository, two fields separated by a single tab:
+#   owner/repo  marker path (under .github/)
+#
+# Add a row only after you read the repository's dependabot-auto-merge.yml and
+# confirm that its merge job is skipped while the marker exists.
+nightowlstudiollc/kebab-tax	.github/release-freeze
