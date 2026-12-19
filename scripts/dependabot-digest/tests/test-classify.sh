@@ -328,6 +328,50 @@ else
   _pass "a non-numeric DIGEST_BASE_FRESH_HOURS is refused"
 fi
 
+# dev-env#170: a release freeze pauses auto-merge on purpose. Only a marker
+# read as present is a pause. It never hides a red check.
+fz="${WORK}/freeze.ndjson"
+fzout="${WORK}/freeze.out"
+{
+  jq -c 'select(.repo == "o/ready") | .repo = "f/on-green"
+    | .freeze = {state: "on", path: ".github/release-freeze", release: "1.18.5"}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/ready") | .repo = "f/on-nolabel"
+    | .freeze = {state: "on", path: ".github/release-freeze", release: null}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/needswork") | .repo = "f/on-red"
+    | .freeze = {state: "on", path: ".github/release-freeze", release: "1.18.5"}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/ready") | .repo = "f/off"
+    | .freeze = {state: "off", path: ".github/release-freeze", release: null}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/ready") | .repo = "f/unknown"
+    | .freeze = {state: "unknown", path: ".github/release-freeze", release: null}' "${FIX}/synthetic.ndjson"
+  jq -c 'select(.repo == "o/ready") | .repo = "f/unlisted" | .freeze = null' "${FIX}/synthetic.ndjson"
+} >"${fz}"
+if ! bash "${CLASSIFY}" <"${fz}" >"${fzout}" 2>"${WORK}/freeze.err"; then
+  _fail "classify.sh exited non-zero on the freeze records"
+  cat "${WORK}/freeze.err" >&2
+fi
+expect_nm f/on-green "true release-freeze" "marker present, PR green: a pause, not a broken caller" "${fzout}"
+expect_nm f/on-nolabel "true release-freeze" "a marker with no readable release name is still a pause" "${fzout}"
+expect_nm f/on-red "true red-check" "a freeze does not hide a failed check" "${fzout}"
+expect_nm f/off "true not-attempted" "marker absent: the caller is still the suspect" "${fzout}"
+expect_nm f/unknown "true freeze-unknown" "marker unreadable: unknown, not paused" "${fzout}"
+expect_nm f/unlisted "true not-attempted" "a repository not on the freeze list keeps the old reason" "${fzout}"
+why_of() { jq -r --arg r "$1" 'select(.repo == $r) | .whyManual' "${fzout}"; }
+if [[ "$(why_of f/on-green)" == "auto-merge paused for release 1.18.5" ]]; then
+  _pass "a frozen patch bump names the release in the reason column"
+else
+  _fail "frozen whyManual wrong: '$(why_of f/on-green)'"
+fi
+if [[ "$(why_of f/on-nolabel)" == "auto-merge paused by the release freeze" ]]; then
+  _pass "a freeze with no release name still says paused"
+else
+  _fail "unlabeled frozen whyManual wrong: '$(why_of f/on-nolabel)'"
+fi
+if [[ "$(why_of f/unknown)" == "patch/minor that did not auto-merge"* ]]; then
+  _pass "an unknown freeze state does not claim a pause"
+else
+  _fail "unknown-freeze whyManual wrong: '$(why_of f/unknown)'"
+fi
+
 if [[ "${fail}" -eq 0 ]]; then
   echo "test-classify: all assertions passed"
 else

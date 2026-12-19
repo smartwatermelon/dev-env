@@ -276,7 +276,7 @@ case "$1" in
       echo '[{"total_count":1,"repositories":[{"full_name":"one/site","default_branch":"main","archived":false,"fork":false,"private":false}]}]'
     elif [[ "$*" == *"repos/one/site/commits/main"* ]]; then echo "${sha}"
     elif [[ "$*" == *"commits/${sha}/check-runs"* ]]; then
-      echo '{"total_count":1,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"failure","app":{"slug":"github-actions"}}]}'
+      echo '[{"total_count":1,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"failure","app":{"slug":"github-actions"}}]}]'
     elif [[ "$*" == *"commits/${sha}/status"* ]]; then echo '{"state":"success","statuses":[]}'
     else echo '{"name":"probe"}'; fi ;;
   *) echo '[]' ;;
@@ -291,6 +291,74 @@ if [[ "${rc}" -eq 0 ]] && grep -q '^Title: Digest: 1 default branches red$' "${W
 else
   _fail "no ntfy push for a red default branch (rc ${rc}); see ${WORK}/publish.out"
   cat "${WORK}/curl.log" "${WORK}/publish.out" >&2
+fi
+
+# dev-env#170: collect.sh reads the freeze marker only for a listed
+# repository. 200 is on, 404 is off, anything else is unknown.
+cat >"${BIN}/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  search) echo '[{"repository":{"nameWithOwner":"one/repo"},"number":1}]' ;;
+  api)
+    if [[ "$*" == "api user"* ]]; then echo 'twistedmelonman'
+    elif [[ "$*" == *"/contents/"* ]]; then
+      echo "$*" >>"${STUB_LOG}"
+      case "${STUB_FREEZE}" in
+        on) echo '{"type":"file","encoding":"base64","content":"MS4xOC41Cg==\n"}' ;;
+        odd) echo '{"type":"file","encoding":"base64","content":"fCBbeF0oaHR0cDovL3gpIHwK\n"}' ;;
+        off) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+        *) echo "gh: Server Error (HTTP 500)" >&2; exit 1 ;;
+      esac
+    elif [[ "$*" == *defaultBranchRef* ]]; then
+      echo '{"data":{"repository":{"defaultBranchRef":{"target":{"statusCheckRollup":{"contexts":{"nodes":[]}}}}}}}'
+    elif [[ "$*" == *graphql* ]]; then
+      echo '{"data":{"repository":{"pullRequest":{"number":1,"title":"chore: bump left-pad from 1.0.0 to 1.0.1","createdAt":"2026-09-01T00:00:00Z","updatedAt":"2026-09-01T00:00:00Z","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","headRefOid":"abc","reviewDecision":null,"autoMergeRequest":null,"labels":{"nodes":[]},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[{"name":"validate","conclusion":"SUCCESS","status":"COMPLETED","isRequired":true}]}}}}]}}}}}'
+    else echo '{"name":"probe"}'; fi ;;
+  *) echo '[]' ;;
+esac
+STUB
+chmod +x "${BIN}/gh"
+fzlist="${WORK}/release-freeze.tsv"
+printf '# test list\none/repo\t.github/release-freeze\n' >"${fzlist}"
+fzlog="${WORK}/freeze-calls.log"
+freeze_of() { # freeze_of <stub mode> <list file>
+  : >"${fzlog}"
+  PATH="${BIN}:${PATH}" GH_TOKEN="t" STUB_FREEZE="$1" STUB_LOG="${fzlog}" DIGEST_RELEASE_FREEZE="$2" \
+    bash "${DIR}/collect.sh" one 2>/dev/null | jq -c '.freeze'
+}
+_freeze() { # _freeze <stub mode> <list file> <want> <label>
+  local got
+  got="$(freeze_of "$1" "$2")"
+  if [[ "${got}" == "$3" ]]; then _pass "$4"; else _fail "$4 (freeze: ${got:-<none>})"; fi
+}
+_freeze on "${fzlist}" '{"state":"on","path":".github/release-freeze","release":"1.18.5"}' \
+  "a marker on the default branch is a freeze, and its first line names the release"
+_freeze odd "${fzlist}" '{"state":"on","path":".github/release-freeze","release":null}' \
+  "marker text that is not a plain version word is not shown"
+_freeze off "${fzlist}" '{"state":"off","path":".github/release-freeze","release":null}' \
+  "a 404 for the marker is no freeze"
+_freeze error "${fzlist}" '{"state":"unknown","path":".github/release-freeze","release":null}' \
+  "a marker that cannot be read is unknown, not a freeze"
+printf '# nothing listed\n' >"${WORK}/empty-freeze.tsv"
+_freeze on "${WORK}/empty-freeze.tsv" 'null' "a repository not on the list is not asked"
+if [[ -s "${fzlog}" ]]; then
+  _fail "an unlisted repository's marker was read: $(cat "${fzlog}")"
+else
+  _pass "no marker read is made for an unlisted repository"
+fi
+printf 'one/repo .github/release-freeze\n' >"${WORK}/bad-freeze.tsv"
+if PATH="${BIN}:${PATH}" GH_TOKEN="t" STUB_FREEZE=on STUB_LOG="${fzlog}" \
+  DIGEST_RELEASE_FREEZE="${WORK}/bad-freeze.tsv" bash "${DIR}/collect.sh" one >/dev/null 2>"${WORK}/bad-freeze.err"; then
+  _fail "a malformed freeze list was accepted"
+elif grep -q "line 1" "${WORK}/bad-freeze.err"; then
+  _pass "a malformed freeze list is refused, naming the line"
+else
+  _fail "a malformed freeze list failed without naming the line"
+fi
+if PATH="${BIN}:${PATH}" GH_TOKEN="t" DIGEST_RELEASE_FREEZE="" bash "${DIR}/collect.sh" one >/dev/null 2>&1; then
+  _pass "the tracked freeze list loads"
+else
+  _fail "the tracked release-freeze.tsv does not load"
 fi
 
 if [[ "${fail}" -eq 0 ]]; then

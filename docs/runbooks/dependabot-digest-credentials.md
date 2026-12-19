@@ -138,6 +138,32 @@ The reads need only `Contents: read`. A repository whose files cannot be read
 shows as "could not be read", never as conforming. `dependabot.yml` is parsed with
 `yq`, which hosted runners ship.
 
+## Release freeze
+
+A repository can stop its Dependabot auto-merge during a release. Its caller
+workflow skips the merge job while a marker file is on the default branch.
+Without help, the digest reports each green PR there as `not-attempted` and
+tells you to repair the caller (dev-env#170).
+
+`scripts/dependabot-digest/release-freeze.tsv` lists the repositories that
+work this way, one row each: `owner/repo`, a tab, the marker path. For a
+listed repository the digest reads the marker on the default branch:
+
+| Marker read | Green PR past the deadline is reported as |
+| --- | --- |
+| Found | `release-freeze`: paused, with the release name from the marker's first line |
+| Not found (404) | `not-attempted`, as before |
+| Any other failure | `freeze-unknown`: a pause is not confirmed |
+
+A freeze changes only that one reason. A PR with a failed check, a conflict or
+a gate label keeps its own reason, and a red default branch is still reported.
+Frozen PRs stay in the "Not merged automatically" table and in the ntfy push,
+so a freeze that nobody removed stays visible.
+
+Add a row only after you read the repository's `dependabot-auto-merge.yml` and
+confirm that the merge job is skipped while the marker exists. A file with the
+same name in a repository that is not listed means nothing to the digest.
+
 ## If the digest goes stale
 
 GitHub disables scheduled workflows in public repositories after 60 days with

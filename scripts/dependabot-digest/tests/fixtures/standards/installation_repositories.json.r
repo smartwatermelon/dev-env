@@ -1,6 +1,6 @@
 [
   {
-    "total_count": 8,
+    "total_count": 10,
     "repositories": [
       {
         "full_name": "r/red-run",
@@ -53,6 +53,20 @@
       },
       {
         "full_name": "r/cancelled",
+        "default_branch": "main",
+        "archived": false,
+        "fork": false,
+        "private": false
+      },
+      {
+        "full_name": "r/paged",
+        "default_branch": "main",
+        "archived": false,
+        "fork": false,
+        "private": false
+      },
+      {
+        "full_name": "r/cutshort",
         "default_branch": "main",
         "archived": false,
         "fork": false,

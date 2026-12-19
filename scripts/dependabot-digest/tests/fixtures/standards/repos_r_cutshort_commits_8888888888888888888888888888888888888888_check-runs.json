@@ -1,0 +1,33 @@
+{
+  "total_count": 3,
+  "check_runs": [
+    {
+      "id": 81,
+      "name": "monitor",
+      "status": "completed",
+      "conclusion": "success",
+      "app": {
+        "slug": "github-actions"
+      },
+      "html_url": "https://github.com/x/runs/81",
+      "completed_at": "2026-12-19T00:00:00Z",
+      "output": {
+        "annotations_count": 0
+      }
+    },
+    {
+      "id": 82,
+      "name": "monitor",
+      "status": "completed",
+      "conclusion": "success",
+      "app": {
+        "slug": "github-actions"
+      },
+      "html_url": "https://github.com/x/runs/82",
+      "completed_at": "2026-12-19T00:00:00Z",
+      "output": {
+        "annotations_count": 0
+      }
+    }
+  ]
+}

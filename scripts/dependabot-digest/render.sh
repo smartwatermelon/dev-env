@@ -108,7 +108,11 @@ else
     echo "Open past the deadline (${DIGEST_STALE_HOURS:-6} hours) or labeled \`dependabot-blocked\` by the auto-merge gate. Fix a red default branch first: it blocks every Dependabot PR in that repository, security fixes included."
     echo
     if ! nm_rows="$(jq -r '
-      def act: {
+      def act: if .notMergedReason == "release-freeze" then
+        "Nothing: auto-merge is paused"
+        + (if ((.freeze // {}).release // null) != null then " for release " + .freeze.release else "" end)
+        + ". It starts again when the freeze marker leaves the default branch."
+      else {
         "main-red": "Fix the default branch first; it is red on the same checks.",
         "red-check": "Fix the bump: a check fails on this PR.",
         "base-unverified": "Not shown to be the bump: the base branch has no recent result for the failing check. Re-run it on the base branch, then on this PR.",
@@ -121,8 +125,9 @@ else
         "behind": "Comment `@dependabot rebase`.",
         "hook-blocked": "A NEUTRAL check or requested changes; see the pre-merge hook section below.",
         "not-attempted": "Check the auto-merge caller: v3 pin, allow_auto_merge, merge App installed.",
+        "freeze-unknown": "The release freeze marker could not be read, so a pause is not confirmed. Read the marker, then check the auto-merge caller.",
         "still-running": "Checks still running past the deadline: look for a stuck check."
-      }[.notMergedReason] // "Read the gate run.";
+      }[.notMergedReason] // "Read the gate run." end;
       def age: if .ageHours == null then (.ageDays | tostring) + "d"
                elif .ageHours < 48 then (.ageHours | tostring) + "h"
                else (.ageDays | tostring) + "d" end;
