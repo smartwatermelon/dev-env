@@ -87,6 +87,30 @@ Replace `<owner>` and `<name>` in each command.
    `main` ruleset: do owner follow-up 1 before this merge. If `gh pr merge`
    prints `Not merged`, use the merge button on the PR page.
 
+## What the script gives you, and the CI gap
+
+`new-repo.sh` creates the repo from `smartwatermelon/repo-template`, so the
+repo starts with these files:
+
+- `.github/workflows/standards-check.yml`
+- `.github/workflows/dependabot-auto-merge.yml`
+- `.github/dependabot.yml` (GitHub Actions bumps, daily, 3-day cooldown)
+- `.github/CODEOWNERS`, `CLAUDE.md`, `README.md`, `.gitignore`
+
+It then sets four repo settings a template cannot carry: workflows may
+approve PRs (the auto-merge gate needs this), delete branch on merge,
+Dependabot alerts, and Dependabot security updates.
+
+**The gap: the repo has no CI workflow for its own code.** The two workflows
+above are the standard callers; neither one builds or tests the project. The
+script's closing message says the Dependabot auto-merge gate merges nothing
+until the repo has a CI workflow with a code check job. Until you add one,
+Dependabot PRs stay open and nothing tests your changes.
+
+Add the CI workflow (a file under `.github/workflows/` with a job that runs
+the project's tests or lint) in the first PR, or in the next one. It is owner
+follow-up 2 below.
+
 ## Owner follow-ups
 
 `new-repo.sh` prints these when it finishes. It cannot do them.
