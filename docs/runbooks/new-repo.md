@@ -17,9 +17,12 @@ fail:
 - The global `pre-push` hook blocks every push to `main`:
   `Direct pushes to 'main' are not allowed. Push a branch and open a PR.`
 
-So a local repo can never give GitHub its first `main` commit. If you commit
-on a side branch and push that to an empty GitHub repo, the side branch
-becomes the default branch and there is no `main` to open a PR against.
+So the hooks stop a local repo from giving GitHub its first `main` commit.
+If you commit on a side branch and push that to an empty GitHub repo, the side
+branch becomes the default branch and there is no `main` to open a PR against.
+The only way past the hooks is the emergency bypass in
+`~/.claude/docs/HUMAN-BYPASS.md` ("Committing Directly to Main"). It is for
+emergencies, not for this.
 
 A repo made from the template gets its first `main` commit on GitHub's side.
 After that, every change is a branch and a PR, the same as in every other
@@ -43,12 +46,13 @@ Replace `<owner>` and `<name>` in each command.
 2. Clone it.
 
    ```bash
-   git clone git@github.com:<owner>/<name>.git ~/Developer/<name>
+   gh repo clone <owner>/<name> ~/Developer/<name>
    ```
 
-   You are now on `main`, with the template's files, linked to GitHub. The
-   clone prints a few lines about `.claude/` and may add an `.editorconfig`.
-   That is the scaffold hook, not an error.
+   You are now on `main`, with the template's files, linked to GitHub
+   (`origin` is set). The clone prints a few lines about `.claude/`. That is
+   the scaffold hook, not an error: the template's `.gitignore` already
+   ignores `.claude/`, so `git status` is clean.
 
 3. Make a branch. Do this before you edit anything.
 
@@ -79,6 +83,10 @@ Replace `<owner>` and `<name>` in each command.
    gh pr merge <number> --squash --delete-branch
    ```
 
+   A `nightowlstudiollc` repo has the `review` merge policy, which needs the
+   `main` ruleset: do owner follow-up 1 before this merge. If `gh pr merge`
+   prints `Not merged`, use the merge button on the PR page.
+
 ## Owner follow-ups
 
 `new-repo.sh` prints these when it finishes. It cannot do them.
@@ -94,9 +102,21 @@ Replace `<owner>` and `<name>` in each command.
 
 ## I already ran `git init` in a folder
 
-Do not try to link that folder. Do steps 1 to 3 above, copy your files into
-the new clone, then continue from step 4. When the PR is merged, delete the
-old folder.
+Do not try to link that folder. Do steps 1 to 3 above, then copy your files
+into the new clone:
+
+```bash
+rsync -a --exclude .git --exclude .claude --exclude .gitignore \
+  <old-folder>/ ~/Developer/<name>/
+```
+
+The trailing `/` on `<old-folder>/` matters. The command leaves the clone's
+`.git` and `.gitignore` alone. A file of yours with the same name as a
+template file (`README.md`, `CLAUDE.md`) replaces the template's copy. If the
+old folder's `.gitignore` has lines you need beyond `.claude/`, add them to
+the clone's `.gitignore` by hand.
+
+Continue from step 4. Keep the old folder until the PR is merged.
 
 This drops the old folder's commits. If that folder has history you must
 keep, this runbook does not cover it: ask before you do anything.
