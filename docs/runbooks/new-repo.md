@@ -43,6 +43,20 @@ Replace `<owner>` and `<name>` in each command.
    creates the repo from `smartwatermelon/repo-template` and turns on the
    standard settings.
 
+   For a `nightowlstudiollc` repo, run it this way from your own terminal:
+
+   ```bash
+   env -u GH_TOKEN_NOS ~/Developer/github-workflows/new-repo.sh nightowlstudiollc/<name>
+   ```
+
+   Interactive shells load `GH_TOKEN_NOS` from the Keychain, and the `gh`
+   wrapper uses that fine-grained token for every `nightowlstudiollc` call.
+   That token cannot create a repo from a template: the plain command stops
+   with `Resource not accessible by personal access token
+   (cloneTemplateRepository)`. `gh auth status` does not show this token; it
+   shows the keyring login. With the variable removed for the one command,
+   `gh` uses the keyring login, and the script completes (seen 2026-12-24).
+
 2. Clone it.
 
    ```bash
@@ -126,8 +140,15 @@ follow-up 2 below.
 
 ## I already ran `git init` in a folder
 
-Do not try to link that folder. Do steps 1 to 3 above, then copy your files
-into the new clone:
+Do not try to link that folder. Move it aside first, because step 2 clones
+to the same path:
+
+```bash
+mv ~/Developer/<name> ~/Developer/<name>.old
+```
+
+Then do steps 1 to 3 above, and copy your files into the new clone. Here
+`<old-folder>` is `~/Developer/<name>.old`:
 
 ```bash
 rsync -a --exclude .git --exclude .claude --exclude .gitignore \
